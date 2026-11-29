@@ -2,6 +2,7 @@ import type { PresetBlueprintName } from "@/application/blueprints/PresetBluepri
 import type { MemoryKind } from "@/application/services/AiMemoryService.js";
 import type { FieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
 import { validateRowDraft } from "@/presentation/ui/clients/sharedHelpers.js";
+import type { AuthoringCommandStack } from "@/presentation/ui/authoring/AuthoringController.js";
 import type {
 	IGraphPlatformClient,
 	ViewDataSlice,
@@ -19,6 +20,7 @@ export function mountQuickCaptureDialog(
 	editors: FieldEditorRegistry,
 	onCompleted: (message: string, focusTable?: string) => Promise<void>,
 	onError: (message: string) => void,
+	authoring?: AuthoringCommandStack,
 ): QuickCaptureController {
 	const dialog = document.createElement("dialog");
 	dialog.className = "platform-dialog";
@@ -152,13 +154,24 @@ export function mountQuickCaptureDialog(
 					return;
 				}
 				try {
-					await client.createRow({
+					const input = {
 						tableId: activeTable.id,
 						tableIdentifier: activeTable.identifier,
 						title: titleVal.trim() || null,
 						content: contentVal.trim(),
 						attributes: attrValues,
-					});
+					};
+					let createdId: string | null = null;
+					if (authoring) {
+						await authoring.execute({
+							label: `Create row in ${activeTable.identifier}`,
+							async execute() { const created = await client.createRow(input); createdId = created.id; return created; },
+							async undo() { if (createdId) await client.deleteRow(createdId); },
+						});
+					} else {
+						const created = await client.createRow(input);
+						createdId = created.id;
+					}
 					dialog.close();
 					await onCompleted(
 						`Created record in ${activeTable.identifier}.`,

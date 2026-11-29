@@ -2072,6 +2072,19 @@ export class McpToolRegistry {
     this.register(hybridSearchNodesTool)
 
     this.register({
+      name: 'memory-stats',
+      description: 'Return aggregate AI memory statistics, optionally scoped to a namespace.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: { namespace: { type: 'string' } },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
       name: 'memory-remember',
       description:
         'Store an episodic, semantic, procedural, or working AI agent memory with hierarchical topic path, temporal half-life, importance salience, superseding links, and automatic embedding.',

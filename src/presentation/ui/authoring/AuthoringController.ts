@@ -27,18 +27,24 @@ export class AuthoringCommandStack {
 	}
 
 	async undo(): Promise<string | null> {
-		const command = this.undoStack.pop();
+		const command = this.undoStack[this.undoStack.length - 1];
 		if (!command) return null;
 		await command.undo();
+		const index = this.undoStack.lastIndexOf(command);
+		if (index < 0) return command.label;
+		this.undoStack.splice(index, 1);
 		this.redoStack.push(command);
 		this.emit();
 		return command.label;
 	}
 
 	async redo(): Promise<string | null> {
-		const command = this.redoStack.pop();
+		const command = this.redoStack[this.redoStack.length - 1];
 		if (!command) return null;
 		await command.execute();
+		const index = this.redoStack.lastIndexOf(command);
+		if (index < 0) return command.label;
+		this.redoStack.splice(index, 1);
 		this.undoStack.push(command);
 		this.emit();
 		return command.label;

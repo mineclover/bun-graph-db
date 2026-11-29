@@ -29,6 +29,7 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 		root.replaceChildren();
 
 		const boardCols = findBoardColumns(slice.columns);
+		if (slice.groupByColumn) activeGroupKey = slice.groupByColumn;
 		if (boardCols.length === 0) {
 			const msg = document.createElement("p");
 			msg.className = "muted";
@@ -39,7 +40,7 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 		}
 
 		const chosenCol =
-			boardCols.find((c) => c.identifier === activeGroupKey) ??
+			boardCols.find((c) => c.identifier === (activeGroupKey ?? slice.groupByColumn)) ??
 			boardCols.find((c) => c.config.role === "status") ??
 			boardCols[0];
 		if (!chosenCol) return;
@@ -64,6 +65,7 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 		}
 		groupSelect.addEventListener("change", () => {
 			activeGroupKey = groupSelect.value;
+			emit({ type: "set-group-by", columnKey: activeGroupKey });
 			render(slice);
 		});
 		labelWrap.append(lbl, groupSelect);

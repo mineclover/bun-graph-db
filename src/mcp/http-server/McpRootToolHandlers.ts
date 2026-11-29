@@ -230,6 +230,7 @@ export async function handleRootCustomTool(
 				return await handleSystemInitializationTool(host, id, toolName, args);
 
 			case "memory-remember":
+			case "memory-stats":
 			case "memory-recall":
 			case "memory-consolidate":
 			case "memory-context-window":
@@ -739,6 +740,7 @@ async function handleAiMemoryTool(
 	id: string | number | undefined,
 	toolName:
 		| "memory-remember"
+		| "memory-stats"
 		| "memory-recall"
 		| "memory-consolidate"
 		| "memory-context-window",
@@ -765,7 +767,9 @@ async function handleAiMemoryTool(
 	}
 
 	const payload =
-		toolName === "memory-remember"
+		toolName === "memory-stats"
+			? await host.aiMemoryService.getStats(typeof args.namespace === "string" ? args.namespace : undefined)
+			: toolName === "memory-remember"
 			? await host.aiMemoryService.remember(args as unknown as RememberInput)
 			: toolName === "memory-recall"
 				? await host.aiMemoryService.recall(args as unknown as RecallInput)

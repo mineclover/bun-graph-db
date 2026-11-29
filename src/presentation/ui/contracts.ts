@@ -136,6 +136,7 @@ export interface RelationCommand {
 	relationType: string;
 	strength?: number;
 	confidence?: number;
+	properties?: Record<string, unknown> | null;
 }
 
 export interface MoveHierarchyCommand {
@@ -188,6 +189,8 @@ export interface SavedViewConfig {
 	searchQuery?: string;
 	groupByColumn?: string;
 	graphRelationTypes?: string[];
+	activeFacets?: Record<string, string>;
+	activeSubtreeRootId?: string | null;
 	createdAt?: string;
 }
 
@@ -215,6 +218,7 @@ export interface ViewDataSlice {
 	sortColumn: string | null;
 	sortDirection: "ascending" | "descending";
 	searchQuery: string;
+	groupByColumn?: string | null;
 }
 
 export type ViewIntent =
@@ -223,6 +227,7 @@ export type ViewIntent =
 	| { type: "sort"; columnKey: string; direction: "ascending" | "descending" }
 	| { type: "filter-facet"; key: string; value: string | null }
 	| { type: "clear-facets" }
+	| { type: "set-group-by"; columnKey: string }
 	| {
 			type: "inline-update";
 			nodeId: string;

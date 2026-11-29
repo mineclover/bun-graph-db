@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from 'vitest'
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { auditCanonicalDocuments } from '../../scripts/check-docs.js'
+import { auditCanonicalDocuments, auditExampleLinks } from '../../scripts/check-docs.js'
 
 const roots: string[] = []
 
@@ -55,6 +55,23 @@ describe('canonical documentation audit', () => {
     const audit = auditCanonicalDocuments(root)
     expect(audit.checked).toBe(1)
     expect(audit.issues).toEqual(['docs/bad.md: invalid YAML metadata'])
+  })
+
+  test('audits example hub index coverage and local demo links', () => {
+    const root = fixture()
+    mkdirSync(join(root, 'examples', 'alpha'), { recursive: true })
+    mkdirSync(join(root, 'examples', 'orphan'), { recursive: true })
+    writeFileSync(join(root, 'examples', 'README.md'), '[alpha](./alpha/README.md)\n')
+    writeFileSync(join(root, 'examples', 'alpha', 'demo.ts'), '')
+    writeFileSync(join(root, 'examples', 'alpha', 'README.md'), '[hub](../README.md) [entry](./demo.ts)\n')
+    writeFileSync(join(root, 'examples', 'orphan', 'README.md'), '[broken](./missing.ts)\n')
+
+    const audit = auditExampleLinks(root)
+    expect(audit.checked).toBe(3)
+    expect(audit.issues).toEqual([
+      'examples/orphan/README.md: missing local link ./missing.ts',
+      'examples/README.md: missing index link to orphan/README.md',
+    ])
   })
 })
 

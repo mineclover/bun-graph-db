@@ -2,10 +2,11 @@
 docType: how-to
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-27"
+lastVerified: "2026-11-29"
 owner: "Bun Graph DB maintainers"
 sources:
   - index.ts
+  - src/presentation/http/StandaloneServer.ts
   - src/application/security/AccessControl.ts
   - src/infrastructure/database/sqlite/DatabaseMigrationRunner.ts
   - src/application/services/NodeAttributeSchemaGate.ts
@@ -70,7 +71,7 @@ node dist/index.js
 | `BUN_GRAPH_DB_ACCESS_TOKENS` | 미설정 | 토큰별 `{ id, role, tableIds }` JSON 맵 |
 | `BUN_GRAPH_DB_API_TOKEN` | 미설정 | 레거시 호환 전역 `admin` 단일 토큰 |
 | `BUN_GRAPH_DB_INTERNAL_BRIDGE_TOKEN` | 미설정 | 인증 활성화 시 필수(32자 이상). 프로세스 내 MCP -> GraphQL/REST 브리지 전용 Bearer 토큰 |
-| `BUN_GRAPH_DB_ALLOWED_ORIGINS` | 미설정 (`CORS_ORIGIN` 대체) | 허용 브라우저 `Origin` 쉼표 구분 목록 (`AccessControl` 및 MCP `/mcp`·`/sub/:tableId/mcp` Origin 검증 공용) |
+| `BUN_GRAPH_DB_ALLOWED_ORIGINS` | 미설정 (`CORS_ORIGIN` 대체) | 허용 브라우저 `Origin` 쉼표 구분 목록 (`AccessControl`·`StandaloneServer` REST/MCP `OPTIONS` preflight 및 `Access-Control-Allow-*` 공용; 제한 설정 시 `/studio` 호스트 Origin도 함께 포함) |
 | `BUN_GRAPH_DB_RATE_LIMIT_ENABLED` | `NODE_ENV === 'production'` | 주체(`principal`) 또는 클라이언트 IP 기준 요청 속도 제한 활성화 |
 | `BUN_GRAPH_DB_RATE_LIMIT_MAX` | `1000` | 윈도우당 최대 허용 요청 수 |
 | `BUN_GRAPH_DB_RATE_LIMIT_WINDOW_MS` | `900000` (15분) | 속도 제한 시간 윈도우(ms) |
@@ -84,7 +85,7 @@ node dist/index.js
 
 ## 2. 인증, 역할 및 테이블 범위 접근 제어
 
-`AccessControl`은 외부 엔드포인트(`/graphql`, `/mcp`, `/sub/:tableId/mcp`, `/api/*`, `/schema*`)에 대해 **기본 닫힘(closed-by-default)** 정책을 적용한다. 익명 접근은 `OPTIONS`, `/`, `/health`, `/api/health`에만 허용된다.
+`AccessControl`은 외부 엔드포인트(`/graphql`, `/mcp`, `/sub/:tableId/mcp`, `/api/*`, `/schema*`)에 대해 **기본 닫힘(closed-by-default)** 정책을 적용한다. 익명 접근은 `OPTIONS`(허용된 CORS `Origin` preflight `204` / 비허용 `Origin` `403`), `/`, `/health`, `/api/health`, 그리고 `/studio` 정적 UI 셸(`/studio`, `/studio.css`, `/studio.js` — 실제 데이터 호출 시 Bearer 토큰 필요)에만 허용된다.
 
 ### 역할(`AccessRole`)과 테이블 범위(`tableIds`)
 
@@ -264,11 +265,11 @@ mutation RestoreFullBackup {
 ### 런타임 헬스체크
 
 - **HTTP Liveness**: `GET /health` 및 `GET /api/health` (익명 허용)
-- **Web Studio UI**: `GET /studio` (및 정적 `./public/index.html` 미존재 시 `GET /` 폴백)에서 헬스·테이블/칼럼·IA 개요/감사·AI 메모리·`/metrics`·`/api/audit-log`를 브라우저로 점검
+- **Web Studio UI (`<graph-memory-workspace>`)**: `GET /studio` (`/studio.css`, `/studio.js` 및 정적 `./public/index.html` 미존재 시 `GET /` 폴백)에서 테이블·개요·보드·그래프·타임라인·인라인/관계 편집 및 `/health`·`/metrics`·`/api/audit-log` 운영 감사 뷰 제공
 - **Prometheus & JSON 관측성([MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts))**: `GET /metrics`(OpenMetrics/Prometheus 텍스트, `?format=json` JSON 스냅샷, 전역 `admin` 권한 필요)
 - **동적 토큰 회전·만료 & 보안 감사 로그([SecurityAuditLog.ts](../../src/application/security/SecurityAuditLog.ts))**: `AccessControl.registerToken` / `revokeToken` / `listPrincipals` / `expiresAt` 만료 검사 및 `GET /api/audit-log`(전역 `admin` 권한 필요)
 - **컨테이너 & 엣지 배포**: [Dockerfile](../../Dockerfile) (`node:26-slim`, `/data` 볼륨, `/health` 헬스체크) 및 [deploy/cloudflare/wrangler.jsonc](../../deploy/cloudflare/wrangler.jsonc) 제공
-- **배포 아티팩트 계약 검증**: `pnpm run release:check` (`dist/core/index.js` 외부/Node 의존성 0, 전체 `exports`/`bin`/`.d.ts` 검증)
+- **배포 아티팩트 계약 검증**: `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부/Node 의존성 0, 전체 `exports`/`bin`/`.d.ts` 검증)
 - **GraphQL 상태 점검**:
   ```graphql
   query {
@@ -288,6 +289,8 @@ mutation RestoreFullBackup {
 ```bash
 # 1. 정적 품질 게이트 (임베디드 에셋 + 문서 검증 + 런타임 버전 + Biome + TypeScript + GraphQL codegen + 번들 빌드)
 pnpm run check:static
+pnpm run release:check
+pnpm run check:mcp-spec
 
 # 2. 테스트 레인 분류 감사 및 전체 테스트 스위트(parallel-safe, serial-only, e2e, stress)
 pnpm run test:lanes:audit

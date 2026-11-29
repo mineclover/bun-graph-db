@@ -2,7 +2,7 @@
 docType: guide
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-27"
+lastVerified: "2026-11-29"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/application/services/GraphTraversalService.ts
@@ -46,7 +46,7 @@ tests:
 
 | 시나리오 | 결합 기능 | 핵심 API / 경로 | 검증 테스트 |
 | --- | --- | --- | --- |
-| 1. **AI 에이전트 장기 메모리 & MCP 허브** | 5-신호 AI 메모리(`AiMemoryService`) + `google/embeddinggemma-2` + MCP(`2026-07-28` / `2025-11-25` LTS) | `memory-remember`, `memory-recall`, `memory-consolidate`, `memory-context-window`, `/mcp`, `/sub/:tableId/mcp` | `tests/unit/mcp-modern-protocol.test.ts`, `tests/unit/web-embedded-and-use-cases.test.ts` |
+| 1. **AI 에이전트 장기 메모리 & MCP 허브** | 5-신호 AI 메모리(`AiMemoryService`) + `google/embeddinggemma-2` + MCP(`2026-07-28` / `2025-11-25` LTS) | `memory-remember`, `memory-recall`, `memory-consolidate`, `memory-context-window`, `memory-stats`, `/mcp`, `/sub/:tableId/mcp` | `tests/unit/mcp-modern-protocol.test.ts`, `tests/unit/web-embedded-and-use-cases.test.ts` |
 | 2. **계층형 분류체계·정보구조화(IA) + 제로-임베딩 구조화 쿼리** | 선언형 IA 블루프린트(`knowledge`, `product-spec`, `decision-log`) + 영속 `iaKey`/diff/export + 칼럼 구성 옵션(`role`/`facetable`/`enumValues`/`defaultValue`/선택적 `embedding`) + `scopedByRelation`·`getOutline`·`queryPath`·`assembleContextPack`·`auditArchitecture` + IA MCP 도구 8종 | `applyBlueprint`, `diffBlueprint`, `exportBlueprint`, `getTableColumns`, `configureColumn`, `queryStructured`, `getOutline`, `queryPath`, `assembleContextPack`, `auditArchitecture`, `ia-*` MCP 도구 | `tests/unit/use-case-scenarios-and-hierarchy.test.ts`, `tests/unit/web-embedded-and-use-cases.test.ts`, `tests/unit/information-architecture-structured.test.ts` |
 | 3. **스펙 계보 · 의존성 영향 분석 & 가중치 경로 탐색** | `dependsOn` 방향 탐색 + Dijkstra/Yen k-최단 경로 + `updateRelation` + SCC/PageRank | `getDependencyChain`, `findPathsBetweenNodes`, `findOptimalPath`, `updateRelation`, `relationTypeByIdentifier`, `stronglyConnectedComponents`, `pageRank` | `tests/unit/graph-traversal-p0-p2.test.ts`, `tests/unit/use-case-scenarios-and-hierarchy.test.ts` |
 | 4. **런타임 스키마 카탈로그 (Typed EAV + OpenAPI 투영)** | `NodeAttributeSchemaGate` + 부분 수치 B-Tree pushdown + `bulkSetNodeAttributes` + ETag OpenAPI | `createAttribute`, `bulkSetNodeAttributes`, `/api/tables/:tableId/schema/audit`, `/api/openapi` | `tests/unit/schema/node-attribute-schema-gate.test.ts`, `tests/unit/use-case-scenarios-and-hierarchy.test.ts` |
@@ -84,10 +84,15 @@ Bun Graph DB는 전용 트리 컬럼 대신 `node_relations`의 방향성 엣지
   - 템플릿 성능 분석([TemplatePerformanceAnalyticsService.ts](../../src/application/services/TemplatePerformanceAnalyticsService.ts) + `template_executions` 실기록): `templatePerformanceAnalytics`, `getHotQueries`, `getTemplateExecutionHistory`, `getTemplatePerformanceTrends`, `getSlowQueries`, `getTemplateRecommendations`
 - 검증 범위: [analytics-and-custom-sort-queries.test.ts](../../tests/unit/analytics-and-custom-sort-queries.test.ts) 기준 실제 `Query` · `Mutation` SDL 필드 중 미연결 필드 **0개**, [cloudflare-do-sqlite-portability.test.ts](../../tests/unit/cloudflare-do-sqlite-portability.test.ts) 기준 엄격 모의 DO SQLite 환경에서 계층·탐색·분석·REST 경로 통과.
 
-## 5. 관련 문서
+## 5. 관련 문서 및 실행 데모
 
 - [아키텍처 개요](../architecture/overview.md)
 - [MCP 참조](../mcp/README.md)
 - [GraphQL 필드 탐색 계약과 계층 경계](../architecture/graph-traversal.md)
 - [Cloudflare 단일 노드 아키텍처 검토](../architecture/cloudflare-single-node.md)
 - [운영 및 관리 가이드](./OPERATIONS_GUIDE.md)
+- [전체 실행 데모 허브 (`examples/README.md`)](../../examples/README.md):
+  - [Role 1: MCP AI Memory (`mcp-ai-memory`)](../../examples/mcp-ai-memory/README.md)
+  - [Role 2: Spec Lineage & OpenAPI (`spec-lineage-openapi`)](../../examples/spec-lineage-openapi/README.md)
+  - [Role 3: Browser Embedded Platform (`web-embedded-ia-memory`)](../../examples/web-embedded-ia-memory/README.md)
+  - [Role 4: Cloudflare DO Worker (`cloudflare-do-worker`)](../../examples/cloudflare-do-worker/README.md)

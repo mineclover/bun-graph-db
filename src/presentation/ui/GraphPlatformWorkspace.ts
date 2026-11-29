@@ -99,7 +99,7 @@ function installRovingFocusFallback(
 function buildFilterQueryFromFacets(facets: Record<string, string>): string | undefined {
 	const entries = Object.entries(facets).filter(([, v]) => v.length > 0);
 	if (entries.length === 0) return undefined;
-	return entries.map(([k, v]) => `${k}:"${v}"`).join(" AND ");
+	return entries.map(([k, v]) => `${k}:"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(" AND ");
 }
 
 export function mountGraphPlatformWorkspace(
@@ -115,12 +115,15 @@ export function mountGraphPlatformWorkspace(
 	let activeViewId: ViewPluginId = options.initialView ?? "table";
 	let activeSubtreeRootId: string | null = null;
 	let activeFacets: Record<string, string> = {};
+	let filterQueryOverride: string | undefined;
 	let sortColumn: string | null = "id";
 	let sortDirection: "ascending" | "descending" = "ascending";
 	let searchQuery = "";
 	let selectedNodeId: string | null = null;
 	let focusGraphNodeId: string | null = null;
 	let graphRelationTypes: string[] = [];
+	let groupByColumn: string | null = null;
+	let refreshSeq = 0;
 	let railCollapsed = false;
 	let mountedPlugin: IVisualizationPlugin | null = null;
 
@@ -154,6 +157,7 @@ export function mountGraphPlatformWorkspace(
 		sortColumn: "id",
 		sortDirection: "ascending",
 		searchQuery: "",
+		groupByColumn: null,
 	};
 
 	root.replaceChildren();
@@ -421,6 +425,7 @@ export function mountGraphPlatformWorkspace(
 			setStatus(msg);
 		},
 		(errMsg) => setStatus(errMsg, true),
+		commandStack,
 	);
 
 	const renderLeftRail = (): void => {
@@ -516,6 +521,11 @@ export function mountGraphPlatformWorkspace(
 					sortColumn = sv.sortColumn ?? "id";
 					sortDirection = sv.sortDirection ?? "ascending";
 					searchQuery = sv.searchQuery ?? "";
+					activeFacets = { ...(sv.activeFacets ?? {}) };
+					filterQueryOverride = sv.filterQuery;
+					activeSubtreeRootId = sv.activeSubtreeRootId ?? null;
+					groupByColumn = sv.groupByColumn ?? null;
+					graphRelationTypes = [...(sv.graphRelationTypes ?? [])];
 					searchInput.value = searchQuery;
 					await refresh();
 					setStatus(`Loaded saved view '${sv.name}'.`);
@@ -642,7 +652,10 @@ export function mountGraphPlatformWorkspace(
 	};
 
 	const refresh = async (): Promise<void> => {
-		tables = await client.inspectArchitecture();
+		const seq = ++refreshSeq;
+		const fetchedTables = await client.inspectArchitecture();
+		if (seq !== refreshSeq) return;
+		tables = fetchedTables;
 		if (
 			!activeTableIdentifier ||
 			!tables.some((t) => t.identifier === activeTableIdentifier)
@@ -671,7 +684,7 @@ export function mountGraphPlatformWorkspace(
 				? client.queryTable({
 						tableIdentifier: activeTable.identifier,
 						underNodeId: activeSubtreeRootId ?? undefined,
-						filterQuery: buildFilterQueryFromFacets(activeFacets),
+						filterQuery: filterQueryOverride ?? buildFilterQueryFromFacets(activeFacets),
 						textQuery: searchQuery.trim() || undefined,
 						limit: 100,
 					})
@@ -686,6 +699,7 @@ export function mountGraphPlatformWorkspace(
 						.catch(() => undefined)
 				: Promise.resolve(undefined),
 		]);
+		if (seq !== refreshSeq) return;
 
 		currentRelations = relations;
 		currentRelationTypes = relationTypes;
@@ -719,6 +733,7 @@ export function mountGraphPlatformWorkspace(
 		} else {
 			currentOutline = undefined;
 		}
+		if (seq !== refreshSeq) return;
 
 		if (activeTable) {
 			currentGraph = await client
@@ -732,6 +747,7 @@ export function mountGraphPlatformWorkspace(
 		} else {
 			currentGraph = undefined;
 		}
+		if (seq !== refreshSeq) return;
 
 		if (
 			activeTable?.identifier === "ai_memories" ||
@@ -753,6 +769,7 @@ export function mountGraphPlatformWorkspace(
 			currentMemoryHits = [];
 			currentMemoryStats = undefined;
 		}
+		if (seq !== refreshSeq) return;
 
 		if (client.mode !== "local-headless" && activeViewId === "audit") {
 			const [h, m, a] = await Promise.all([
@@ -764,6 +781,7 @@ export function mountGraphPlatformWorkspace(
 			opsMetrics = m;
 			opsAuditLog = a;
 		}
+		if (seq !== refreshSeq) return;
 
 		const selection = new Set<string>();
 		if (selectedNodeId) selection.add(selectedNodeId);
@@ -792,6 +810,7 @@ export function mountGraphPlatformWorkspace(
 			sortColumn,
 			sortDirection,
 			searchQuery,
+			groupByColumn,
 		};
 
 		renderLeftRail();
@@ -803,6 +822,7 @@ export function mountGraphPlatformWorkspace(
 		activeTableIdentifier = tableIdentifier;
 		activeSubtreeRootId = null;
 		activeFacets = {};
+		filterQueryOverride = undefined;
 		selectedNodeId = null;
 		focusGraphNodeId = null;
 		await refresh();
@@ -842,13 +862,20 @@ export function mountGraphPlatformWorkspace(
 					renderActivePlugin();
 					break;
 				case "filter-facet":
+					filterQueryOverride = undefined;
 					if (intent.value === null) delete activeFacets[intent.key];
 					else activeFacets[intent.key] = intent.value;
 					await refresh();
 					break;
 				case "clear-facets":
+					filterQueryOverride = undefined;
 					activeFacets = {};
 					await refresh();
+					break;
+				case "set-group-by":
+					groupByColumn = intent.columnKey;
+					currentSlice = { ...currentSlice, groupByColumn };
+					renderActivePlugin();
 					break;
 				case "inline-update": {
 					const existing = currentSlice.rows.find(
@@ -892,20 +919,35 @@ export function mountGraphPlatformWorkspace(
 				}
 				case "delete-row": {
 					const backup = currentSlice.rows.find((r) => r.id === intent.nodeId);
+					const relationBackup = currentRelations.filter((r) => r.sourceNodeId === intent.nodeId || r.targetNodeId === intent.nodeId);
+					let currentNodeId = intent.nodeId;
 					await commandStack.execute({
 						label: `Delete #${intent.nodeId}`,
 						async execute() {
-							await client.deleteRow(intent.nodeId);
+							await client.deleteRow(currentNodeId);
 						},
 						async undo() {
 							if (!backup) return;
-							await client.createRow({
+							const recreated = await client.createRow({
 								tableId: backup.tableId,
 								tableIdentifier: backup.tableIdentifier,
 								title: backup.title,
 								content: backup.content,
+								description: backup.description,
 								attributes: backup.attributes,
 							});
+							currentNodeId = recreated.id;
+							for (const relation of relationBackup) {
+								await client.upsertRelation({
+									tableId: relation.tableId,
+									sourceNodeId: relation.sourceNodeId === backup.id ? recreated.id : relation.sourceNodeId,
+									targetNodeId: relation.targetNodeId === backup.id ? recreated.id : relation.targetNodeId,
+									relationType: relation.relationType,
+									strength: relation.strength ?? undefined,
+									confidence: relation.confidence ?? undefined,
+									properties: relation.properties ?? null,
+								});
+							}
 						},
 					});
 					if (selectedNodeId === intent.nodeId) selectedNodeId = null;
@@ -913,17 +955,20 @@ export function mountGraphPlatformWorkspace(
 					setStatus(`Deleted node #${intent.nodeId}.`);
 					break;
 				}
-				case "reparent":
-					await client.moveHierarchyNode({
-						nodeId: intent.nodeId,
-						newParentId: intent.newParentId,
-						relationType: intent.relationType ?? "parentOf",
+				case "reparent": {
+					const relationType = intent.relationType ?? "parentOf";
+					const previousParentId = currentRelations.find((r) => r.targetNodeId === intent.nodeId && r.relationType === relationType)?.sourceNodeId ?? null;
+					await commandStack.execute({
+						label: `Reparent #${intent.nodeId}`,
+						async execute() { await client.moveHierarchyNode({ nodeId: intent.nodeId, newParentId: intent.newParentId, relationType }); },
+						async undo() { await client.moveHierarchyNode({ nodeId: intent.nodeId, newParentId: previousParentId, relationType }); },
 					});
 					await refresh();
 					setStatus(
 						`Reparented node #${intent.nodeId} -> ${intent.newParentId ?? "root"}.`,
 					);
 					break;
+				}
 				case "focus-subtree":
 					activeSubtreeRootId = intent.rootNodeId;
 					await refresh();
@@ -936,21 +981,37 @@ export function mountGraphPlatformWorkspace(
 					break;
 				case "create-relation":
 					if (!currentSlice.table) break;
-					await client.upsertRelation({
-						tableId: currentSlice.table.id,
-						sourceNodeId: intent.sourceNodeId,
-						targetNodeId: intent.targetNodeId,
-						relationType: intent.relationType,
-						strength: intent.strength,
-						confidence: intent.confidence,
-					});
+					{
+						let createdRelationId: string | null = null;
+						const relationTableId = currentSlice.table.id;
+						await commandStack.execute({
+							label: `Create relation ${intent.relationType}`,
+							async execute() {
+								const relation = await client.upsertRelation({ tableId: relationTableId, sourceNodeId: intent.sourceNodeId, targetNodeId: intent.targetNodeId, relationType: intent.relationType, strength: intent.strength, confidence: intent.confidence });
+								createdRelationId = relation?.id ?? null;
+							},
+							async undo() { if (createdRelationId) await client.deleteRelation(createdRelationId); },
+						});
+					}
 					await refresh();
 					setStatus(
 						`Linked #${intent.sourceNodeId} --[${intent.relationType}]--> #${intent.targetNodeId}.`,
 					);
 					break;
 				case "delete-relation":
-					await client.deleteRelation(intent.relationId);
+					{
+						const snapshot = currentRelations.find((r) => r.id === intent.relationId);
+						let currentRelationId = intent.relationId;
+						await commandStack.execute({
+							label: `Delete relation #${intent.relationId}`,
+							async execute() { await client.deleteRelation(currentRelationId); },
+							async undo() {
+								if (!snapshot) return;
+								const recreated = await client.upsertRelation({ tableId: snapshot.tableId, sourceNodeId: snapshot.sourceNodeId, targetNodeId: snapshot.targetNodeId, relationType: snapshot.relationType, strength: snapshot.strength ?? undefined, confidence: snapshot.confidence ?? undefined, properties: snapshot.properties ?? null });
+								if (recreated) currentRelationId = recreated.id;
+							},
+						});
+					}
 					await refresh();
 					setStatus(`Removed relation #${intent.relationId}.`);
 					break;
@@ -1060,6 +1121,11 @@ export function mountGraphPlatformWorkspace(
 				viewType: activeViewId,
 				sortColumn: sortColumn ?? undefined,
 				sortDirection,
+				filterQuery: filterQueryOverride ?? buildFilterQueryFromFacets(activeFacets),
+				activeFacets: { ...activeFacets },
+				activeSubtreeRootId,
+				groupByColumn: groupByColumn ?? undefined,
+				graphRelationTypes: [...graphRelationTypes],
 				searchQuery: searchQuery || undefined,
 			});
 			await refresh();

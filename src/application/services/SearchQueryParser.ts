@@ -68,29 +68,35 @@ export class SearchQueryParser {
   }
 
   private splitByLogicalOperators(query: string): string[] {
-    // Split by AND/OR while preserving quoted strings
-    const regex = /\s+(AND|OR)\s+|([^\s]+(?:\s+[^\s]*)*?)(?=\s+(?:AND|OR)\s+|$)/g
     const parts: string[] = []
-    let match: RegExpExecArray | null
-
-    match = regex.exec(query)
-    while (match !== null) {
-      if (match[1]) {
-        // Logical operator
-        parts.push(match[1])
-      } else if (match[2]) {
-        // Filter part
-        parts.push(match[2])
+    let start = 0
+    let inQuotes = false
+    const flush = (end: number) => {
+      const value = query.slice(start, end).trim()
+      if (value) parts.push(value)
+    }
+    for (let i = 0; i < query.length; i += 1) {
+      const ch = query[i]
+      if (ch === '"') {
+        let slashCount = 0
+        for (let j = i - 1; j >= 0 && query[j] === '\\'; j -= 1) slashCount += 1
+        if (slashCount % 2 === 0) inQuotes = !inQuotes
+        continue
       }
-      match = regex.exec(query)
+      if (inQuotes || (i > 0 && !/\s/.test(query[i - 1] ?? ''))) continue
+      const word = query.slice(i).match(/^(AND|OR)(?=\s|$)/)?.[1]
+      if (!word) continue
+      flush(i)
+      parts.push(word)
+      start = i + word.length
+      i += word.length - 1
     }
+    flush(query.length)
+    return parts.length > 0 ? parts : [query]
+  }
 
-    // Fallback: if no matches, return the original query as single part
-    if (parts.length === 0) {
-      parts.push(query)
-    }
-
-    return parts
+  private unescapeQuoted(value: string): string {
+    return value.replace(/\\([\\"])/g, '$1')
   }
 
   private parseFilter(filterString: string): SearchFilter | null {
@@ -101,7 +107,7 @@ export class SearchQueryParser {
       return {
         field: '_text_search',
         operator: SearchOperator.CONTAINS,
-        value: trimmed.slice(1, -1),
+        value: this.unescapeQuoted(trimmed.slice(1, -1)),
         valueType: 'string',
       }
     }
@@ -180,21 +186,21 @@ export class SearchQueryParser {
         return {
           field,
           operator: SearchOperator.STARTS_WITH,
-          value: valueString.slice(0, -1),
+          value: this.unescapeQuoted(valueString.slice(0, -1)),
           valueType: 'string',
         }
       } else if (valueString.startsWith('*')) {
         return {
           field,
           operator: SearchOperator.ENDS_WITH,
-          value: valueString.slice(1),
+          value: this.unescapeQuoted(valueString.slice(1)),
           valueType: 'string',
         }
       } else {
         return {
           field,
           operator: SearchOperator.CONTAINS,
-          value: valueString.replace(/\*/g, ''),
+          value: this.unescapeQuoted(valueString.replace(/\*/g, '')),
           valueType: 'string',
         }
       }
@@ -205,7 +211,7 @@ export class SearchQueryParser {
       return {
         field,
         operator: SearchOperator.EQUALS,
-        value: valueString.slice(1, -1),
+        value: this.unescapeQuoted(valueString.slice(1, -1)),
         valueType: dataType,
       }
     }

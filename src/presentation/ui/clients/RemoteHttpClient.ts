@@ -175,10 +175,15 @@ export function createRemoteHttpClient(
 	};
 
 	const ensureUiViewsTable = async (): Promise<string> => {
-		const listRes = await callApi<{
-			tables?: Array<{ id: string; identifier: string }>;
-		}>("GET", "/api/tables?limit=100");
-		const existing = listRes.tables?.find(
+		let allTables: Array<{ id: string; identifier: string }> = [];
+		for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
+			const page = await callApi<{ tables?: Array<{ id: string; identifier: string }>; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
+			const items = page.tables ?? [];
+			allTables = allTables.concat(items);
+			if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+			offset += 100;
+		}
+		const existing = allTables.find(
 			(t) => t.identifier === UI_VIEWS_TABLE_IDENTIFIER,
 		);
 		if (existing) return existing.id;
@@ -205,14 +210,16 @@ export function createRemoteHttpClient(
 		},
 
 		async inspectArchitecture(): Promise<PlatformTableSummary[]> {
+			let tableItems: Array<{ id: string; identifier: string; description: string | null }> = [];
+			for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
+				const page = await callApi<{ tables?: typeof tableItems; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
+				const items = page.tables ?? [];
+				tableItems = tableItems.concat(items);
+				if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+				offset += 100;
+			}
 			const [tablesRes, auditRes] = await Promise.all([
-				callApi<{
-					tables?: Array<{
-						id: string;
-						identifier: string;
-						description: string | null;
-					}>;
-				}>("GET", "/api/tables?limit=100"),
+				Promise.resolve({ tables: tableItems }),
 				callMcp<ArchitectureAuditResult>("ia-audit", {}).catch(() => null),
 			]);
 
@@ -364,6 +371,7 @@ export function createRemoteHttpClient(
 			const seen = new Set<string>();
 			const relations: PlatformRelation[] = [];
 			for (const t of targetTables) {
+				for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
 				const res = await callApi<{
 					relations?: Array<{
 						id: string;
@@ -375,11 +383,14 @@ export function createRemoteHttpClient(
 						confidence?: number | null;
 						properties?: Record<string, unknown> | null;
 					}>;
+					hasNextPage?: boolean;
+					hasMore?: boolean;
 				}>(
 					"GET",
-					`/api/relations/search?tableId=${encodeURIComponent(t.id)}&limit=500`,
+					`/api/relations/search?tableId=${encodeURIComponent(t.id)}&limit=500&offset=${offset}`,
 				);
-				for (const rel of res.relations ?? []) {
+				const items = res.relations ?? [];
+				for (const rel of items) {
 					if (seen.has(rel.id)) continue;
 					seen.add(rel.id);
 					relations.push({
@@ -394,6 +405,9 @@ export function createRemoteHttpClient(
 						confidence: rel.confidence ?? null,
 						properties: rel.properties ?? null,
 					});
+				}
+				if (!(res.hasNextPage || res.hasMore) || items.length === 0) break;
+				offset += 500;
 				}
 			}
 			return relations;
@@ -431,6 +445,7 @@ export function createRemoteHttpClient(
 				relationTypeId: match.id,
 				strength: input.strength,
 				confidence: input.confidence,
+				properties: input.properties,
 			});
 			notify("relations", input.tableId);
 			return {
@@ -569,36 +584,7 @@ export function createRemoteHttpClient(
 		},
 
 		async getMemoryStats(namespace?: string): Promise<MemoryStatsOutput> {
-			const recallRes = await this.recall({
-				namespace,
-				includeSuperseded: true,
-				limit: 100,
-			});
-			const byKind: MemoryStatsOutput["byKind"] = {
-				working: 0,
-				episodic: 0,
-				semantic: 0,
-				procedural: 0,
-			};
-			const byStatus: MemoryStatsOutput["byStatus"] = {
-				active: 0,
-				consolidated: 0,
-				superseded: 0,
-				archived: 0,
-			};
-			const topics = new Set<string>();
-			for (const hit of recallRes.hits) {
-				byKind[hit.memory.kind] = (byKind[hit.memory.kind] ?? 0) + 1;
-				byStatus[hit.memory.status] = (byStatus[hit.memory.status] ?? 0) + 1;
-				for (const t of hit.memory.topicPath ?? []) topics.add(t);
-			}
-			return {
-				total: recallRes.hits.length,
-				byKind,
-				byStatus,
-				embeddedCount: recallRes.hits.length,
-				topicCount: topics.size,
-			};
+			return await callMcp<MemoryStatsOutput>("memory-stats", namespace ? { namespace } : {});
 		},
 
 		async listSavedViews(): Promise<SavedViewConfig[]> {
@@ -607,11 +593,9 @@ export function createRemoteHttpClient(
 				(t) => t.identifier === UI_VIEWS_TABLE_IDENTIFIER,
 			);
 			if (!viewTable) return [];
-			const res = await this.queryTable({
-				tableIdentifier: UI_VIEWS_TABLE_IDENTIFIER,
-				limit: 100,
-			});
 			const views: SavedViewConfig[] = [];
+			for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
+			const res = await this.queryTable({ tableIdentifier: UI_VIEWS_TABLE_IDENTIFIER, limit: 100, offset });
 			for (const hit of res.hits ?? []) {
 				const meta = hit.node.metadata as {
 					savedView?: SavedViewConfig;
@@ -619,6 +603,9 @@ export function createRemoteHttpClient(
 				if (meta?.savedView) {
 					views.push({ ...meta.savedView, id: hit.node.id });
 				}
+			}
+			if (!res.hasMore || (res.hits ?? []).length === 0) break;
+			offset += 100;
 			}
 			return views;
 		},

@@ -430,6 +430,15 @@ export class AccessControl {
 		return this.options.enabled;
 	}
 
+	isOriginAllowed(origin: string | null): boolean {
+		if (!origin || this.options.allowedOrigins.length === 0 || this.options.allowedOrigins.includes("*")) return Boolean(origin);
+		return this.options.allowedOrigins.includes(origin);
+	}
+
+	hasOriginRestrictions(): boolean {
+		return this.options.allowedOrigins.length > 0 && !this.options.allowedOrigins.includes("*");
+	}
+
 	registerToken(token: string, principal: AccessPrincipal): void {
 		const trimmedToken = token.trim();
 		if (!trimmedToken) {

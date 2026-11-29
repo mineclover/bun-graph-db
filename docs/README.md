@@ -2,7 +2,7 @@
 docType: navigation
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-28"
+lastVerified: "2026-11-29"
 ---
 
 # Bun Graph DB 문서
@@ -34,6 +34,14 @@ lastVerified: "2026-11-28"
 - [Query Template 명세](./api/QUERY_TEMPLATES_SPEC.md)
 - [빠른 Import/Export 안내](./guides/QUICK_START_IMPORT_EXPORT.md)
 - [Template 시스템 가이드](./templates/template-system-guide.md)
+
+## 실행 데모 (`examples/`)
+
+- **[전체 실행 데모 허브 (`examples/README.md`)](../examples/README.md)** — `pnpm run demo:all` · 포트 규칙 · 샘플 설정
+- **[Role 1: Local AI Agent Memory & Stdio MCP](../examples/mcp-ai-memory/README.md)** (`pnpm run demo:mcp`, Studio `:8411`)
+- **[Role 2: Spec Lineage, Dependency Impact & OpenAPI](../examples/spec-lineage-openapi/README.md)** (`pnpm run demo:spec -- --serve --port 8412`)
+- **[Role 3: Browser Offline Embedded Platform (`./core` + `./ui`)](../examples/web-embedded-ia-memory/README.md)** (`pnpm run demo:web -- --serve --port 8413`)
+- **[Role 4: Cloudflare Durable Objects Edge Hub](../examples/cloudflare-do-worker/README.md)** (`pnpm run demo:cf -- --serve --port 8414`)
 
 ## 기록과 보조 자료
 

@@ -186,20 +186,24 @@ export function createLocalHeadlessClient(
 				const resolved = await db.getTable(tableIdOrIdentifier);
 				if (resolved) tablesToRead.push(resolved.id);
 			} else {
-				const allTables = await db.listTables({ limit: 100, offset: 0 });
-				for (const t of allTables.data ?? allTables.nodes ?? []) {
-					tablesToRead.push(t.id);
+				let offset = 0;
+				for (let pageNo = 0; pageNo < 10_000; pageNo += 1) {
+					const page = await db.listTables({ limit: 100, offset });
+					const items = page.data ?? page.nodes ?? [];
+					for (const t of items) tablesToRead.push(t.id);
+					if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+					offset += 100;
 				}
 			}
 
 			const collected: PlatformRelation[] = [];
 			const seenIds = new Set<string>();
 			for (const tid of tablesToRead) {
-				const page = await db.repositories.nodeRelations.findByTableId(
-					tid as TableId,
-					{ limit: 500, offset: 0 },
-				);
-				for (const rel of page.data ?? page.nodes ?? []) {
+				let offset = 0;
+				for (let pageNo = 0; pageNo < 10_000; pageNo += 1) {
+				const page = await db.repositories.nodeRelations.findByTableId(tid as TableId, { limit: 500, offset });
+				const items = page.data ?? page.nodes ?? [];
+				for (const rel of items) {
 					const id = String(rel.getId());
 					if (seenIds.has(id)) continue;
 					seenIds.add(id);
@@ -215,6 +219,9 @@ export function createLocalHeadlessClient(
 						confidence: rel.getConfidence(),
 						properties: rel.getProperties() ?? null,
 					});
+				}
+				if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+				offset += 500;
 				}
 			}
 			return collected;
@@ -245,6 +252,7 @@ export function createLocalHeadlessClient(
 				relationTypeId,
 				strength: input.strength,
 				confidence: input.confidence,
+				properties: input.properties as never,
 			});
 			notify("relations", input.tableId);
 			return {
@@ -350,12 +358,12 @@ export function createLocalHeadlessClient(
 		async listSavedViews(): Promise<SavedViewConfig[]> {
 			const table = await db.getTable(UI_VIEWS_TABLE_IDENTIFIER);
 			if (!table) return [];
-			const page = await db.repositories.nodes.findByTableId(
-				table.id as TableId,
-				{ limit: 100, offset: 0 },
-			);
 			const views: SavedViewConfig[] = [];
-			for (const node of page.data ?? page.nodes ?? []) {
+			let offset = 0;
+			for (let pageNo = 0; pageNo < 10_000; pageNo += 1) {
+				const page = await db.repositories.nodes.findByTableId(table.id as TableId, { limit: 100, offset });
+				const items = page.data ?? page.nodes ?? [];
+				for (const node of items) {
 				const meta = node.getParsedMetadata() as {
 					savedView?: SavedViewConfig;
 				} | null;
@@ -365,6 +373,9 @@ export function createLocalHeadlessClient(
 						id: String(node.getId()),
 					});
 				}
+			}
+				if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+				offset += 100;
 			}
 			return views;
 		},

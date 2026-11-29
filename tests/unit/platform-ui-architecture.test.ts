@@ -11,6 +11,7 @@ import { createRemoteHttpClient } from "@/presentation/ui/clients/RemoteHttpClie
 import { validateRowDraft } from "@/presentation/ui/clients/sharedHelpers.js";
 import type { IGraphPlatformClient } from "@/presentation/ui/contracts.js";
 import { createDefaultViewRegistry } from "@/presentation/ui/views/ViewRegistry.js";
+import { SearchQueryParser } from "@/application/services/SearchQueryParser.js";
 
 const silentLogger: ILogger = {
 	info: () => {},
@@ -180,6 +181,26 @@ async function runSharedClientSuite(
 }
 
 describe("Platform UI Architecture (Contracts, Clients, Authoring, View Plugins)", () => {
+	test("preserves command stacks on failed undo/redo and parses quoted logical values", async () => {
+		const stack = new AuthoringCommandStack();
+		let failUndo = true;
+		await stack.execute({ label: "unstable", execute: async () => {}, undo: async () => { if (failUndo) throw new Error("undo failed"); } });
+		await expect(stack.undo()).rejects.toThrow("undo failed");
+		expect(stack.getState().canUndo).toBe(true);
+		failUndo = false;
+		await stack.undo();
+		let failRedo = false;
+		const redoStack = new AuthoringCommandStack();
+		await redoStack.execute({ label: "redo", execute: async () => { if (failRedo) throw new Error("redo failed"); }, undo: async () => {} });
+		await redoStack.undo();
+		failRedo = true;
+		await expect(redoStack.redo()).rejects.toThrow("redo failed");
+		expect(redoStack.getState().canRedo).toBe(true);
+		const parser = new SearchQueryParser([{ identifier: "status", dataType: "string" }]);
+		const parsed = parser.parse(String.raw`status:"A AND B \"quoted\"" OR status:"C"`);
+		expect(parsed.conditions[0]?.filters[0]?.value).toBe('A AND B "quoted"');
+	});
+
 	test("LocalHeadlessClient executes full platform contract parity", async () => {
 		const db = new SqliteDatabase(":memory:");
 		const headless = await createHeadlessGraphDb({

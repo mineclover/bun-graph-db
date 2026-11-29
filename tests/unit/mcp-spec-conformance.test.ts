@@ -169,6 +169,7 @@ describe("MCP SDK specification conformance (@modelcontextprotocol/server)", () 
 			listEnvelope.result,
 		) as { tools: unknown[] };
 		expect(listResult.tools.length).toBeGreaterThan(0);
+		expect(listResult.tools.some((tool) => (tool as { name?: string }).name === "memory-stats")).toBe(true);
 		for (const tool of listResult.tools) {
 			expectValidSpec("Root Tool", specTypeSchemas.Tool, tool);
 		}

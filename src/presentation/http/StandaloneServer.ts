@@ -336,6 +336,32 @@ export async function startStandaloneServer(
 		const startedAt = Date.now();
 		const url = new URL(request.url);
 		const pathname = url.pathname;
+		const origin = request.headers.get("Origin");
+		const corsConfig = graphqlConfig.cors;
+		const corsObject = corsConfig && corsConfig !== true ? corsConfig : undefined;
+		const configuredOrigins = corsConfig === true
+			? null
+			: corsObject?.origin !== undefined
+				? (Array.isArray(corsObject.origin) ? corsObject.origin : [corsObject.origin])
+				: null;
+		const originAllowed = Boolean(origin) && (accessControl.hasOriginRestrictions()
+			? accessControl.isOriginAllowed(origin)
+			: (accessControl.isOriginAllowed(origin) || configuredOrigins === null || configuredOrigins.includes(origin ?? "")));
+		const withCors = (response: Response): Response => {
+			if (!origin || !originAllowed) return response;
+			const headers = new Headers(response.headers);
+			headers.set("Access-Control-Allow-Origin", origin);
+			headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+			headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Name");
+			headers.set("Vary", "Origin");
+			if (corsObject?.credentials) headers.set("Access-Control-Allow-Credentials", "true");
+			return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+		};
+		const record = (...args: unknown[]) => recordHttpResponseMetric(metrics, request, pathname, withCors((args.length === 1 ? args[0] : args[3]) as Response), startedAt);
+		if (request.method === "OPTIONS") {
+			if (origin && !originAllowed) return record(new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "Content-Type": "application/json" } }));
+			return record(new Response(null, { status: 204 }));
+		}
 
 		const accessDecision = await authorizeExternalRequest(
 			accessControl,
@@ -349,7 +375,7 @@ export async function startStandaloneServer(
 			accessDecision.allowed ? undefined : accessDecision.code,
 		);
 		if (!accessDecision.allowed) {
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -359,7 +385,7 @@ export async function startStandaloneServer(
 		}
 
 		if (request.method === "GET" && pathname === "/health") {
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -383,7 +409,7 @@ export async function startStandaloneServer(
 			accessControl,
 		);
 		if (opsResponse) {
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -395,7 +421,7 @@ export async function startStandaloneServer(
 		if (pathname === "/") {
 			try {
 				const htmlContent = await readFile("./public/index.html", "utf8");
-				return recordHttpResponseMetric(
+				return record(
 					metrics,
 					request,
 					pathname,
@@ -408,7 +434,7 @@ export async function startStandaloneServer(
 					startedAt,
 				);
 			} catch {
-				return recordHttpResponseMetric(
+				return record(
 					metrics,
 					request,
 					pathname,
@@ -431,7 +457,7 @@ export async function startStandaloneServer(
 				request,
 			);
 			if (templateFileResponse) {
-				return recordHttpResponseMetric(
+				return record(
 					metrics,
 					request,
 					pathname,
@@ -449,7 +475,7 @@ export async function startStandaloneServer(
 				request,
 			);
 			if (tabularSyncResponse) {
-				return recordHttpResponseMetric(
+				return record(
 					metrics,
 					request,
 					pathname,
@@ -468,7 +494,7 @@ export async function startStandaloneServer(
 		) {
 			const schemaResponse = await (await getSchemaHandler())(request);
 			if (schemaResponse) {
-				return recordHttpResponseMetric(
+				return record(
 					metrics,
 					request,
 					pathname,
@@ -491,7 +517,7 @@ export async function startStandaloneServer(
 			accessDecision.principal,
 		);
 		if (tableMcpResponse) {
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -505,7 +531,7 @@ export async function startStandaloneServer(
 		}
 
 		if (pathname.startsWith("/api/")) {
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -519,7 +545,7 @@ export async function startStandaloneServer(
 				request,
 				accessDecision.principal,
 			);
-			return recordHttpResponseMetric(
+			return record(
 				metrics,
 				request,
 				pathname,
@@ -532,7 +558,7 @@ export async function startStandaloneServer(
 			);
 		}
 
-		return recordHttpResponseMetric(
+		return record(
 			metrics,
 			request,
 			pathname,

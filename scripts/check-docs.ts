@@ -50,17 +50,85 @@ export function auditCanonicalDocuments(root: string): DocumentationAudit {
       }
     }
 
-    // Exclude fenced code samples; route URLs and anchors are not filesystem links.
-    const prose = text.slice(header[0].length).replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '')
-    for (const match of prose.matchAll(/\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g)) {
-      const target = match[1] ?? ''
-      if (/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(target)) continue
-      const path = target.split('#')[0]?.split('?')[0] ?? ''
-      if (path && !existsSync(resolve(dirname(file), path))) audit.issues.push(`${label}: missing local link ${target}`)
-    }
+    const body = text.slice(header[0].length)
+    collectBrokenLocalLinks(root, file, body, audit.issues)
   }
   if (audit.checked === 0) audit.issues.push('No canonical documents found under docs/')
   return audit
+}
+
+/** Checks example demo markdown links and ensures all sub-demos are indexed in examples/README.md. */
+export function auditExampleLinks(root: string): DocumentationAudit {
+  const audit: DocumentationAudit = { checked: 0, issues: [] }
+  const examplesDir = resolve(root, 'examples')
+  const exampleFiles = markdownFiles(examplesDir)
+  for (const file of exampleFiles) {
+    audit.checked += 1
+    const text = readFileSync(file, 'utf8')
+    collectBrokenLocalLinks(root, file, text, audit.issues)
+  }
+
+  const rootReadme = resolve(root, 'README.md')
+  if (existsSync(rootReadme)) {
+    const readmeText = readFileSync(rootReadme, 'utf8')
+    collectBrokenLocalLinks(root, rootReadme, readmeText, audit.issues, (path) => path.startsWith('examples/'))
+  }
+
+  const hubFile = resolve(examplesDir, 'README.md')
+  if (existsSync(hubFile) && existsSync(examplesDir)) {
+    const hubText = readFileSync(hubFile, 'utf8')
+    const hubTargets = new Set(
+      collectLocalLinkTargets(hubFile, hubText).map((target) => resolve(dirname(hubFile), target)),
+    )
+    for (const entry of readdirSync(examplesDir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!entry.isDirectory()) continue
+      const demoReadme = resolve(examplesDir, entry.name, 'README.md')
+      if (existsSync(demoReadme) && !hubTargets.has(demoReadme)) {
+        audit.issues.push(`examples/README.md: missing index link to ${entry.name}/README.md`)
+      }
+    }
+  }
+  return audit
+}
+
+function stripFencedCodeBlocks(markdown: string): string {
+  return markdown.replace(/^(`{3,}|~{3,})[^\n]*\n[\s\S]*?^\1[^\n]*$/gm, '')
+}
+
+function collectLocalLinkTargets(
+  file: string,
+  markdown: string,
+  filter?: (rawPath: string) => boolean,
+): string[] {
+  // Exclude fenced code samples; route URLs and anchors are not filesystem links.
+  const prose = stripFencedCodeBlocks(markdown)
+  const targets: string[] = []
+  for (const match of prose.matchAll(/\]\(([^\s)]+)(?:\s+"[^"]*")?\)/g)) {
+    const target = match[1] ?? ''
+    if (/^(?:[a-z][a-z\d+.-]*:|\/|#)/i.test(target)) continue
+    const path = target.split('#')[0]?.split('?')[0] ?? ''
+    if (!path) continue
+    if (filter && !filter(path)) continue
+    targets.push(target)
+  }
+  void file
+  return targets
+}
+
+function collectBrokenLocalLinks(
+  root: string,
+  file: string,
+  markdown: string,
+  issues: string[],
+  filter?: (rawPath: string) => boolean,
+): void {
+  const label = relative(root, file)
+  for (const target of collectLocalLinkTargets(file, markdown, filter)) {
+    const path = target.split('#')[0]?.split('?')[0] ?? ''
+    if (path && !existsSync(resolve(dirname(file), path))) {
+      issues.push(`${label}: missing local link ${target}`)
+    }
+  }
 }
 
 function markdownFiles(directory: string): string[] {
@@ -76,8 +144,11 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 if (import.meta.main) {
-  const audit = auditCanonicalDocuments(resolve(import.meta.dirname, '..'))
-  for (const issue of audit.issues) console.error(issue)
-  console.log(`Canonical docs: ${audit.checked} checked; ${audit.issues.length} issues`)
-  if (audit.issues.length > 0) process.exitCode = 1
+  const root = resolve(import.meta.dirname, '..')
+  const canonicalAudit = auditCanonicalDocuments(root)
+  const exampleAudit = auditExampleLinks(root)
+  for (const issue of [...canonicalAudit.issues, ...exampleAudit.issues]) console.error(issue)
+  console.log(`Canonical docs: ${canonicalAudit.checked} checked; ${canonicalAudit.issues.length} issues`)
+  console.log(`Example docs: ${exampleAudit.checked} checked; ${exampleAudit.issues.length} issues`)
+  if (canonicalAudit.issues.length > 0 || exampleAudit.issues.length > 0) process.exitCode = 1
 }
