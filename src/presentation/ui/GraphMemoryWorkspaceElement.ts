@@ -14,12 +14,13 @@ import {
 	mountGraphPlatformWorkspace,
 } from "@/presentation/ui/GraphPlatformWorkspace.js";
 
-const BaseHTMLElement: typeof HTMLElement =
-	typeof HTMLElement !== "undefined"
+function getBaseHTMLElement(): typeof HTMLElement {
+	return typeof HTMLElement !== "undefined"
 		? HTMLElement
 		: (class {} as typeof HTMLElement);
+}
 
-export class GraphMemoryWorkspaceElement extends BaseHTMLElement {
+export class GraphMemoryWorkspaceElement extends getBaseHTMLElement() {
 	static get observedAttributes(): string[] {
 		return ["mode", "endpoint-base", "title", "version", "table", "view"];
 	}

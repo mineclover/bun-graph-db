@@ -1,6 +1,7 @@
 import { CreateAttributeTypeUseCase } from '@/application/use-cases/attribute-types/CreateAttributeType.js'
 import { CreateAttributeUseCase } from '@/application/use-cases/attributes/CreateAttribute.js'
 import { ActivateDocUseCase } from '@/application/use-cases/docs/ActivateDoc.js'
+import { ForeignKeyIntegrityService } from '@/application/services/ForeignKeyIntegrityService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
 import { CreateDocUseCase } from '@/application/use-cases/docs/CreateDoc.js'
 import { DeleteDocUseCase } from '@/application/use-cases/docs/DeleteDoc.js'
@@ -239,6 +240,19 @@ export function registerUseCaseModule(container: DIContainer): void {
         c,
         RepositoryTokens.NODE_MUTATION_REPOSITORY,
       )
+      const nodeRelationRepository = await resolveAs<
+        NonNullable<ConstructorParameters<typeof ForeignKeyIntegrityService>[0]['nodeRelationRepository']>
+      >(c, RepositoryTokens.NODE_RELATION_REPOSITORY)
+      const relationTypeRepository = await resolveAs<
+        NonNullable<ConstructorParameters<typeof ForeignKeyIntegrityService>[0]['relationTypeRepository']>
+      >(c, RepositoryTokens.RELATION_TYPE_REPOSITORY)
+      const foreignKeyService = new ForeignKeyIntegrityService({
+        tableRepository,
+        attributeRepository,
+        nodeRepository,
+        nodeRelationRepository,
+        relationTypeRepository,
+      })
       return new CreateNodeUseCase(
         nodeRepository,
         nodeAttributeRepository,
@@ -247,6 +261,7 @@ export function registerUseCaseModule(container: DIContainer): void {
         simpleLogger,
         projectionService,
         nodeMutationRepository,
+        foreignKeyService,
       )
     },
     [
@@ -256,6 +271,8 @@ export function registerUseCaseModule(container: DIContainer): void {
       RepositoryTokens.ATTRIBUTE_REPOSITORY,
       CommonTokens.TABLE_SCHEMA_PROJECTION_SERVICE,
       RepositoryTokens.NODE_MUTATION_REPOSITORY,
+      RepositoryTokens.NODE_RELATION_REPOSITORY,
+      RepositoryTokens.RELATION_TYPE_REPOSITORY,
     ],
   )
 
@@ -379,6 +396,19 @@ export function registerUseCaseModule(container: DIContainer): void {
         c,
         RepositoryTokens.NODE_MUTATION_REPOSITORY,
       )
+      const nodeRelationRepository = await resolveAs<
+        NonNullable<ConstructorParameters<typeof ForeignKeyIntegrityService>[0]['nodeRelationRepository']>
+      >(c, RepositoryTokens.NODE_RELATION_REPOSITORY)
+      const relationTypeRepository = await resolveAs<
+        NonNullable<ConstructorParameters<typeof ForeignKeyIntegrityService>[0]['relationTypeRepository']>
+      >(c, RepositoryTokens.RELATION_TYPE_REPOSITORY)
+      const foreignKeyService = new ForeignKeyIntegrityService({
+        tableRepository,
+        attributeRepository,
+        nodeRepository,
+        nodeRelationRepository,
+        relationTypeRepository,
+      })
       return new UpdateNodeUseCase(
         nodeRepository,
         nodeAttributeRepository,
@@ -387,6 +417,7 @@ export function registerUseCaseModule(container: DIContainer): void {
         simpleLogger,
         projectionService,
         nodeMutationRepository,
+        foreignKeyService,
       )
     },
     [
@@ -396,6 +427,8 @@ export function registerUseCaseModule(container: DIContainer): void {
       RepositoryTokens.ATTRIBUTE_REPOSITORY,
       CommonTokens.TABLE_SCHEMA_PROJECTION_SERVICE,
       RepositoryTokens.NODE_MUTATION_REPOSITORY,
+      RepositoryTokens.NODE_RELATION_REPOSITORY,
+      RepositoryTokens.RELATION_TYPE_REPOSITORY,
     ],
   )
 

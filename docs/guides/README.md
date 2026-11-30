@@ -56,6 +56,19 @@ Welcome to Bun Graph Database user documentation!
    - 영속 `Float32Array` 임베딩·4-신호 RRF 하이브리드 검색·JSONL 재해 복구·표 동기화 큐 운영
    - **운영자 및 배포 관리자를 위한 공식 가이드**
 
+8. **[플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)](./PLATFORM_UI_AND_WORKSPACE.md)**
+   - Web Studio 8대 뷰(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), Self-Documentation 허브(`설명서`), Query Composer(`간편 입력`), Graphology/ERD
+9. **[실전 활용 정의 및 기능 성숙도 매트릭스](./USE_CASES_AND_CAPABILITIES.md)**
+   - 8대 실전 활용 시나리오, Tree/DAG 계층 모델링 및 SDL 리졸버 검증 현황
+10. **[Web Embedded · EmbeddingGemma-2 · IA · AI Memory 가이드](./EMBEDDED_WEB_AND_AI_MEMORY.md)**
+   - 브라우저 WASM SQLite(`bun-graph-db/core`), IndexedDB 스냅샷, 5-신호 AI 메모리
+
+### Additional Operations, Usage & Reference Notes
+- **[Usage Guide (English)](./USAGE_GUIDE.md)** & **[Backup & Restore Guide](./BACKUP_RESTORE_GUIDE.md)**
+- **[cURL Driven Development](./CURL_DRIVEN_DEVELOPMENT.md)** & **[Port Management](./PORT_MANAGEMENT.md)**
+- **[Template MCP Extension Guide](./TEMPLATE_MCP_EXTENSION_GUIDE.md)**
+- **[문서 아카이브 (`docs/archive/`)](../archive/README.md)** — `TASK-001`, `TASK-002`, 초기 로드맵 및 과거 평가 보관소
+
 ---
 
 ## 🚀 Quick Start
@@ -348,7 +361,7 @@ Found an error or want to improve the guides?
 ---
 
 **Document Version**: 1.0.0
-**Last Updated**: 2026-11-27
+**Last Updated**: 2026-11-30
 **Maintained by**: Bun Graph DB Team
 
 **Feedback**: Please submit feedback via [GitHub Issues](https://github.com/your-username/bun-graph-db/issues)

@@ -31,6 +31,7 @@ import {
 	startFetchHttpServer,
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
+import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
 import {
 	handleOpsOrStudioRoute,
 	recordHttpResponseMetric,
@@ -107,6 +108,10 @@ async function markDirtyIfMcpSucceeded(
 	return response;
 }
 
+/**
+ * @doc [[McpAndApiSpec#REQ-HTTP-001]]
+ * @responsibility Node 26 기반 통합 GraphQL, REST, MCP 및 Web Studio HTTP 서버 기동
+ */
 export async function startStandaloneServer(
 	argv: string[] = process.argv.slice(2),
 ): Promise<void> {
@@ -530,6 +535,16 @@ export async function startStandaloneServer(
 			);
 		}
 
+		if (pathname.startsWith("/api/diagrams")) {
+			const diagramResponse = await handleDiagramRoute(
+				request,
+				url,
+				surface.iaService,
+			);
+			if (diagramResponse) {
+				return record(metrics, request, pathname, diagramResponse, startedAt);
+			}
+		}
 		if (pathname.startsWith("/api/")) {
 			return record(
 				metrics,

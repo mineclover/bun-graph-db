@@ -2,7 +2,7 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-29"
+lastVerified: "2026-11-30"
 ---
 
 # Bun Graph DB MCP 참조
@@ -66,6 +66,8 @@ curl -X POST http://localhost:4141/mcp \
 
 AI Memory 도구(`memory-remember`, `memory-recall`, `memory-consolidate`, `memory-context-window`, `memory-stats`) 중 `memory-stats`는 읽기 전용 전역 도구로, 선택적 `namespace`를 받아 전체 메모리 수·종류·상태별 집계·임베딩 수·토픽 수를 반환한다.
 
+다이어그램 내보내기 도구(`diagram-export-dot`, `diagram-export-graphology`) 역시 읽기 전용 전역 도구로, `mode` (`graph` | `erd` / `schema`), `tableIdentifier`, `focusNodeId`, `relationTypes`, `rankdir` (`LR` | `TB`), `title`을 받아 Graphviz/GraphiForge 호환 DOT 문자열 또는 표준 `graphology` `SerializedGraph` JSON과 노드/엣지/테이블 통계를 반환한다([Role 5: GraphiForge Diagrams](../../examples/graphiforge-styled-diagrams/README.md)).
+
 ## Stdio 트랜스포트 및 공식 SDK 스펙 적합성 검증
 
 - **Stdio MCP (`bun-graph-db/mcp-stdio`)**: `pnpm run mcp:stdio` 또는 `npx graph-memory mcp --database-path ./data/graph-memory.sqlite`로 Claude Desktop·Cursor용 line-delimited JSON-RPC 2.0 서버를 실행합니다(`--table <id>`로 단일 테이블 격리 가능, [MCP AI Memory 데모](../../examples/mcp-ai-memory/README.md) 및 [Spec Lineage / Sub-MCP 데모](../../examples/spec-lineage-openapi/README.md) · [전체 데모 허브](../../examples/README.md) 참조). 내부 로그는 `stderr`로 우회해 `stdout` JSON-RPC 스트림을 순수하게 유지하며, `stdin` EOF 시 정상 종료합니다.
@@ -80,3 +82,9 @@ pnpm run typecheck
 ```
 
 과거 프록시 비율·고정 도구 수·성능 수치는 현재 계약의 일부가 아니므로 이 참조 문서에서 다루지 않는다. 새 도구는 GraphQL 구현, 단일 MCP 계약, 권한 메타데이터, 계약 테스트를 같은 변경에서 갱신해야 한다.
+
+## 관련 MCP 참고 문서
+
+- [MCP 시스템 아키텍처](./MCP_SYSTEM_ARCHITECTURE.md)
+- [MCP 데모 설정 가이드](./MCP_DEMO_SETUP.md)
+- [MCP 도구 확장 레퍼런스](./MCP_TOOLS_EXTENSION_REFERENCE.md)

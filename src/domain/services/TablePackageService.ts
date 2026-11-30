@@ -15,7 +15,7 @@ import type {
   TableTemplatesExport,
 } from '@/core/types/TablePackage.js'
 import type { DIContainer } from '@/infrastructure/container/DIContainer.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { DomainException } from '@/shared/exceptions/DomainException.js'
 import type { SafeJsonValue } from '@/shared/utils/safeJson.js'
 import { QueryTemplate } from '../entities/QueryTemplate.js'

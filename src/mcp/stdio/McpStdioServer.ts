@@ -144,6 +144,10 @@ function formatConsoleArgs(args: readonly unknown[]): string {
 		.join(" ");
 }
 
+/**
+ * @doc [[McpAndApiSpec#REQ-MCP-002]]
+ * @responsibility Claude Desktop/Cursor 연동을 위한 순수 stdout JSON-RPC 2.0 Stdio MCP 서버 실행
+ */
 export async function startMcpStdioServer(
 	options: McpStdioServerOptions = {},
 ): Promise<McpStdioServerHandle> {

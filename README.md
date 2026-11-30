@@ -10,7 +10,7 @@
 [![Quality Gates](https://img.shields.io/badge/Build%20%2B%20Typecheck%20%2B%20Lint-Passing-brightgreen)](./docs/README.md)
 [![Test Status](https://img.shields.io/badge/pnpm%20run%20test-Passing-brightgreen)](./docs/development/TESTING.md)
 [![Documentation](https://img.shields.io/badge/Docs-Complete-blue)](./docs/README.md)
-[![Last Updated](https://img.shields.io/badge/Updated-2026--11--29-blue)](#)
+[![Last Updated](https://img.shields.io/badge/Updated-2026--11--30-blue)](#)
 
 ## ⚡ 빠른 시작
 
@@ -40,16 +40,16 @@ curl -X POST http://localhost:4141/graphql -H "Content-Type: application/json" \
 ### 📦 패키지 엔트리포인트 (`.js` + `.d.ts`)
 
 - `bun-graph-db/core` — 그래프·IA·5-신호 AI 메모리·Typed EAV 전용 **제로-의존(Zero External Deps, Zero `node:*`)** 헤드리스 SDK (`createHeadlessGraphDb`, `IndexedDbSnapshotStorage`)
-- `bun-graph-db/ui` — 제로-프레임워크 작성·시각화 플랫폼 UI 및 `<graph-memory-workspace>` Web Component (6대 뷰 `table`/`outline`/`board`/`graph`/`timeline`/`audit`, `createLocalHeadlessClient`/`createRemoteHttpClient`, `PLATFORM_UI_CSS`, [플랫폼 UI 가이드](docs/guides/PLATFORM_UI_AND_WORKSPACE.md))
+- `bun-graph-db/ui` — 제로-프레임워크 작성·시각화 플랫폼 UI 및 `<graph-memory-workspace>` Web Component (8대 뷰 `table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`, Self-Documentation 허브 + Schema/FK Builder + GraphQL Query Composer + Graphology Interactive, `createLocalHeadlessClient`/`createRemoteHttpClient`, `PLATFORM_UI_CSS`, [플랫폼 UI 가이드](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [시각화 계약 명세](docs/architecture/visualization-contract.md))
 - `bun-graph-db/embedded` — Browser WASM (`sql.js`/`sqlite-wasm`) 및 Cloudflare DO 풀스택 임베디드 (`createEmbeddedWebGraphDb`, `createPortableGraphNode`)
 - `bun-graph-db/mcp-stdio` — Claude/Cursor용 line-delimited JSON-RPC 2.0 Stdio MCP (`startMcpStdioServer`)
-- `bun-graph-db/cli` (`graph-memory` / `bun-graph-db` 바이너리) — `init`, `inspect`, `mcp`, `serve`, `backup`, `restore`
+- `bun-graph-db/cli` (`graph-memory` / `bun-graph-db` 바이너리) — `init`, `inspect`, `mcp`, `serve`, `diagram`, `backup`, `restore`
 - `bun-graph-db` — 풀스택 Node.js 26 standalone 서버
 
-### 🎯 4대 실전 역할 & 실행 데모 ([전체 데모 허브](examples/README.md))
+### 🎯 5대 실전 역할 & 실행 데모 ([전체 데모 허브](examples/README.md))
 
 ```bash
-pnpm run demo:all   # 4개 역할 데모 일괄 검증
+pnpm run demo:all   # 5개 역할 데모 일괄 검증
 ```
 
 | 역할 | 데모 / 실행 명령 | 핵심 구성 |
@@ -58,38 +58,45 @@ pnpm run demo:all   # 4개 역할 데모 일괄 검증
 | **2. 스펙 계보 & OpenAPI 투영 그래프** | `pnpm run demo:spec` | [examples/spec-lineage-openapi/](examples/spec-lineage-openapi/README.md) · `product-spec` · 의존성 체인·PageRank·SCC |
 | **3. 브라우저 오프라인 플랫폼 (`./core` + `./ui`)** | `pnpm run demo:web` (`--serve --port 8413`) | [examples/web-embedded-ia-memory/](examples/web-embedded-ia-memory/README.md) · `sql.js` + `<graph-memory-workspace>` + IndexedDB |
 | **4. Cloudflare Durable Object Worker** | `pnpm run demo:cf` | [examples/cloudflare-do-worker/](examples/cloudflare-do-worker/README.md) · `CloudflareSingleNodeWorker` + `DoSqliteDatabase` |
+| **5. 그래프 & 스키마 ERD 다이어그램 (GraphiForge)** | `pnpm run demo:diagram` | [examples/graphiforge-styled-diagrams/](examples/graphiforge-styled-diagrams/README.md) · `diagram-export-dot` · `/api/diagrams/*` · `graph-memory diagram` |
 
 ## 📌 검증 스냅샷
 
-2026-11-29 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
+2026-11-30 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
 
 - `pnpm run check:static` (`check:embedded` + `check:docs` + `ci:versions` + `check:biome` + `typecheck` + `typecheck:contract` + `typecheck:benchmark` + `check:codegen` + `build` + `.d.ts` 생성) 통과
 - `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개, 전체 exports/bin/`.d.ts` 계약) 통과
 - `pnpm run check:mcp-spec` (`@modelcontextprotocol/server` 공식 스키마 기반 LTS `2025-11-25` & Modern `2026-07-28`, `memory-stats`, `/sub/:tableId/mcp` 적합성 검증) 통과
 - `pnpm run test:golden` (핵심 10대 기능군 골든 데이터셋 3-런타임 교차 검증) 통과 ([GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md))
 - `pnpm run test:lanes:audit` 및 `pnpm run test` (Vitest 5 기반 4개 레인 전체 142개 테스트 파일) 통과
-- 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 6대 뷰, `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지·CORS·`memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
+- 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 8대 뷰 · Self-Documentation 허브(`설명서`) · 선언적 외래 키 무결성 `ColumnConfig.reference` · Schema Builder · 자동 완성 GraphQL Query Composer · Graphology Interactive/JSON · `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지 · CORS · `memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - `pnpm run projection:check` (`oa-sdk` OpenAPI 3.2 스키마 투영 계약) 통과
 - `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
-- 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 4종 실전 데모 제공
+- 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 5종 실전 데모 제공
 
-운영 배포·권한·백업·마이그레이션 기준은 [운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)를, 초기 평가 이력(역사적 스냅샷)은 [초기 시스템 평가(2026-03-30)](docs/development/SYSTEM_EVALUATION_2026-03-30.md)를 참고하세요.
+운영 배포·권한·백업·마이그레이션 기준은 [운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)를, 초기 평가 이력(역사적 스냅샷)은 [초기 시스템 평가(2026-03-30)](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를 참고하세요.
 
 ---
 
 ## 🎯 무엇을 할 수 있나요?
 
-### 그래프 데이터 저장
-연결된 데이터를 타입이 지정된 관계, 유연한 스키마, 강력한 탐색 알고리즘으로 저장하고 조회합니다.
+### 1. 노코드 스키마 & 외래 키(FK) 설계 (`+ Table`)
+Web Studio(`/studio`)에서 코드나 마이그레이션 작성 없이 테이블, 컬럼 타입/필수 여부, 다른 테이블을 가리키는 외래 키(`FK -> targetTable`)를 직접 설계합니다.
 
-### 템플릿 시스템
-재사용 가능한 쿼리 패턴을 버전 관리, 사용 분석, 자동 AI 도구 생성과 함께 만듭니다.
+### 2. 테이블 자기 설명 허브 (`설명서`)
+내가 만든 테이블의 한줄 소개, 컬럼·FK 사전, 5종 카테고리(`사용법`·`가이드`·`구조 명세`·`예시`·`일반 메모`) 버전별 마크다운 문서를 관리하고 `.md` 핸드북으로 내보냅니다. 작성한 설명은 입력 폼 힌트·표 헤더·관계 지도에 즉시 공유됩니다.
 
-### AI 통합
-Claude 같은 AI 어시스턴트가 데이터 기능을 발견하고 사용할 수 있게 합니다.
+### 3. API 코드 없는 자동 완성 입력 (`간편 입력`)
+`QueryComposerViewPlugin`이 스키마를 읽어 GraphQL `createNode` / `searchNodes` 템플릿과 입력 폼(FK 대상 드롭다운 포함)을 자동 생성하므로 API를 손수 작성하지 않고도 데이터를 저장·조회할 수 있습니다.
 
-### 일괄 작업
-수천 개의 레코드를 트랜잭션 안전성, 진행 모니터링, 자동 롤백과 함께 효율적으로 처리합니다.
+### 4. 전체 구조 시각화 (`관계 지도`: Graphology · GraphiForge ERD)
+`Graphology Interactive` 카드 캔버스와 15종 테마 · 9종 라우팅을 지원하는 `GraphiForge` 서버 SVG/DOT 엔진으로 테이블 간 FK 의존성과 노드 관계 체인을 드래그·강조·내보내기할 수 있습니다.
+
+### 5. 그래프 탐색 · 5-신호 AI 메모리 · 듀얼 MCP 연동
+BFS/Dijkstra/Tarjan SCC/PageRank 탐색, Tree/DAG 계층 구조, FTS5 + `EmbeddingGemma-2` 하이브리드 검색, AI 장기 메모리와 `/mcp` · `/sub/:tableId/mcp` 및 Stdio MCP(`2026-07-28` / `2025-11-25` LTS)를 기본 제공합니다.
+
+### 6. 브라우저 오프라인 WASM · 단일 노드 엣지 배포
+외부 의존성 0개의 `bun-graph-db/core` · `bun-graph-db/ui` SDK로 브라우저(`sql.js` + IndexedDB 스냅샷)와 `Cloudflare Durable Objects` SQLite까지 동일 API로 실행합니다.
 
 ---
 
@@ -169,15 +176,16 @@ tests/
 - **[AI 통합 설정](docs/guides/MCP_SETUP_GUIDE.md)** - Claude 연동
 
 ### 개발자 및 운영자용
-- **[플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)](docs/guides/PLATFORM_UI_AND_WORKSPACE.md)** - `<graph-memory-workspace>`, 6대 뷰 플러그인, `FieldEditorRegistry`, Saved Views, CSS 토큰 커스터마이징
+- **[플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)](docs/guides/PLATFORM_UI_AND_WORKSPACE.md)** - `<graph-memory-workspace>`, 8대 뷰 플러그인(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), Self-Documentation 허브(`설명서`), `FieldEditorRegistry`, Saved Views, CSS 토큰 커스터마이징
+- **[시각화 계약 명세 (`visualization-contract.md`)](docs/architecture/visualization-contract.md)** - `ViewDataSlice`, `IVisualizationPlugin.supports`, Graphology/GraphiForge 인코딩 및 `ViewIntent` 계약
 - **[Web Embedded · IA · AI Memory 가이드](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)** - `bun-graph-db/core`·`bun-graph-db/embedded`, IndexedDB, `google/embeddinggemma-2`, 5-신호 메모리
 - **[운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)** - 기동, 역할·테이블 권한, 마이그레이션, 하이브리드 검색, JSONL 재해 복구, 품질 게이트
-- **[실전 활용 정의 및 기능 성숙도 매트릭스](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 6대 활용 시나리오, 계층 구조(Tree/DAG) 가이드, SDL 연결 현황
+- **[실전 활용 정의 및 기능 성숙도 매트릭스](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 8대 활용 시나리오, 계층 구조(Tree/DAG) 가이드, SDL 연결 현황
 - **[아키텍처 개요](docs/architecture/overview.md)** - 모듈형 모놀리스 계층과 운영 경계
 - **[GraphQL 필드 탐색 계약과 계층 경계](docs/architecture/graph-traversal.md)** - BFS·Dijkstra/Yen·계층 쿼리 계약
 - **[Cloudflare 단일 노드 아키텍처 검토](docs/architecture/cloudflare-single-node.md)** - Durable Object SQLite Phase 1 및 `PortableBootstrap`
 - **[개발 가이드](docs/development/DEVELOPMENT_ENVIRONMENT_GUIDE.md)** - 기여 & 설정
-- **[초기 시스템 평가 (2026-03-30 스냅샷)](docs/development/SYSTEM_EVALUATION_2026-03-30.md)** - 초기 검증 이력과 known issues 참고용
+- **[초기 시스템 평가 · 문서 아카이브](docs/archive/README.md)** - 과거 스냅샷([2026-03-30 평가](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)) 및 이력 보관소
 - **[스키마 Projection 실험](docs/development/SCHEMA_PROJECTION_EXPERIMENT.md)** - 동적 테이블 스키마를 `$defs`/`$ref` projection으로 만들고 MCP/runtime validation에 연결
 - **[테스팅 전략](docs/development/TESTING.md)** - 품질 보증
 - **[리포지토리 패턴](docs/architecture/ARCHITECTURE_OVERVIEW.md)** - 데이터 접근

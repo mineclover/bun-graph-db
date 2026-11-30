@@ -1,6 +1,6 @@
 # 의존성 주입 시스템 상세 설계
 
-> **이 문서는 [REFACTOR_SPECIFICATION.md](./REFACTOR_SPECIFICATION.md)의 의존성 주입 부분을 상세히 다룹니다.**
+> **이 문서는 `REFACTOR_SPECIFICATION.md` (보관된 초기 리팩토링 설계서)의 의존성 주입 부분을 상세히 다루며, 현행 구조는 [아키텍처 개요](../architecture/overview.md)를 참고하세요.**
 
 ## 🎯 DI 전환 목표
 

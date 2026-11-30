@@ -1,6 +1,6 @@
 # 🏗️ Comprehensive System Architecture
 
-> **역사적 설계 기록**: 이 문서의 고정 도구 수, 프록시 비율, 성능 수치는 현재 운영 계약이나 검증 결과가 아니다. 현재 서비스 구조는 [아키텍처 개요](./architecture/overview.md), MCP 계약은 [MCP 참조](./mcp/README.md)를 따른다.
+> **역사적 설계 기록**: 이 문서의 고정 도구 수, 프록시 비율, 성능 수치는 현재 운영 계약이나 검증 결과가 아니다. 현재 서비스 구조는 [아키텍처 개요](../architecture/overview.md), MCP 계약은 [MCP 참조](../mcp/README.md)를 따른다.
 
 **버전**: 3.0.0
 **최종 업데이트**: 2025-09-25

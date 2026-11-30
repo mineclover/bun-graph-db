@@ -1,6 +1,7 @@
 import type { UpdateNodeInput, UpdateNodeOutput } from '@/application/dtos/NodeDto.js'
 import { fromEntity as nodeFromEntity } from '@/application/dtos/NodeDto.js'
 import type { ILogger } from '@/application/ports/ILogger.js'
+import type { ForeignKeyIntegrityService } from '@/application/services/ForeignKeyIntegrityService.js'
 import type { TableSchemaProjectionProvider } from '@/application/use-cases/nodes/CreateNode.js'
 import {
   projectionDiagnosticErrors,
@@ -37,6 +38,7 @@ export class UpdateNodeUseCase {
     private readonly logger: ILogger,
     private readonly projectionProvider?: TableSchemaProjectionProvider,
     private readonly nodeMutationRepository?: INodeMutationRepository,
+    private readonly foreignKeyService?: ForeignKeyIntegrityService,
   ) {}
 
   async execute(nodeId: string, input: UpdateNodeInput): Promise<UpdateNodeOutput> {
@@ -114,6 +116,8 @@ export class UpdateNodeUseCase {
         }
       }
 
+      await this.foreignKeyService?.validateForeignKeys(existingTableId as TableId, attributes)
+
       const hasNodeFieldUpdates = Object.values(updateFields).some((value) => value !== undefined)
       const updatedNode = this.nodeMutationRepository
         ? await this.nodeMutationRepository.update(nodeId as NodeId, updateFields, attributeMutations)
@@ -124,6 +128,12 @@ export class UpdateNodeUseCase {
           attributeMutations,
           hasNodeFieldUpdates,
         )
+
+      await this.foreignKeyService?.syncForeignKeyRelations(
+        existingTableId as TableId,
+        nodeId as NodeId,
+        attributes,
+      )
 
       const attributeValues = await this.loadNodeAttributeValues(
         nodeId as NodeId,

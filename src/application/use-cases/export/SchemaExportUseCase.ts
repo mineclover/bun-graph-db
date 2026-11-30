@@ -6,7 +6,7 @@ import type { INodeRelationRepository } from '@/domain/repositories/INodeRelatio
 import type { INodeRepository } from '@/domain/repositories/INodeRepository.js'
 import type { IRelationTypeRepository } from '@/domain/repositories/IRelationTypeRepository.js'
 import type { ITableRepository } from '@/domain/repositories/ITableRepository.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.ts'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import type { SafeJsonValue } from '@/shared/utils/safeJson.js'
 
 export interface SchemaExportOptions {

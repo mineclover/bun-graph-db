@@ -1,3 +1,29 @@
+export {
+	buildSchemaErdRelations,
+	computeDiagramSubgraph,
+	type DiagramDotExportResult,
+	type DiagramMode,
+	type ErdSchemaRelationInput,
+	type ErdSchemaTableInput,
+	exportGraphToDot,
+	exportSchemaToErdDot,
+	GRAPHIFORGE_ROUTING_MODES,
+	GRAPHIFORGE_ROUTING_MODE_SET,
+	GRAPHIFORGE_THEME_IDS,
+	GRAPHIFORGE_THEME_PRESETS,
+	type GraphiForgeRoutingMode,
+	type GraphiForgeThemePresetId,
+	type GraphiForgeThemePresetMeta,
+} from "@/application/services/DiagramDotExporter.js";
+export {
+	exportSchemaToGraphology,
+	exportSubgraphToGraphology,
+	type GraphologyEdgeEntry,
+	type GraphologyNodeEntry,
+	type GraphologySchemaExportOptions,
+	type GraphologySubgraphExportOptions,
+	type SerializedGraphologyGraph,
+} from "@/application/services/GraphologyExporter.js";
 export { EMBEDDED_STUDIO_CSS as PLATFORM_UI_CSS } from "@/generated/embedded-assets.js";
 export {
 	AuthoringCommandStack,
@@ -17,38 +43,59 @@ export {
 } from "@/presentation/ui/clients/RemoteHttpClient.js";
 export {
 	buildFallbackColumnProfile,
+	buildTableHandbookMarkdown,
 	computeGraphAnalytics,
+	synthesizeSchemaTemplates,
+	synthesizeTableDocDraft,
 	UI_VIEWS_TABLE_IDENTIFIER,
 	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
+export {
+	mountSchemaBuilderDialog,
+	type SchemaBuilderController,
+} from "@/presentation/ui/components/SchemaBuilderDialog.js";
 export type {
 	AuthoringCommand,
+	AutoQueryTemplateSummary,
 	ChangeScope,
 	CreateRowCommand,
+	CreateTableSchemaInput,
 	DependencyGraphQuery,
+	DiagramRendererCapabilities,
+	DiagramRendererKind,
+	DiagramRenderRequest,
+	DiagramRenderResult,
+	DiagramViewMode,
+	DiagramViewState,
 	FieldEditorContext,
 	FieldEditorSpec,
+	GraphQLRunResult,
 	GraphSubgraph,
 	GraphSubgraphEdge,
 	GraphSubgraphNode,
 	IGraphPlatformClient,
 	IVisualizationPlugin,
 	MoveHierarchyCommand,
+	PlatformDocCategory,
 	PlatformMode,
 	PlatformRelation,
 	PlatformRelationType,
 	PlatformRow,
 	PlatformSignalBreakdown,
+	PlatformTableDoc,
 	PlatformTableSummary,
 	PlatformValidationIssue,
 	PlatformValidationReport,
 	RelationCommand,
 	SavedViewConfig,
+	SaveTableDocCommand,
+	SchemaColumnDraft,
 	UpdateRowCommand,
 	ViewDataSlice,
 	ViewIntent,
 	ViewPluginId,
 } from "@/presentation/ui/contracts.js";
+export { createQueryComposerViewPlugin } from "@/presentation/ui/views/QueryComposerViewPlugin.js";
 export {
 	GraphMemoryWorkspaceElement,
 	registerGraphMemoryWorkspace,
@@ -60,6 +107,7 @@ export {
 } from "@/presentation/ui/GraphPlatformWorkspace.js";
 export { createAuditViewPlugin } from "@/presentation/ui/views/AuditViewPlugin.js";
 export { createBoardViewPlugin } from "@/presentation/ui/views/BoardViewPlugin.js";
+export { createDocsViewPlugin } from "@/presentation/ui/views/DocsViewPlugin.js";
 export { createGraphViewPlugin } from "@/presentation/ui/views/GraphViewPlugin.js";
 export { createOutlineViewPlugin } from "@/presentation/ui/views/OutlineViewPlugin.js";
 export { createTableViewPlugin } from "@/presentation/ui/views/TableViewPlugin.js";

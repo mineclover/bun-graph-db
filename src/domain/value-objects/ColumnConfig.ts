@@ -27,6 +27,23 @@ export type ColumnSemanticRole = (typeof COLUMN_SEMANTIC_ROLES)[number]
 const VALID_ROLES = new Set<string>(COLUMN_SEMANTIC_ROLES)
 const VALID_DIMENSIONS = new Set<number>([128, 256, 512, 768])
 
+export const COLUMN_REFERENCE_CARDINALITIES = ['1:1', 'N:1', '1:N', 'N:M'] as const
+export type ColumnReferenceCardinality = (typeof COLUMN_REFERENCE_CARDINALITIES)[number]
+
+export const COLUMN_REFERENCE_DELETE_ACTIONS = ['restrict', 'cascade', 'set-null'] as const
+export type ColumnReferenceDeleteAction = (typeof COLUMN_REFERENCE_DELETE_ACTIONS)[number]
+
+const VALID_CARDINALITIES = new Set<string>(COLUMN_REFERENCE_CARDINALITIES)
+const VALID_DELETE_ACTIONS = new Set<string>(COLUMN_REFERENCE_DELETE_ACTIONS)
+
+export interface ColumnReferenceConfig {
+  targetTable: string
+  cardinality?: ColumnReferenceCardinality
+  onDelete?: ColumnReferenceDeleteAction
+  relationType?: string
+  syncRelation?: boolean
+}
+
 export interface ColumnEmbeddingOption {
   enabled: boolean
   sourceColumns?: string[]
@@ -48,6 +65,7 @@ export interface ColumnConfig {
   displayOrder?: number
   hidden?: boolean
   embedding?: ColumnEmbeddingOption
+  reference?: ColumnReferenceConfig
 }
 
 export interface TableColumnSummary {
@@ -73,6 +91,7 @@ export interface TableColumnProfile {
   enumConstraints: Record<string, string[]>
   defaultValues: Record<string, SafeJsonValue>
   embeddingColumns: Array<{ identifier: string; config: ColumnEmbeddingOption }>
+  foreignKeyColumns: Array<{ identifier: string; reference: ColumnReferenceConfig }>
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -103,6 +122,27 @@ export function validateColumnConfig(config: ColumnConfig): void {
     throw new ValidationException(
       `Invalid column embedding dimension '${config.embedding.dimension}'; supported: 128, 256, 512, 768`,
     )
+  }
+  if (config.reference !== undefined) {
+    if (typeof config.reference.targetTable !== 'string' || config.reference.targetTable.trim().length === 0) {
+      throw new ValidationException('Column reference.targetTable must be a non-empty string')
+    }
+    if (config.reference.cardinality !== undefined && !VALID_CARDINALITIES.has(config.reference.cardinality)) {
+      throw new ValidationException(
+        `Invalid column reference cardinality '${String(config.reference.cardinality)}'`,
+      )
+    }
+    if (config.reference.onDelete !== undefined && !VALID_DELETE_ACTIONS.has(config.reference.onDelete)) {
+      throw new ValidationException(
+        `Invalid column reference onDelete '${String(config.reference.onDelete)}'`,
+      )
+    }
+    if (
+      config.reference.relationType !== undefined &&
+      (typeof config.reference.relationType !== 'string' || config.reference.relationType.trim().length === 0)
+    ) {
+      throw new ValidationException('Column reference.relationType must be a non-empty string when provided')
+    }
   }
 }
 
@@ -160,6 +200,22 @@ export function extractColumnConfig(metadata: unknown): ColumnConfig | undefined
       emb.dimension = raw.embedding.dimension as 128 | 256 | 512 | 768
     }
     config.embedding = emb
+  }
+  if (isPlainRecord(raw.reference) && typeof raw.reference.targetTable === 'string' && raw.reference.targetTable.trim().length > 0) {
+    const ref: ColumnReferenceConfig = { targetTable: raw.reference.targetTable.trim() }
+    if (typeof raw.reference.cardinality === 'string' && VALID_CARDINALITIES.has(raw.reference.cardinality)) {
+      ref.cardinality = raw.reference.cardinality as ColumnReferenceCardinality
+    }
+    if (typeof raw.reference.onDelete === 'string' && VALID_DELETE_ACTIONS.has(raw.reference.onDelete)) {
+      ref.onDelete = raw.reference.onDelete as ColumnReferenceDeleteAction
+    }
+    if (typeof raw.reference.relationType === 'string' && raw.reference.relationType.trim().length > 0) {
+      ref.relationType = raw.reference.relationType.trim()
+    }
+    if (typeof raw.reference.syncRelation === 'boolean') {
+      ref.syncRelation = raw.reference.syncRelation
+    }
+    config.reference = ref
   }
 
   return Object.keys(config).length > 0 ? config : undefined
@@ -222,6 +278,7 @@ export function resolveTableColumnSchema(
   const enumConstraints: Record<string, string[]> = {}
   const defaultValues: Record<string, SafeJsonValue> = {}
   const embeddingColumns: Array<{ identifier: string; config: ColumnEmbeddingOption }> = []
+  const foreignKeyColumns: Array<{ identifier: string; reference: ColumnReferenceConfig }> = []
 
   for (const col of columns) {
     const cfg = col.config
@@ -243,6 +300,9 @@ export function resolveTableColumnSchema(
     if (cfg.embedding?.enabled) {
       embeddingColumns.push({ identifier: col.identifier, config: cfg.embedding })
     }
+    if (cfg.reference?.targetTable) {
+      foreignKeyColumns.push({ identifier: col.identifier, reference: cfg.reference })
+    }
   }
 
   return {
@@ -258,6 +318,7 @@ export function resolveTableColumnSchema(
     enumConstraints,
     defaultValues,
     embeddingColumns,
+    foreignKeyColumns,
   }
 }
 

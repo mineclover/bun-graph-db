@@ -4,7 +4,7 @@
 
 > 💡 **용어가 궁금하신가요?** [용어집(GLOSSARY.md)](GLOSSARY.md)에서 모든 용어를 자세히 설명합니다.
 
-> ✅ **2026-11-27 검증 스냅샷**: Node.js `>=26.0.0`(`node:sqlite`) + pnpm `12.21.0` 환경에서 서버 기동, 헬스체크(`/health`, `/api/health`), `createTable`, `createNode`, `searchNodes`, 계층 구조(`getSubtree`/`moveHierarchyNode`), MCP `2026-07-28`/`2025-11-25` LTS, Cloudflare DO SQLite Phase 1(`PortableBootstrap`), JSONL 백업·복원, 4-신호 하이브리드 검색, `pnpm run check:static` 및 `pnpm run test`까지 검증되었습니다. 초기 평가 이력은 [docs/development/SYSTEM_EVALUATION_2026-03-30.md](docs/development/SYSTEM_EVALUATION_2026-03-30.md)를, 운영 절차는 [docs/guides/OPERATIONS_GUIDE.md](docs/guides/OPERATIONS_GUIDE.md)를 참고하세요.
+> ✅ **2026-11-30 검증 스냅샷**: Node.js `>=26.0.0`(`node:sqlite`) + pnpm `12.21.0` 환경에서 **Web Studio (`/studio` 8대 뷰 · Schema/FK Builder · 자기 설명 허브 `설명서` · 자동 완성 Query Composer `간편 입력` · Graphology Interactive & GraphiForge ERD)**, 서버 기동·헬스체크(`/health`, `/api/health`), `createTable`, `createNode`, `searchNodes`, 계층 구조(`getSubtree`/`moveHierarchyNode`), MCP `2026-07-28`/`2025-11-25` LTS, Cloudflare DO SQLite Phase 1(`PortableBootstrap`), JSONL 백업·복원, 4-신호 하이브리드 검색, `pnpm run check:static` 및 `pnpm run test`까지 검증되었습니다. 초기 평가 이력은 [docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를, 운영 절차는 [docs/guides/OPERATIONS_GUIDE.md](docs/guides/OPERATIONS_GUIDE.md)를 참고하세요.
 
 ---
 
@@ -85,7 +85,41 @@ mutation {
 
 ---
 
-## 🚀 5분 실습: 개인 지식 그래프 만들기
+## 🚀 5분 실습 (방법 A: Web Studio에서 코드 없이 시작하기 — 추천)
+
+API 코드를 직접 작성하지 않고도 브라우저에서 **표 설계 → 설명서 관리 → 자동 완성 입력 → 전체 관계 지도 시각화**를 바로 사용할 수 있습니다.
+
+### 0단계: 서버 시작 후 Web Studio 열기
+```bash
+pnpm install
+node --import tsx scripts/init-database.ts
+pnpm run dev
+# 또는 빌드된 실행 파일: node dist/cli/index.js serve --port 4141
+```
+브라우저에서 `http://localhost:4141/studio` 를 엽니다.
+
+### 1단계: `+ Table`로 표 · 컬럼 · 외래키(FK) 만들기
+1. 왼쪽 내 표 목록 옆의 **`+ Table`** 버튼을 누릅니다.
+2. **표 이름**(예: `service_deployments`), **표 설명**, 그리고 필요한 **칸(컬럼)** 이름·타입·**칸 설명**을 적습니다.
+3. 다른 표를 연결하려면 **다른 표 연결(외래 키 / FK)** 드롭다운에서 대상 테이블(예: `spec_components`)을 고른 뒤 저장합니다.
+
+### 2단계: `설명서` 탭에서 내가 만든 구조 스스로 설명하기
+1. 상단 **`설명서`** 탭을 누르면 현재 테이블의 **설명 완성도(%)**와 **테이블 한줄 소개**, **테이블 연결 구조(FK/역참조)**가 한눈에 보입니다.
+2. **컬럼 사전**에서 각 칸의 의미를 적고 `저장`하면, 이후 `간편 입력` 폼과 `표 보기` 헤더에 설명 힌트로 자동 표시됩니다.
+3. **상세 설명서 & 버전 관리**에서 5종 카테고리(`사용법` / `가이드` / `구조 명세` / `예시` / `일반 메모`)를 선택해 **`스키마 기반 자동 초안 생성`**을 누르고 다듬어 `v1`, `v2` 버전으로 저장하거나, **`핸드북 .md 내보내기`**로 내려받을 수 있습니다.
+
+### 3단계: `간편 입력` 탭에서 API 작성 없이 저장·조회하기
+1. 상단 **`간편 입력`** 탭으로 이동합니다.
+2. 위에서 **`새 데이터 넣기`** · **`데이터 찾기`** · **`전체 보기`** 중 원하는 작업 카드를 고르면 GraphQL 템플릿과 입력 폼이 자동 생성됩니다.
+3. 필수 값과 외래키(FK) 대상 행을 드롭다운에서 고른 뒤 **`테이블에 바로 저장`**을 누르면 `ForeignKeyIntegrityService`가 무결성을 검증하고 관계선까지 자동으로 동기화합니다. (고급 사용자는 하단 **자동 생성된 GraphQL 코드** 서랍을 펼쳐 원문 쿼리를 수정·실행할 수 있습니다.)
+
+### 4단계: `관계 지도` 탭에서 전체 테이블 구조 한눈에 보기
+1. 상단 **`관계 지도`** 탭을 선택하고, 모드에서 **`전체 표 지도 (ERD)`**, 렌더러에서 **`자동 그래프 (Graphology)`** 또는 **`스타일 다이어그램 (GraphiForge)`**을 선택합니다.
+2. 표 카드를 드래그해 배치하거나 클릭하면 연결된 외래키(FK) 선이 강조되며, 선택 콜아웃의 **`설명서 보기`** 버튼으로 해당 테이블 설명서로 바로 이동할 수 있습니다.
+
+---
+
+## 🛠️ 5분 실습 (방법 B: GraphQL · API로 직접 그래프 다루기)
 
 ### 1단계: 서버 시작 (30초)
 ```bash
@@ -97,7 +131,7 @@ node --import tsx scripts/init-database.ts
 pnpm run dev
 ```
 
-브라우저에서 `http://localhost:4141/graphql` 열기 ✅
+브라우저에서 `http://localhost:4141/graphql` (GraphiQL) 또는 `http://localhost:4141/studio` (Web Studio) 열기 ✅
 
 ### 2단계: 테이블 만들기 (1분)
 ```graphql
@@ -337,13 +371,16 @@ claude mcp add --transport http notes http://localhost:4141/sub/1/mcp
 
 ### 더 배우기
 1. **[용어집](GLOSSARY.md)** - 모든 용어 상세 설명
-2. **[인터페이스 레퍼런스](docs/api/doc-api-reference.md)** - 모든 작업
-3. **[템플릿 가이드](docs/templates/template-system-guide.md)** - 재사용 쿼리
-4. **[AI 통합 가이드](docs/guides/MCP_SETUP_GUIDE.md)** - Claude 연동
-5. **[시스템 구조](docs/architecture/ARCHITECTURE_OVERVIEW.md)** - 전체 설계
+2. **[플랫폼 UI · 워크스페이스 가이드](docs/guides/PLATFORM_UI_AND_WORKSPACE.md)** - 8대 뷰 · `설명서` · `간편 입력` · Graphology/ERD 상세 안내
+3. **[시각화 계약 명세](docs/architecture/visualization-contract.md)** - `ViewDataSlice` · `IVisualizationPlugin` · Graph/ERD 인코딩 계약
+4. **[인터페이스 레퍼런스](docs/api/doc-api-reference.md)** - 전체 작업
+5. **[템플릿 가이드](docs/templates/template-system-guide.md)** - 재사용 쿼리
+6. **[AI 통합 가이드](docs/guides/MCP_SETUP_GUIDE.md)** - Claude 연동
+7. **[시스템 구조](docs/architecture/ARCHITECTURE_OVERVIEW.md)** - 전체 설계
 
 ### 실전 예제 & 핵심 기준
-- **[실전 활용 정의 및 6대 시나리오](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 지식 그래프·계층 구조·스펙 계보·스키마 카탈로그·표 동기화·백업
+- **[전체 실행 데모 허브](examples/README.md)** - 5대 역할 데모 실행 방법 및 포트 규약 (`pnpm run demo:all`)
+- **[실전 활용 정의 및 8대 활용 시나리오](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 지식 그래프·계층 구조·스펙 계보·스키마 카탈로그·표 동기화·백업·노코드 Studio/FK/설명서
 - **[Web Embedded · EmbeddingGemma-2 · IA · AI Memory](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)** - 브라우저 WASM 임베딩·정보구조화·에이전트 장기 메모리
 - **[핵심 기능 골든 테스트 데이터셋](docs/development/GOLDEN_DATASET.md)** - `pnpm run test:golden` 기반 10대 기능군 교차 런타임 검증 기준
 - **[Cloudflare 단일 노드 아키텍처](docs/architecture/cloudflare-single-node.md)** - Durable Object SQLite Phase 1 검토
@@ -363,15 +400,15 @@ claude mcp add --transport http notes http://localhost:4141/sub/1/mcp
 ```bash
 pnpm install && node --import tsx scripts/init-database.ts
 pnpm run dev
-# http://localhost:4141/graphql 열기
+# 브라우저에서 http://localhost:4141/studio (Web Studio) 또는 /graphql 열기
 ```
 
 **5분 실습**:
-테이블 만들기 → 노드 추가 → 검색 → 연결 → 탐색
+표 만들기(`+ Table`) → 설명 기록(`설명서`) → 코드 없는 입력·조회(`간편 입력`) → 전체 연결 확인(`관계 지도`)
 
 **개인 프로젝트에 바로 사용 가능합니다!** ✅
 
 ---
 
 **라이선스**: MIT
-**문서 업데이트**: 2026-11-27
+**문서 업데이트**: 2026-11-30

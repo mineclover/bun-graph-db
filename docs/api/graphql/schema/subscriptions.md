@@ -799,5 +799,5 @@ const batchProcessor = {
 
 ---
 
-**다음**: [Types 시스템 문서](./types.md) →  
+**다음**: [Types 시스템 문서](../../types-index.md) →  
 **이전**: [Query 연산 문서](./queries.md) ←

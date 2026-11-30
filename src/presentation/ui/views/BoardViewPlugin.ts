@@ -1,4 +1,5 @@
 import type { TableColumnSummary } from "@/domain/value-objects/ColumnConfig.js";
+import { createViewGuideBanner } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	PlatformRow,
@@ -27,6 +28,15 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
 		root.replaceChildren();
+
+		root.append(
+			createViewGuideBanner({
+				icon: "board",
+				title: "카드 보드 — 상태별로 카드를 나누어 보고 끌어다 옮기세요",
+				description:
+					"각 세로 줄(레인)은 상태나 분류를 나타냅니다. 카드를 옆 칸으로 드래그하면 상태가 자동으로 바뀝니다.",
+			}),
+		);
 
 		const boardCols = findBoardColumns(slice.columns);
 		if (slice.groupByColumn) activeGroupKey = slice.groupByColumn;
@@ -211,7 +221,7 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 
 	return {
 		id: "board",
-		label: "Board",
+		label: "카드 보드",
 		supports(table, columns) {
 			if (!table) return false;
 			return (

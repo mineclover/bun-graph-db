@@ -54,7 +54,7 @@ playground/
 
 ### 🥉 **3단계: 고급 기능**
 4. [`subscriptions/01-template-streaming.graphql`](./subscriptions/01-template-streaming.graphql) - **NEW!** 실시간 템플릿 실행
-5. [`queries/04-relation-discovery.graphql`](./queries/04-relation-discovery.graphql) - 그래프 탐색
+5. [`queries/08-enhanced-relations.graphql`](./queries/08-enhanced-relations.graphql) - 그래프 탐색
 
 ---
 

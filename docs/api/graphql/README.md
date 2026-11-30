@@ -105,8 +105,8 @@ subscription WatchTemplateExecution {
 | **[Queries](./schema/queries.md)** | 모든 Query 연산 레퍼런스 | 프론트엔드 개발자 |
 | **[Mutations](./schema/mutations.md)** | 모든 Mutation 연산 레퍼런스 | 풀스택 개발자 |
 | **[Subscriptions](./schema/subscriptions.md)** | 모든 Subscription 연산 레퍼런스 | 실시간 개발자 |
-| **[Types](./schema/types.md)** | GraphQL 타입 시스템 완전 가이드 | 모든 개발자 |
-| **[Examples](./examples/)** | 실제 사용 시나리오별 예제 | 신규 개발자 |
+| **[Types](../types-index.md)** | GraphQL 타입 시스템 완전 가이드 | 모든 개발자 |
+| **[Examples](../../samples/)** | 실제 사용 시나리오별 예제 | 신규 개발자 |
 | **[Playground](./playground/)** | 테스트 가능한 쿼리 컬렉션 | QA/테스터 |
 
 ## ⚡ 특별한 기능들

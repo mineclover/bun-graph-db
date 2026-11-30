@@ -28,4 +28,4 @@ When serving:
 ## Related Docs & Sibling Demos
 
 - **Guides**: [실전 활용 가이드](../../docs/guides/USE_CASES_AND_CAPABILITIES.md) · [그래프 탐색 계약](../../docs/architecture/graph-traversal.md) · [플랫폼 UI 가이드](../../docs/guides/PLATFORM_UI_AND_WORKSPACE.md) · [MCP 참조](../../docs/mcp/README.md)
-- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md)
+- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md) · [Role 5: GraphiForge Diagrams](../graphiforge-styled-diagrams/README.md)

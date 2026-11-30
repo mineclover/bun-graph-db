@@ -1,7 +1,7 @@
 import type { ILogger } from '@/application/ports/ILogger.js'
 import type { TableDependencyInfo } from '@/core/types/TablePackage.js'
 import { extractFieldNames, validateQuerySyntax } from '@/core/utils/GraphQLParser.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import type { IAttributeRepository } from '../repositories/IAttributeRepository.js'
 import type { INodeRelationRepository } from '../repositories/INodeRelationRepository.js'
 import type { INodeRepository } from '../repositories/INodeRepository.js'

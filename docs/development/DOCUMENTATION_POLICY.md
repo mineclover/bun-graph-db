@@ -2,12 +2,14 @@
 docType: explanation
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-27"
+lastVerified: "2026-11-30"
 owner: "Bun Graph DB maintainers"
 sources:
   - scripts/check-docs.ts
   - scripts/check-codegen.ts
   - scripts/export-oa-sdk-projection-artifacts.ts
+  - .ttsc-doc.json
+  - managed/README.md
 tests:
   - tests/unit/check-docs.test.ts
   - tests/contract/oa-sdk-projection-artifacts.test.ts
@@ -24,7 +26,8 @@ tests:
 | MCP 도구 계약 | `McpToolRegistry`와 projection 구현을 먼저 수정한다. 설명·권한·입력 스키마를 별도로 재작성하지 않는다. | `pnpm run projection:check`, 관련 MCP 계약 테스트 |
 | 알고리즘 의미/계층 | canonical reference 또는 explanation에 범위, 구현 경로, 테스트, 남은 제한을 기록한다. | `pnpm run check:docs`, 기능 테스트, 타입 검사 |
 | 설계 제안/로드맵 | 제안임을 본문에서 표시하고 수용 여부와 완료 조건을 기록한다. | 구현됨 상태로 바꾸기 전에 구현·테스트 근거 연결 |
-| 실행 보고/과거 평가 | 실행일, 명령, 코드 기준, 결과와 실행하지 않은 범위를 남긴다. | 과거 통과 결과를 현재 전체 검증으로 확대하지 않는다. |
+| 실행 보고/과거 평가 | 실행일, 명령, 코드 기준, 결과와 실행하지 않은 범위를 남기고 완료된 과거 문서는 [docs/archive/](../archive/README.md)로 분리 보관한다. | 과거 통과 결과를 현재 전체 검증으로 확대하지 않는다. |
+| `ttsc-doc` 4-Layer SpecGraph (`managed/`) | `managed/{design,specs,engineering,reference}/`의 `yaml meta`(P1)와 코드 TSDoc(`@doc`, `@responsibility`, `@invariants`)을 `.ttsc-doc.json` 기준으로 동기화한다. | `ttsc-doc sync --check`, `ttsc-doc route graph-lint` |
 
 이 구분은 Kuzu의 언어별 API 참조 생성 원칙을 참고한다. Kuzu의 고정 snapshot에서는
 JSDoc/pdoc/Javadoc/Doxygen을 사용하는 문서 workflow가 수동 실행(`workflow_dispatch`)이므로,

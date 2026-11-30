@@ -2,7 +2,7 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-29"
+lastVerified: "2026-11-30"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/core-sdk.ts
@@ -106,7 +106,7 @@ Google `google/embeddinggemma-2` (및 브라우저용 `onnx-community/embeddingg
 
 - **초경량 Headless Core SDK ([src/core-sdk.ts](../../src/core-sdk.ts), [HeadlessGraphDb.ts](../../src/core/HeadlessGraphDb.ts))**: `graphql`, `graphql-yoga`, `ajv`, `node:*` 의존성 **0개**로 `createHeadlessGraphDb`와 IA·5-신호 AI Memory·그래프 탐색을 번들합니다([examples/web-embedded-ia-memory/](../../examples/web-embedded-ia-memory/README.md), [전체 데모 허브](../../examples/README.md) 참조).
 - **FTS5 비포함 WASM 호환**: `sql.js` 표준 빌드처럼 `ENABLE_FTS5`가 꺼진 SQLite 런타임에서는 `supportsFts5()`가 이를 자동 감지해 FTS5 가상 테이블 생성을 건너뛰고 `SqliteNodeSearchRepository`의 SQL `LIKE` 경로로 투명하게 폴백합니다.
-- **제로-프레임워크 플랫폼 UI ([PLATFORM_UI_AND_WORKSPACE.md](./PLATFORM_UI_AND_WORKSPACE.md))**: `<graph-memory-workspace mode="local-headless">` Web Component(`bun-graph-db/ui`)를 `createHeadlessGraphDb`에 연결하면 브라우저 안에서 6대 뷰(`table`/`outline`/`board`/`graph`/`timeline`/`audit`), 인라인 편집, 관계 보존 삭제 Undo/관계 변경 포함 전체 Undo/Redo, Right Inspector Drawer, 전체 상태 Saved Views(`ui_views`), IndexedDB 스냅샷 저장·복원을 즉시 사용할 수 있습니다.
+- **제로-프레임워크 플랫폼 UI ([PLATFORM_UI_AND_WORKSPACE.md](./PLATFORM_UI_AND_WORKSPACE.md))**: `<graph-memory-workspace mode="local-headless">` Web Component(`bun-graph-db/ui`)를 `createHeadlessGraphDb`에 연결하면 브라우저 안에서 **8대 뷰**(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), Schema/FK Builder, 자기 설명 허브(`설명서`), 스키마 기반 Query Composer(`간편 입력`), Graphology Interactive, 인라인 편집, 관계 보존 삭제 Undo/관계 변경 포함 전체 Undo/Redo, Right Inspector Drawer, 전체 상태 Saved Views(`ui_views`), IndexedDB 스냅샷 저장·복원을 오프라인으로 즉시 사용할 수 있습니다.
 - **IndexedDB 스냅샷 저장소 ([IndexedDbSnapshotStorage.ts](../../src/infrastructure/database/sqlite/IndexedDbSnapshotStorage.ts))**: 브라우저 `IDBFactory` 기반 `ISnapshotStoragePort` 구현으로 WASM SQLite 바이트 스냅샷(`putSnapshot`/`getSnapshot`/`listSnapshots`/`deleteSnapshot`)을 페이지 새로고침 간 영속화합니다.
 - **MCP Stdio 서버 ([McpStdioServer.ts](../../src/mcp/stdio/McpStdioServer.ts)) & 통합 CLI ([src/cli/index.ts](../../src/cli/index.ts))**:
   - `npx graph-memory init --database-path ./data/graph-memory.sqlite --preset knowledge`

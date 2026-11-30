@@ -2,7 +2,7 @@ import { DocDto } from '@/application/dtos/DocDto.js'
 import type { ILogger } from '@/application/ports/ILogger.js'
 import type { DocId } from '@/core/types/CommonTypes.js'
 import type { IDocRepository } from '@/domain/repositories/IDocRepository.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.ts'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { NotFoundException, ValidationException } from '@/shared/exceptions/DomainException.js'
 
 export interface UpdateDocInput {

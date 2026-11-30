@@ -26,6 +26,15 @@ export {
 	type TimelineInput,
 } from "@/application/services/AiMemoryService.js";
 export { GraphHierarchyService } from "@/application/services/GraphHierarchyService.js";
+export {
+	exportSchemaToGraphology,
+	exportSubgraphToGraphology,
+	type GraphologyEdgeEntry,
+	type GraphologyNodeEntry,
+	type GraphologySchemaExportOptions,
+	type GraphologySubgraphExportOptions,
+	type SerializedGraphologyGraph,
+} from "@/application/services/GraphologyExporter.js";
 export { GraphTraversalService } from "@/application/services/GraphTraversalService.js";
 export {
 	type AppliedBlueprintResult,
@@ -93,9 +102,14 @@ export {
 } from "@/domain/ports/ISnapshotStoragePort.js";
 export {
 	COLUMN_CONFIG_METADATA_KEY,
+	COLUMN_REFERENCE_CARDINALITIES,
+	COLUMN_REFERENCE_DELETE_ACTIONS,
 	COLUMN_SEMANTIC_ROLES,
 	type ColumnConfig,
 	type ColumnEmbeddingOption,
+	type ColumnReferenceCardinality,
+	type ColumnReferenceConfig,
+	type ColumnReferenceDeleteAction,
 	type ColumnSemanticRole,
 	extractColumnConfig,
 	mergeColumnConfigIntoMetadata,
@@ -168,3 +182,31 @@ export {
 	sha256Bytes,
 	sha256Hex,
 } from "@/shared/utils/portableHash.js";
+export {
+	buildSchemaErdRelations,
+	computeDiagramSubgraph,
+	type DiagramDotExportResult,
+	type DiagramMode,
+	type DiagramRelationInput,
+	type DiagramSubgraph as CoreDiagramSubgraph,
+	type DiagramSubgraphEdge as CoreDiagramSubgraphEdge,
+	type DiagramSubgraphNode as CoreDiagramSubgraphNode,
+	type ErdDotExportOptions,
+	type ErdSchemaRelationInput,
+	type ErdSchemaTableInput,
+	exportGraphToDot,
+	exportSchemaToErdDot,
+	GRAPHIFORGE_ROUTING_MODE_SET,
+	GRAPHIFORGE_ROUTING_MODES,
+	GRAPHIFORGE_THEME_IDS,
+	GRAPHIFORGE_THEME_PRESETS,
+	type GraphDotExportOptions,
+	type GraphiForgeRoutingMode,
+	type GraphiForgeThemePresetId,
+	type GraphiForgeThemePresetMeta,
+} from "@/application/services/DiagramDotExporter.js";
+export type {
+	IaDiagramDotOptions,
+	IaDiagramDotResult,
+	IaGraphologyOptions,
+} from "@/application/services/InformationArchitectureTypes.js";

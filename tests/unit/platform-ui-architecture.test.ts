@@ -302,10 +302,12 @@ describe("Platform UI Architecture (Contracts, Clients, Authoring, View Plugins)
 		const views = createDefaultViewRegistry(editors);
 		expect(views.map((v) => v.id)).toEqual([
 			"table",
+			"docs",
 			"outline",
 			"board",
 			"graph",
 			"timeline",
+			"query",
 			"audit",
 		]);
 		const mockTable = {

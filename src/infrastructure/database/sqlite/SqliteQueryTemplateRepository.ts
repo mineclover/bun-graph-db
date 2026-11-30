@@ -9,7 +9,7 @@ import type {
   SearchCriteria,
   TemplateExecutionRecord,
 } from '@/domain/repositories/IQueryTemplateRepository.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { DatabaseException, DomainException } from '@/shared/exceptions/DomainException.js'
 import { BaseSqliteRepository } from './BaseSqliteRepository.js'
 

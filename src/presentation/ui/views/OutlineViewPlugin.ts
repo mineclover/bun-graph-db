@@ -1,4 +1,8 @@
 import type { IaOutlineNode } from "@/application/services/InformationArchitectureTypes.js";
+import {
+	createFriendlyEmptyState,
+	createViewGuideBanner,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	ViewDataSlice,
@@ -145,13 +149,24 @@ export function createOutlineViewPlugin(): IVisualizationPlugin {
 		if (!root) return;
 		root.replaceChildren();
 
+		root.append(
+			createViewGuideBanner({
+				icon: "outline",
+				title: "트리 보기 — 폴더 구조처럼 위계 관계를 정리해요",
+				description:
+					"카드를 드래그해서 다른 항목 아래로 옮기거나, 오른쪽 부모 선택 메뉴로 소속을 바꿀 수 있습니다.",
+			}),
+		);
+
 		const outline = slice.outline;
 		if (!outline || outline.roots.length === 0) {
-			const msg = document.createElement("p");
-			msg.className = "muted";
-			msg.textContent =
-				"No hierarchical nodes (`parentOf`) found in this table. Add parent links in the Inspector Drawer to inspect an outline tree.";
-			root.append(msg);
+			root.append(
+				createFriendlyEmptyState({
+					title: "아직 트리(상하위) 연결이 없어요",
+					description:
+						"'표 보기'에서 항목을 클릭해 Inspector 패널에서 'parentOf' 관계를 연결하면 여기에 나무 구조로 나타납니다.",
+				}),
+			);
 			return;
 		}
 
@@ -184,7 +199,7 @@ export function createOutlineViewPlugin(): IVisualizationPlugin {
 
 	return {
 		id: "outline",
-		label: "Outline",
+		label: "트리 보기",
 		supports(table, _columns, slice) {
 			if (!table) return false;
 			return Boolean(

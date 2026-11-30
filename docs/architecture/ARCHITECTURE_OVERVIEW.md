@@ -1,6 +1,7 @@
 # Bun Graph DB - Architecture Overview
 
-> 💡 **정본 안내**: 현재 Node.js 26(`node:sqlite`) 기준 아키텍처, 보안 경계, Migration `v1..v14`, MCP/검색 동작의 정본 설명은 [docs/architecture/overview.md](./overview.md)를 기준으로 확인하세요.
+> [!NOTE] 정본 문서 안내
+> 현재 Node.js 26(`node:sqlite`) 기준 아키텍처, 보안 경계, Migration `v1..v14`, MCP/검색 동작의 정본 설명은 [docs/architecture/overview.md](./overview.md)와 [managed/specs/01-architecture-spec.md](../../managed/specs/01-architecture-spec.md)를 확인하세요.
 
 ## 🎯 Project Vision
 
@@ -200,10 +201,10 @@ query ExecuteTemplate {
 
 ## 📚 Documentation Links
 
-- **[System Architecture](./SYSTEM_ARCHITECTURE.md)** - 상세 아키텍처 설명
+- **[System Architecture](./overview.md)** - 상세 아키텍처 설명
 - **[Layer Management Guide](./LAYER_MANAGEMENT_GUIDE.md)** - 레이어별 관리 지침
-- **[API Documentation](./docs/)** - GraphQL API 문서
-- **[Testing Guide](./TESTING.md)** - 테스트 작성 가이드
+- **[API Documentation](../api/graphql/README.md)** - GraphQL API 문서
+- **[Testing Guide](../development/TESTING.md)** - 테스트 작성 가이드
 
 ## 🤝 Contributing
 
@@ -215,7 +216,7 @@ query ExecuteTemplate {
 
 ## 📜 License
 
-MIT License - 자세한 내용은 [LICENSE](./LICENSE) 파일을 참조하세요.
+MIT License - 자세한 내용은 [LICENSE](../../LICENSE) 파일을 참조하세요.
 
 ---
 

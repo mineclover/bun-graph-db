@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync } from "node:fs";
+import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -10,6 +10,7 @@ import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js"
 import { createHeadlessGraphDb } from "@/core/HeadlessGraphDb.js";
 import { JsonlBackupService } from "@/domain/services/JsonlBackupService.js";
 import { Database as SqliteDatabase } from "@/infrastructure/database/sqlite/SqliteAdapter.js";
+import { renderStyledSvgWithGraphiForge } from "@/infrastructure/diagrams/GraphiForgeBridge.js";
 import { ConsoleLogger } from "@/infrastructure/logging/ConsoleLogger.js";
 import { startMcpStdioServer } from "@/mcp/stdio/McpStdioServer.js";
 
@@ -71,6 +72,7 @@ Commands:
   inspect   Inspect tables, columns, IA audit health, and AI memory stats
   mcp       Run stdio JSON-RPC 2.0 MCP server (Claude Desktop / Cursor)
   serve     Run HTTP / GraphQL / REST / MCP / Studio server
+  diagram   Export Graph or Schema ERD as DOT or GraphiForge styled SVG
   backup    Export portable JSONL backup from SQLite database
   restore   Restore JSONL backup directory into SQLite database
   help      Show this help message
@@ -78,7 +80,14 @@ Commands:
 Common Options:
   -d, --database-path <path>  SQLite database path (default: ./data/graph-memory.sqlite)
   --preset <name>             IA blueprint preset (knowledge | product-spec | decision-log)
-  --table <id>                Scope MCP stdio endpoint to /sub/:tableId/mcp
+  --table <id>                Scope MCP stdio endpoint or diagram table
+  --mode <graph|erd>          Diagram mode (default: graph)
+  --format <dot|svg|graphology> Diagram output format (default: dot)
+  --theme <preset>            GraphiForge theme ID (default: cloud-light)
+  --routing <mode>            GraphiForge edge routing (default: auto)
+  --rankdir <TB|LR>           Layout direction (default: TB)
+  --no-line-jump              Disable orthogonal line-jump arcs in GraphiForge SVG
+  -o, --output <path>         Write diagram output to file instead of stdout
   --dir <path>                Backup directory for backup/restore (default: ./backups/jsonl)
   --json                      Output machine-readable JSON
   -p, --port <port>           Server HTTP port (for serve)
@@ -320,6 +329,138 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
 					: `${command} completed (${dir}): success=${String(result.success)}`,
 			);
 			return result.success ? 0 : 1;
+		} finally {
+			await db.dispose();
+		}
+	}
+
+	if (command === "diagram") {
+		const dbPath = resolveDatabasePath(restArgs);
+		const modeRaw = readFlag(restArgs, ["--mode"]) ?? "graph";
+		if (modeRaw !== "graph" && modeRaw !== "erd") {
+			stderr(`Unsupported diagram mode '${modeRaw}'. Expected 'graph' or 'erd'.`);
+			return 1;
+		}
+		const formatRaw = readFlag(restArgs, ["--format"]) ?? "dot";
+		if (
+			formatRaw !== "dot" &&
+			formatRaw !== "svg" &&
+			formatRaw !== "graphology"
+		) {
+			stderr(
+				`Unsupported diagram format '${formatRaw}'. Expected 'dot', 'svg', or 'graphology'.`,
+			);
+			return 1;
+		}
+		const rankdirRaw = readFlag(restArgs, ["--rankdir"]) ?? "TB";
+		if (rankdirRaw !== "TB" && rankdirRaw !== "LR") {
+			stderr(`Unsupported rankdir '${rankdirRaw}'. Expected 'TB' or 'LR'.`);
+			return 1;
+		}
+		const tableIdentifier = readFlag(restArgs, ["--table"]);
+		const focusNodeId = readFlag(restArgs, ["--focus"]);
+		const theme = readFlag(restArgs, ["--theme"]) ?? "cloud-light";
+		const routing = readFlag(restArgs, ["--routing"]) ?? "auto";
+		const lineJump = !hasFlag(restArgs, ["--no-line-jump"]);
+		const outputPath = readFlag(restArgs, ["--output", "-o"]);
+		const asJson = hasFlag(restArgs, ["--json"]);
+
+		const logger = new ConsoleLogger(LogLevel.ERROR, false);
+		const adapter = new SqliteDatabase(dbPath);
+		const db = await createHeadlessGraphDb({
+			database: adapter,
+			databaseLabel: dbPath,
+			runMigrations: true,
+			logger,
+		});
+
+		try {
+			if (formatRaw === "graphology") {
+				const graphologyJson = await db.ia.exportGraphology({
+					mode: modeRaw === "erd" ? "schema" : "graph",
+					tableIdentifier,
+					focusNodeId,
+				});
+				const payloadText = JSON.stringify(graphologyJson, null, 2);
+				if (outputPath) {
+					ensureParentDir(outputPath);
+					writeFileSync(resolve(outputPath), payloadText, "utf8");
+					stdout(
+						`Wrote Graphology JSON (${graphologyJson.nodes.length} nodes, ${graphologyJson.edges.length} edges) to ${outputPath}`,
+					);
+				} else {
+					stdout(payloadText);
+				}
+				return 0;
+			}
+
+			const dotResult = await db.ia.exportDiagramDot({
+				mode: modeRaw,
+				tableIdentifier,
+				focusNodeId,
+				rankdir: rankdirRaw,
+			});
+
+			let renderedSvg: string | undefined;
+			let effectiveTheme = theme;
+			let effectiveRouting = routing;
+			let elapsedMs: number | undefined;
+
+			if (formatRaw === "svg") {
+				const svgResult = await renderStyledSvgWithGraphiForge(dotResult.dot, {
+					theme,
+					routing,
+					lineJump,
+				});
+				renderedSvg = svgResult.svg;
+				effectiveTheme = svgResult.theme;
+				effectiveRouting = svgResult.routing;
+				elapsedMs = svgResult.elapsedMs;
+			}
+
+			const payloadText = renderedSvg ?? dotResult.dot;
+			if (outputPath) {
+				ensureParentDir(outputPath);
+				writeFileSync(resolve(outputPath), payloadText, "utf8");
+			}
+
+			if (asJson) {
+				stdout(
+					JSON.stringify(
+						{
+							mode: dotResult.mode,
+							format: formatRaw,
+							...(tableIdentifier ? { tableIdentifier } : {}),
+							tableCount: dotResult.tableCount,
+							nodeCount: dotResult.nodeCount,
+							edgeCount: dotResult.edgeCount,
+							...(outputPath ? { outputPath: resolve(outputPath) } : {}),
+							...(formatRaw === "svg"
+								? {
+										theme: effectiveTheme,
+										routing: effectiveRouting,
+										lineJump,
+										elapsedMs,
+										svg: renderedSvg,
+									}
+								: {}),
+							dot: dotResult.dot,
+						},
+						null,
+						2,
+					),
+				);
+			} else if (outputPath) {
+				stdout(
+					`Wrote ${formatRaw.toUpperCase()} diagram (${dotResult.mode}, ${dotResult.nodeCount} nodes, ${dotResult.edgeCount} edges) to ${outputPath}`,
+				);
+			} else {
+				stdout(payloadText);
+			}
+			return 0;
+		} catch (error) {
+			stderr(error instanceof Error ? error.message : String(error));
+			return 1;
 		} finally {
 			await db.dispose();
 		}

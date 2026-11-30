@@ -1,6 +1,7 @@
 import type { CreateNodeInput, CreateNodeOutput } from '@/application/dtos/NodeDto.js'
 import { fromEntity as nodeFromEntity } from '@/application/dtos/NodeDto.js'
 import type { ILogger } from '@/application/ports/ILogger.js'
+import type { ForeignKeyIntegrityService } from '@/application/services/ForeignKeyIntegrityService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
 import {
   projectionDiagnosticErrors,
@@ -39,6 +40,7 @@ export class CreateNodeUseCase {
     private readonly logger: ILogger,
     private readonly projectionProvider?: TableSchemaProjectionProvider,
     private readonly nodeMutationRepository?: INodeMutationRepository,
+    private readonly foreignKeyService?: ForeignKeyIntegrityService,
   ) {}
 
   async execute(input: CreateNodeInput): Promise<CreateNodeOutput> {
@@ -146,9 +148,17 @@ export class CreateNodeUseCase {
         }
       }
 
+      await this.foreignKeyService?.validateForeignKeys(input.tableId as TableId, attributes)
+
       const savedNode = this.nodeMutationRepository
         ? await this.nodeMutationRepository.create(node, attributeMutations)
         : await this.saveLegacy(node, attributeMutations, input.tableId as TableId, sanitizedContent)
+
+      await this.foreignKeyService?.syncForeignKeyRelations(
+        input.tableId as TableId,
+        savedNode.getId() as NodeId,
+        attributes,
+      )
 
       this.logger.debug('Node created successfully', {
         id: savedNode.getId(),

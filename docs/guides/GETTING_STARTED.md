@@ -1,5 +1,8 @@
 # Getting Started with Bun Graph Database
 
+> [!NOTE] 정본 문서 안내
+> 최신 통합 온보딩(Web Studio `/studio` 4단계 노코드 시작 · `설명서` · `간편 입력` · `관계 지도`)과 Node 26/pnpm 12 기준 절차는 루트 [GETTING_STARTED.md](../../GETTING_STARTED.md) 및 [PLATFORM_UI_AND_WORKSPACE.md](./PLATFORM_UI_AND_WORKSPACE.md)를 정본으로 확인하세요. 이 문서는 GraphQL CLI/쿼리 예제 위주의 보조 영문 레퍼런스입니다.
+
 **Version**: 1.0.0
 **Last Updated**: 2026-03-30
 **Verification Snapshot**: build/typecheck/lint passing, core runtime flows verified

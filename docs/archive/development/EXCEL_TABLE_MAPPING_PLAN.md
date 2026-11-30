@@ -24,7 +24,7 @@ Last updated: 2026-03-31
 
 관련 판단 배경:
 
-- [EXCEL_STORAGE_ASSESSMENT.md](/Users/junwoobang/workflow/bun-graph-db/docs/development/EXCEL_STORAGE_ASSESSMENT.md)
+- [EXCEL_STORAGE_ASSESSMENT.md](./EXCEL_STORAGE_ASSESSMENT.md)
 - [DatabaseModule.ts](/Users/junwoobang/workflow/bun-graph-db/src/infrastructure/container/modules/DatabaseModule.ts)
 - [RepositoryModule.ts](/Users/junwoobang/workflow/bun-graph-db/src/infrastructure/container/modules/RepositoryModule.ts)
 

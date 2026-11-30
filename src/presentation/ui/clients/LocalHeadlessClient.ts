@@ -8,37 +8,57 @@ import type {
 	RecallInput,
 	RememberInput,
 } from "@/application/services/AiMemoryService.js";
+import {
+	GRAPHIFORGE_ROUTING_MODES,
+	GRAPHIFORGE_THEME_PRESETS,
+} from "@/application/services/DiagramDotExporter.js";
 import type {
 	IaOutlineOptions,
 	IaStructuredQuery,
 	InformationArchitectureBlueprint,
 } from "@/application/services/InformationArchitectureTypes.js";
 import type { HeadlessGraphDb } from "@/core/HeadlessGraphDb.js";
-import type { NodeRelationId, TableId } from "@/core/types/CommonTypes.js";
+import type {
+	AttributeId,
+	DocId,
+	NodeRelationId,
+	TableId,
+} from "@/core/types/CommonTypes.js";
+import { Doc, DocCategory } from "@/domain/entities/Doc.js";
 import { RelationType } from "@/domain/entities/RelationType.js";
 import type {
 	ColumnConfig,
 	TableColumnProfile,
+	TableColumnSummary,
 } from "@/domain/value-objects/ColumnConfig.js";
 import type { SafeJsonValue } from "@/shared/utils/safeJson.js";
 import {
 	computeGraphAnalytics,
+	synthesizeSchemaTemplates,
 	UI_VIEWS_TABLE_IDENTIFIER,
 	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
+	AutoQueryTemplateSummary,
 	ChangeScope,
 	CreateRowCommand,
+	CreateTableSchemaInput,
 	DependencyGraphQuery,
+	DiagramRendererCapabilities,
+	GraphQLRunResult,
 	GraphSubgraph,
 	IGraphPlatformClient,
 	MoveHierarchyCommand,
+	PlatformDocCategory,
 	PlatformRelation,
 	PlatformRelationType,
 	PlatformRow,
+	PlatformTableDoc,
 	PlatformTableSummary,
 	RelationCommand,
 	SavedViewConfig,
+	SaveTableDocCommand,
+	SchemaColumnDraft,
 	UpdateRowCommand,
 } from "@/presentation/ui/contracts.js";
 
@@ -441,6 +461,390 @@ export function createLocalHeadlessClient(
 					},
 				}
 			: {}),
+
+		async getDiagramCapabilities(): Promise<DiagramRendererCapabilities> {
+			return {
+				available: false,
+				dotAvailable: false,
+				themes: GRAPHIFORGE_THEME_PRESETS,
+				routingModes: GRAPHIFORGE_ROUTING_MODES,
+				reason:
+					"GraphiForge styled SVG rendering requires Node HTTP Studio server; built-in SVG, Graphology JSON, and DOT export work offline.",
+			};
+		},
+
+		async getGraphologyGraph(opts: {
+			mode: "schema" | "graph";
+			tableIdentifier?: string;
+			focusNodeId?: string;
+			relationTypes?: string[];
+		}) {
+			return await db.ia.exportGraphology(opts);
+		},
+
+		async createTableSchema(
+			input: CreateTableSchemaInput,
+		): Promise<PlatformTableSummary> {
+			const created = await db.createTable({
+				identifier: input.identifier,
+				description: input.description,
+			});
+			for (let idx = 0; idx < input.columns.length; idx += 1) {
+				const col = input.columns[idx];
+				if (!col) continue;
+				const colCfg: ColumnConfig = {
+					...(col.role ? { role: col.role } : {}),
+					...(col.enumValues && col.enumValues.length > 0
+						? { enumValues: col.enumValues }
+						: {}),
+					...(col.defaultValue !== undefined
+						? { defaultValue: col.defaultValue }
+						: {}),
+					...(col.reference ? { reference: col.reference, role: col.role ?? "reference" } : {}),
+					searchable: col.typeIdentifier === "string",
+					facetable: Boolean(col.enumValues?.length || col.role === "status" || col.role === "category"),
+					filterable: true,
+					sortable: true,
+					displayOrder: idx + 1,
+				};
+				await db.createAttribute({
+					tableId: created.table.id,
+					identifier: col.identifier,
+					name: col.name?.trim() || col.identifier,
+					...(col.description?.trim()
+						? { description: col.description.trim() }
+						: {}),
+					attributeTypeId: col.typeIdentifier || "string",
+					isRequired: Boolean(col.isRequired),
+					metadata: { columnConfig: colCfg },
+				});
+			}
+			notify("schema");
+			const tables = await this.inspectArchitecture();
+			return (
+				tables.find((t) => t.identifier === created.table.identifier) ?? {
+					id: created.table.id,
+					identifier: created.table.identifier,
+					description: created.table.description ?? null,
+					attributeCount: input.columns.length,
+					nodeCount: 0,
+				}
+			);
+		},
+
+		async addColumnToTable(
+			tableId: string,
+			tableIdentifier: string,
+			column: SchemaColumnDraft,
+		): Promise<TableColumnSummary> {
+			const colCfg: ColumnConfig = {
+				...(column.role ? { role: column.role } : {}),
+				...(column.enumValues && column.enumValues.length > 0
+					? { enumValues: column.enumValues }
+					: {}),
+				...(column.defaultValue !== undefined
+					? { defaultValue: column.defaultValue }
+					: {}),
+				...(column.reference
+					? { reference: column.reference, role: column.role ?? "reference" }
+					: {}),
+				searchable: column.typeIdentifier === "string",
+				facetable: Boolean(
+					column.enumValues?.length ||
+						column.role === "status" ||
+						column.role === "category",
+				),
+				filterable: true,
+				sortable: true,
+			};
+			const res = await db.createAttribute({
+				tableId,
+				identifier: column.identifier,
+				name: column.name?.trim() || column.identifier,
+				...(column.description?.trim()
+					? { description: column.description.trim() }
+					: {}),
+				attributeTypeId: column.typeIdentifier || "string",
+				isRequired: Boolean(column.isRequired),
+				metadata: { columnConfig: colCfg },
+			});
+			notify("schema", tableIdentifier);
+			return {
+				id: res.attribute.id,
+				identifier: res.attribute.identifier,
+				name: res.attribute.name,
+				description: res.attribute.description ?? null,
+				attributeTypeId: res.attribute.attributeTypeId,
+				isRequired: res.attribute.isRequired,
+				config: colCfg,
+			};
+		},
+
+		async listAutoTemplates(
+			tableIdentifier: string,
+		): Promise<AutoQueryTemplateSummary[]> {
+			const profile = await this.getTableColumns(tableIdentifier);
+			return synthesizeSchemaTemplates(
+				profile.tableId,
+				tableIdentifier,
+				profile.columns,
+			);
+		},
+
+		async executeGraphQL(
+			query: string,
+			variables: Record<string, unknown> = {},
+		): Promise<GraphQLRunResult> {
+			const t0 = performance.now();
+			const inputVar = (variables.input ?? {}) as Record<string, unknown>;
+			if (query.includes("createNode") && inputVar.tableId && inputVar.content) {
+				let normalizedAttrs: Record<string, unknown> = {};
+				if (Array.isArray(inputVar.attributes)) {
+					const profile = await this.getTableColumns(String(inputVar.tableId));
+					const byId = new Map(profile.columns.map((c) => [c.id, c]));
+					const byIdent = new Map(
+						profile.columns.map((c) => [c.identifier, c]),
+					);
+					for (const item of inputVar.attributes) {
+						if (!item || typeof item !== "object") continue;
+						const rec = item as { attributeId?: unknown; value?: unknown };
+						const rawKey = String(rec.attributeId ?? "");
+						const col = byId.get(rawKey) ?? byIdent.get(rawKey);
+						const valStr =
+							rec.value === undefined || rec.value === null
+								? ""
+								: String(rec.value);
+						if (!col || (valStr === "" && !col.isRequired)) continue;
+						normalizedAttrs[col.identifier] = valStr;
+					}
+				} else if (
+					inputVar.attributes &&
+					typeof inputVar.attributes === "object"
+				) {
+					normalizedAttrs = inputVar.attributes as Record<string, unknown>;
+				}
+				const created = await this.createRow({
+					tableId: String(inputVar.tableId),
+					title: typeof inputVar.title === "string" ? inputVar.title : null,
+					content: String(inputVar.content),
+					attributes: normalizedAttrs,
+				});
+				return {
+					data: { createNode: { success: true, node: created, errors: [] } },
+					elapsedMs: Math.round(performance.now() - t0),
+				};
+			}
+			const filterVar = (variables.filter ?? {}) as Record<string, unknown>;
+			if (
+				(query.includes("searchNodes") || query.includes("nodes(")) &&
+				filterVar.tableId
+			) {
+				const table = await db.getTable(String(filterVar.tableId));
+				const res = await this.queryTable({
+					tableIdentifier: table?.identifier ?? String(filterVar.tableId),
+					limit: Number((variables.pagination as { limit?: number })?.limit ?? 25),
+				});
+				const payload = {
+					nodes: res.hits.map((h) => h.node),
+					totalCount: res.total,
+					hasNextPage: res.hasMore,
+				};
+				return {
+					data: query.includes("searchNodes")
+						? { searchNodes: payload }
+						: { nodes: payload },
+					elapsedMs: Math.round(performance.now() - t0),
+				};
+			}
+			return {
+				data: {
+					info: "Local headless GraphQL fallback supports schema-synthesized createNode & nodes/searchNodes templates.",
+					tables: await this.inspectArchitecture(),
+				},
+				elapsedMs: Math.round(performance.now() - t0),
+			};
+		},
+
+		async updateTableDescription(
+			tableId: string,
+			description: string,
+		): Promise<PlatformTableSummary> {
+			const trimmed = description.trim();
+			await db.repositories.tables.update(tableId as TableId, {
+				description: trimmed.length > 0 ? trimmed : null,
+			});
+			notify("schema", tableId);
+			const tables = await this.inspectArchitecture();
+			const updated = tables.find((t) => t.id === tableId);
+			if (!updated) {
+				throw new Error(`Table not found after update: ${tableId}`);
+			}
+			return updated;
+		},
+
+		async updateColumnDescription(
+			attributeId: string,
+			patch: { description?: string; name?: string; isRequired?: boolean },
+		): Promise<void> {
+			const updatePayload: {
+				description?: string | null;
+				name?: string;
+				isRequired?: boolean;
+			} = {};
+			if (patch.description !== undefined) {
+				const trimmed = patch.description.trim();
+				updatePayload.description = trimmed.length > 0 ? trimmed : null;
+			}
+			if (patch.name !== undefined) {
+				updatePayload.name = patch.name;
+			}
+			if (patch.isRequired !== undefined) {
+				updatePayload.isRequired = patch.isRequired;
+			}
+			await db.repositories.attributes.update(
+				attributeId as AttributeId,
+				updatePayload,
+			);
+			notify("schema");
+		},
+
+		async listTableDocs(
+			tableId: string,
+			category?: PlatformDocCategory,
+		): Promise<PlatformTableDoc[]> {
+			const categoryMap: Record<PlatformDocCategory, DocCategory> = {
+				usage: DocCategory.USAGE,
+				guide: DocCategory.GUIDE,
+				example: DocCategory.EXAMPLE,
+				spec: DocCategory.SPEC,
+				general: DocCategory.GENERAL,
+			};
+			const page = await db.repositories.docs.findAll({
+				tableId: tableId as TableId,
+				...(category ? { category: categoryMap[category] } : {}),
+				limit: 100,
+			});
+			return (page.items ?? page.nodes ?? [])
+				.map((doc) => ({
+					id: doc.id,
+					tableId: doc.tableId,
+					category: doc.category as PlatformDocCategory,
+					content: doc.content,
+					version: doc.version,
+					isActive: doc.isActive,
+					createdAt: doc.createdAt.toISOString(),
+					updatedAt: doc.updatedAt.toISOString(),
+				}))
+				.sort((a, b) => {
+					if (a.category !== b.category) {
+						return a.category.localeCompare(b.category);
+					}
+					if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+					return b.version - a.version;
+				});
+		},
+
+		async saveTableDoc(
+			command: SaveTableDocCommand,
+		): Promise<PlatformTableDoc> {
+			const trimmed = command.content.trim();
+			if (!trimmed) {
+				throw new Error("문서 내용은 비어 있을 수 없습니다.");
+			}
+			const categoryMap: Record<PlatformDocCategory, DocCategory> = {
+				usage: DocCategory.USAGE,
+				guide: DocCategory.GUIDE,
+				example: DocCategory.EXAMPLE,
+				spec: DocCategory.SPEC,
+				general: DocCategory.GENERAL,
+			};
+			const domainCategory = categoryMap[command.category];
+			if (command.docId && !command.asNewVersion) {
+				const existing = await db.repositories.docs.findById(
+					command.docId as DocId,
+				);
+				if (existing) {
+					existing.updateContent(trimmed);
+					await db.repositories.docs.save(existing);
+					notify("schema", existing.tableId);
+					return {
+						id: existing.id,
+						tableId: existing.tableId,
+						category: existing.category as PlatformDocCategory,
+						content: existing.content,
+						version: existing.version,
+						isActive: existing.isActive,
+						createdAt: existing.createdAt.toISOString(),
+						updatedAt: existing.updatedAt.toISOString(),
+					};
+				}
+			}
+			const latestVersion = await db.repositories.docs.getLatestVersion(
+				command.tableId as TableId,
+				domainCategory,
+			);
+			const nextVersion = latestVersion + 1;
+			const doc = Doc.create(
+				command.tableId as TableId,
+				domainCategory,
+				trimmed,
+				nextVersion,
+			);
+			await db.repositories.docs.deactivateOthersInCategory(
+				command.tableId as TableId,
+				domainCategory,
+			);
+			await db.repositories.docs.save(doc);
+			const savedList = await db.repositories.docs.findByTableAndCategory(
+				command.tableId as TableId,
+				domainCategory,
+			);
+			const saved = savedList.find((item) => item.version === nextVersion);
+			if (!saved) {
+				throw new Error("저장된 문서를 다시 불러오지 못했습니다.");
+			}
+			notify("schema", command.tableId);
+			return {
+				id: saved.id,
+				tableId: saved.tableId,
+				category: saved.category as PlatformDocCategory,
+				content: saved.content,
+				version: saved.version,
+				isActive: saved.isActive,
+				createdAt: saved.createdAt.toISOString(),
+				updatedAt: saved.updatedAt.toISOString(),
+			};
+		},
+
+		async activateTableDoc(docId: string): Promise<PlatformTableDoc> {
+			const doc = await db.repositories.docs.findById(docId as DocId);
+			if (!doc) {
+				throw new Error(`문서를 찾을 수 없습니다: ${docId}`);
+			}
+			await db.repositories.docs.deactivateOthersInCategory(
+				doc.tableId,
+				doc.category,
+				doc.id,
+			);
+			doc.activate();
+			await db.repositories.docs.save(doc);
+			notify("schema", doc.tableId);
+			return {
+				id: doc.id,
+				tableId: doc.tableId,
+				category: doc.category as PlatformDocCategory,
+				content: doc.content,
+				version: doc.version,
+				isActive: doc.isActive,
+				createdAt: doc.createdAt.toISOString(),
+				updatedAt: doc.updatedAt.toISOString(),
+			};
+		},
+
+		async deleteTableDoc(docId: string): Promise<void> {
+			await db.repositories.docs.delete(docId as DocId);
+			notify("schema");
+		},
 
 		subscribe(listener) {
 			listeners.add(listener);

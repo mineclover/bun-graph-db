@@ -265,6 +265,62 @@ export class IaArchitectureAuditor {
 			}
 
 			if (
+				columnProfile.foreignKeyColumns.length > 0
+			) {
+				const targetTableByIdent = new Map<string, string>();
+				for (const t of allTables) {
+					targetTableByIdent.set(t.identifier, String(t.id));
+				}
+				const targetNodeTableCache = new Map<string, string | null>();
+				for (const fk of columnProfile.foreignKeyColumns) {
+					const targetTableId = targetTableByIdent.get(fk.reference.targetTable);
+					if (!targetTableId) {
+						errorCount += 1;
+						issues.push({
+							severity: "error",
+							code: "BROKEN_FOREIGN_KEY_TABLE",
+							tableIdentifier: table.identifier,
+							message: `Foreign key column '${fk.identifier}' references missing table '${fk.reference.targetTable}'`,
+						});
+						continue;
+					}
+					for (const node of nodes) {
+						const nid = String(node.getId());
+						const nodeAttrs = await loadNodeAttributesMap(
+							this.deps,
+							nid,
+							tableAttrs,
+						);
+						const rawVal = nodeAttrs[fk.identifier];
+						if (rawVal === undefined || rawVal === null) continue;
+						const ids = Array.isArray(rawVal)
+							? rawVal.map((v) => String(v).trim()).filter(Boolean)
+							: [serializeAttrValue(rawVal)].filter(Boolean);
+						for (const targetNodeId of ids) {
+							let actualTableId = targetNodeTableCache.get(targetNodeId);
+							if (actualTableId === undefined) {
+								const found = await this.deps.nodeRepository.findById(
+									targetNodeId as never,
+								);
+								actualTableId = found ? String(found.getTableId()) : null;
+								targetNodeTableCache.set(targetNodeId, actualTableId);
+							}
+							if (actualTableId !== targetTableId) {
+								errorCount += 1;
+								issues.push({
+									severity: "error",
+									code: "BROKEN_FOREIGN_KEY",
+									tableIdentifier: table.identifier,
+									nodeId: nid,
+									message: `Node '${nid}' column '${fk.identifier}' references invalid or cross-table target '${targetNodeId}' (expected table '${fk.reference.targetTable}')`,
+								});
+							}
+						}
+					}
+				}
+			}
+
+			if (
 				columnProfile.embeddingColumns.length > 0 &&
 				!this.deps.embedNodesUseCase
 			) {

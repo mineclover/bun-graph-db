@@ -1,0 +1,80 @@
+{
+  "backlinks": {
+    "fileHeaders": true
+  },
+  "designContext": {
+    "categories": [
+      {
+        "id": "security",
+        "propagate": true,
+        "tags": [
+          "authScope",
+          "permission",
+          "pii",
+          "auditLog"
+        ],
+        "title": "Security \u0026 Access Control"
+      },
+      {
+        "id": "reliability",
+        "propagate": true,
+        "tags": [
+          "rateLimit",
+          "timeout",
+          "retryPolicy",
+          "perfBudget",
+          "complexity",
+          "algorithm"
+        ],
+        "title": "Performance \u0026 Reliability Budget"
+      }
+    ],
+    "propagateDepth": 2,
+    "propagateEdges": [
+      "implements",
+      "extends",
+      "overrides",
+      "requires",
+      "enhances"
+    ]
+  },
+  "docProfile": {
+    "guidebook": "DOCUMENTATION-GUIDE.md",
+    "name": "4-layer"
+  },
+  "extends": [
+    "builtin:api-service",
+    "builtin:view-presentation"
+  ],
+  "trace": {
+    "tagEdges": [
+      {
+        "kind": "delegates_to",
+        "propagate": true,
+        "tag": "delegatesTo"
+      },
+      {
+        "kind": "calls_external",
+        "propagate": true,
+        "tag": "callsExternal"
+      }
+    ]
+  },
+  "workContext": {
+    "responsibilityTags": [
+      "responsibility",
+      "functionality",
+      "context"
+    ],
+    "symbolTags": [
+      "layer",
+      "feature",
+      "authScope",
+      "rateLimit",
+      "endpoint"
+    ],
+    "testDirs": [
+      "tests"
+    ]
+  }
+}

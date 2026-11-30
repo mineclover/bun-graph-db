@@ -1,5 +1,9 @@
 import type { TableColumnSummary } from "@/domain/value-objects/ColumnConfig.js";
 import type { FieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
+import {
+	createFriendlyEmptyState,
+	createViewGuideBanner,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	PlatformRow,
@@ -40,6 +44,29 @@ export function createTableViewPlugin(
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
 		root.replaceChildren();
+
+		const tableSummaryPrefix = slice.table?.description?.trim()
+			? `표 설명: ${slice.table.description.trim()} · `
+			: "";
+		root.append(
+			createViewGuideBanner({
+				icon: "table",
+				title: slice.table
+					? `표 보기 — ${slice.table.identifier}`
+					: "표 보기 — 엑셀처럼 데이터를 한눈에 보고 바로 고칠 수 있어요",
+				description: `${tableSummaryPrefix}표 안의 칸을 클릭하면 바로 수정되고, 'Inspect'를 누르면 연결된 다른 데이터도 추가할 수 있습니다.`,
+				...(slice.table
+					? {
+							actionLabel: "표/컬럼 설명 편집",
+							onAction: () =>
+								emit({
+									type: "open-table-docs",
+									tableIdentifier: slice.table?.identifier,
+								}),
+						}
+					: {}),
+			}),
+		);
 
 		// Facet chip bar
 		const facetEntries = Object.entries(slice.facets ?? {}).filter(
@@ -84,12 +111,16 @@ export function createTableViewPlugin(
 		}
 
 		if (slice.rows.length === 0) {
-			const empty = document.createElement("p");
-			empty.className = "muted";
-			empty.textContent = slice.table
-				? `No records match the current filter in '${slice.table.identifier}'. Use "+ New" to create one.`
-				: "Select or create a table to inspect records.";
-			root.append(empty);
+			root.append(
+				createFriendlyEmptyState({
+					title: slice.table
+						? `'${slice.table.identifier}' 표가 아직 비어 있어요`
+						: "왼쪽 목록에서 표를 선택해 주세요",
+					description: slice.table
+						? "위쪽 '+ New' 버튼이나 '간편 입력' 탭을 누르면 빈칸을 채워 첫 데이터를 쉽게 추가할 수 있어요."
+						: "왼쪽 '내 표 목록'에서 보고 싶은 표를 클릭하거나 '+ Table'로 새 표를 만들어 보세요.",
+				}),
+			);
 			return;
 		}
 
@@ -149,6 +180,9 @@ export function createTableViewPlugin(
 			th.scope = "col";
 			const isSorted = sortCol === def.key;
 			th.setAttribute("aria-sort", isSorted ? sortDir : "none");
+			if (def.col?.description?.trim()) {
+				th.title = def.col.description.trim();
+			}
 			if (def.sortable) {
 				const btn = document.createElement("button");
 				btn.type = "button";
@@ -172,6 +206,12 @@ export function createTableViewPlugin(
 				th.append(btn);
 			} else {
 				th.textContent = def.label;
+			}
+			if (def.col?.description?.trim()) {
+				const colHint = document.createElement("div");
+				colHint.className = "table-col-hint";
+				colHint.textContent = def.col.description.trim();
+				th.append(colHint);
 			}
 			headTr.append(th);
 		}
@@ -298,7 +338,7 @@ export function createTableViewPlugin(
 
 	return {
 		id: "table",
-		label: "Table",
+		label: "표 보기",
 		supports() {
 			return true;
 		},

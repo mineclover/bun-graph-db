@@ -35,4 +35,4 @@ Open `http://127.0.0.1:8413/` to:
 ## Related Docs & Sibling Demos
 
 - **Guides**: [플랫폼 UI 가이드](../../docs/guides/PLATFORM_UI_AND_WORKSPACE.md) · [Web Embedded & AI Memory 가이드](../../docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)
-- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md)
+- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md) · [Role 5: GraphiForge Diagrams](../graphiforge-styled-diagrams/README.md)

@@ -48,9 +48,9 @@ mutation {
 
 ## 📚 상세 문서
 
-- **완전한 사용 가이드**: [TEMPLATE_IMPORT_EXPORT.md](./TEMPLATE_IMPORT_EXPORT.md)
-- **Demo 코드**: [demo/template-queries/import-export-demo.ts](../demo/template-queries/import-export-demo.ts)
-- **GraphQL 클라이언트**: [demo/utils/graphql-client.ts](../demo/utils/graphql-client.ts)
+- **완전한 사용 가이드**: [template-system-guide.md](../templates/template-system-guide.md)
+- **템플릿 Import/Export 서비스**: [TemplateImportExportService.ts](../../src/domain/services/TemplateImportExportService.ts)
+- **템플릿 Export 유스케이스**: [ExportTemplateUseCase.ts](../../src/application/use-cases/templates/ExportTemplateUseCase.ts)
 
 ## 🔧 주요 기능
 

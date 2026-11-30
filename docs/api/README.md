@@ -44,6 +44,19 @@ bun-graph-db GraphQL API의 쿼리, 뮤테이션, 구독에 대한 종합 가이
 - **Aggregated Metrics**: 통계 및 백분위수 (P50, P95, P99)
 - **Slow Operation Detection**: 느린 작업 감지
 
+## 📚 상세 API · AI Metadata · MCP · Table Docs
+
+### AI Metadata 시스템
+- [AI Metadata 생성 가이드](./AI_METADATA_GENERATION_GUIDE.md)
+- [AI Metadata 사용 가이드](./AI_METADATA_USAGE_GUIDE.md)
+- (초기 분석·구현 현황·검증 스냅샷은 [문서 아카이브 (`docs/archive/`)](../archive/README.md)로 이동했습니다)
+
+### MCP · 스키마 탐색 · 테이블 문서화
+- [MCP API 레퍼런스](./MCP_API_REFERENCE.md)
+- [스키마 자동 탐색 솔루션](./SCHEMA_DISCOVERY_SOLUTION.md)
+- [테이블 문서 카테고리 규칙 (`table-doc-categories`)](./table-doc-categories.md)
+- (초기 MCP 권장사항·서브테이블 커버리지 스냅샷은 [docs/archive/](../archive/README.md) 참조)
+
 ## 🚀 빠른 시작
 
 ### GraphQL Playground 접속
@@ -305,4 +318,4 @@ QueryTemplate M:N Table (via applicableTables)
 - **스키마 확인**: `http://localhost:4141/schema`
 - **실시간 테스트**: `http://localhost:4141/graphql`
 
-*최종 업데이트: 2026-11-27*
+*최종 업데이트: 2026-11-30*

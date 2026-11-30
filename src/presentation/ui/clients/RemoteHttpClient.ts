@@ -19,30 +19,43 @@ import type {
 	IaStructuredQueryResult,
 	InformationArchitectureBlueprint,
 } from "@/application/services/InformationArchitectureTypes.js";
+import type { SerializedGraphologyGraph } from "@/application/services/GraphologyExporter.js";
 import type {
 	ColumnConfig,
 	TableColumnProfile,
+	TableColumnSummary,
 } from "@/domain/value-objects/ColumnConfig.js";
 import { LATEST_LEGACY_MCP_PROTOCOL_VERSION } from "@/mcp/http-server/modern-protocol.js";
 import {
 	computeGraphAnalytics,
+	synthesizeSchemaTemplates,
 	UI_VIEWS_TABLE_IDENTIFIER,
 	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
+	AutoQueryTemplateSummary,
 	ChangeScope,
 	CreateRowCommand,
+	CreateTableSchemaInput,
 	DependencyGraphQuery,
+	DiagramRendererCapabilities,
+	DiagramRenderRequest,
+	DiagramRenderResult,
+	GraphQLRunResult,
 	GraphSubgraph,
 	IGraphPlatformClient,
 	MoveHierarchyCommand,
+	PlatformDocCategory,
 	PlatformMode,
 	PlatformRelation,
 	PlatformRelationType,
 	PlatformRow,
+	PlatformTableDoc,
 	PlatformTableSummary,
 	RelationCommand,
 	SavedViewConfig,
+	SaveTableDocCommand,
+	SchemaColumnDraft,
 	UpdateRowCommand,
 } from "@/presentation/ui/contracts.js";
 
@@ -198,6 +211,211 @@ export function createRemoteHttpClient(
 		return created.table?.id ?? created.id ?? UI_VIEWS_TABLE_IDENTIFIER;
 	};
 
+	const inspectArchInternal = async (): Promise<PlatformTableSummary[]> => {
+		let tableItems: Array<{ id: string; identifier: string; description: string | null }> = [];
+		for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
+			const page = await callApi<{ tables?: typeof tableItems; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
+			const items = page.tables ?? [];
+			tableItems = tableItems.concat(items);
+			if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+			offset += 100;
+		}
+		const [tablesRes, auditRes] = await Promise.all([
+			Promise.resolve({ tables: tableItems }),
+			callMcp<ArchitectureAuditResult>("ia-audit", {}).catch(() => null),
+		]);
+
+		const auditById = new Map(
+			(auditRes?.tables ?? []).map((t) => [t.identifier, t]),
+		);
+		return (tablesRes.tables ?? []).map((t) => {
+			const audited = auditById.get(t.identifier);
+			return {
+				id: t.id,
+				identifier: t.identifier,
+				description: t.description ?? null,
+				attributeCount: audited?.attributeCount ?? 0,
+				nodeCount: audited?.nodeCount ?? 0,
+				treeValidation: audited?.hierarchyValidation,
+			};
+		});
+	};
+
+	const configureColumnInternal = async (
+		tableIdOrIdentifier: string,
+		attributeIdentifier: string,
+		config: ColumnConfig,
+	): Promise<void> => {
+		await callApi(
+			"PUT",
+			`/api/tables/${encodeURIComponent(tableIdOrIdentifier)}/columns/${encodeURIComponent(attributeIdentifier)}`,
+			{ config },
+		);
+		notify("schema", tableIdOrIdentifier);
+	};
+
+	const addColumnInternal = async (
+		tableId: string,
+		tableIdentifier: string,
+		column: SchemaColumnDraft,
+		displayOrder?: number,
+	): Promise<TableColumnSummary> => {
+		const typeData = await callGraphql<{
+			attributeTypes?: { nodes?: Array<{ id: string; identifier: string }> };
+		}>("query { attributeTypes { nodes { id identifier } } }").catch(
+			() => ({ attributeTypes: { nodes: [] } }),
+		);
+		const typeList = typeData?.attributeTypes?.nodes ?? [];
+		const wanted = (column.typeIdentifier || "string").trim().toLowerCase();
+		const matchedType =
+			typeList.find((t) => t.identifier.toLowerCase() === wanted) ??
+			typeList.find((t) => t.id === column.typeIdentifier) ??
+			typeList[0];
+		const attributeTypeId = matchedType?.id ?? "1";
+
+		const colCfg: ColumnConfig = {
+			...(column.role ? { role: column.role } : {}),
+			...(column.enumValues && column.enumValues.length > 0
+				? { enumValues: column.enumValues }
+				: {}),
+			...(column.defaultValue !== undefined
+				? { defaultValue: column.defaultValue }
+				: {}),
+			...(column.reference
+				? { reference: column.reference, role: column.role ?? "reference" }
+				: {}),
+			searchable: wanted === "string",
+			facetable: Boolean(
+				column.enumValues?.length ||
+					column.role === "status" ||
+					column.role === "category",
+			),
+			filterable: true,
+			sortable: true,
+			...(displayOrder !== undefined ? { displayOrder } : {}),
+		};
+
+		const trimmedDesc = column.description?.trim();
+		const created = await callApi<{
+			id: string;
+			identifier: string;
+			name: string;
+			description?: string | null;
+			attributeTypeId: string;
+			isRequired: boolean;
+		}>("POST", "/api/attributes", {
+			tableId,
+			identifier: column.identifier,
+			name: column.name?.trim() || column.identifier,
+			...(trimmedDesc ? { description: trimmedDesc } : {}),
+			attributeTypeId,
+			isRequired: Boolean(column.isRequired),
+			columnConfig: colCfg,
+		});
+		if (trimmedDesc && created.description !== trimmedDesc) {
+			await callApi("PUT", `/api/attributes/${encodeURIComponent(created.id)}`, {
+				description: trimmedDesc,
+			}).catch(() => undefined);
+		}
+		await configureColumnInternal(tableIdentifier, column.identifier, colCfg);
+		notify("schema", tableIdentifier);
+		return {
+			id: created.id,
+			identifier: created.identifier,
+			name: created.name,
+			description: trimmedDesc ?? created.description ?? null,
+			attributeTypeId: created.attributeTypeId,
+			isRequired: created.isRequired,
+			config: colCfg,
+		};
+	};
+
+	const executeGraphQLInternal = async (
+		query: string,
+		variables: Record<string, unknown> = {},
+	): Promise<GraphQLRunResult> => {
+		const t0 = performance.now();
+		const res = await fetchImpl(urlFor("/graphql"), {
+			method: "POST",
+			headers: buildHeaders(),
+			body: JSON.stringify({ query, variables }),
+		});
+		const json = (await res.json()) as {
+			data?: unknown;
+			errors?: Array<{ message: string }>;
+		};
+		return {
+			data: json.data,
+			errors: json.errors,
+			elapsedMs: Math.round(performance.now() - t0),
+		};
+	};
+
+	const listTableDocsInternal = async (
+		tableId: string,
+		category?: PlatformDocCategory,
+	): Promise<PlatformTableDoc[]> => {
+		const res = await executeGraphQLInternal(
+			`query ListTableDocs($tableId: ID!, $category: DocCategory) {
+				getDocs(
+					tableId: $tableId
+					category: $category
+					pagination: { limit: 100, offset: 0 }
+				) {
+					docs {
+						id
+						category
+						version
+						content
+						isActive
+						createdAt
+						updatedAt
+					}
+				}
+			}`,
+			{ tableId, ...(category ? { category } : {}) },
+		);
+		if (res.errors?.length) {
+			throw new Error(
+				res.errors[0]?.message ?? "문서 목록을 불러오지 못했습니다.",
+			);
+		}
+		const docs =
+			(
+				res.data as {
+					getDocs?: {
+						docs?: Array<{
+							id: string;
+							category: PlatformDocCategory;
+							version: number;
+							content: string;
+							isActive: boolean;
+							createdAt?: string;
+							updatedAt?: string;
+						}>;
+					};
+				} | undefined
+			)?.getDocs?.docs ?? [];
+		return docs
+			.map((doc) => ({
+				id: doc.id,
+				tableId,
+				category: doc.category,
+				content: doc.content,
+				version: doc.version,
+				isActive: doc.isActive,
+				createdAt: doc.createdAt,
+				updatedAt: doc.updatedAt,
+			}))
+			.sort((a, b) => {
+				if (a.category !== b.category) {
+					return a.category.localeCompare(b.category);
+				}
+				if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
+				return b.version - a.version;
+			});
+	};
+
 	return {
 		mode: options.mode ?? "remote-http",
 
@@ -210,33 +428,7 @@ export function createRemoteHttpClient(
 		},
 
 		async inspectArchitecture(): Promise<PlatformTableSummary[]> {
-			let tableItems: Array<{ id: string; identifier: string; description: string | null }> = [];
-			for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
-				const page = await callApi<{ tables?: typeof tableItems; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
-				const items = page.tables ?? [];
-				tableItems = tableItems.concat(items);
-				if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
-				offset += 100;
-			}
-			const [tablesRes, auditRes] = await Promise.all([
-				Promise.resolve({ tables: tableItems }),
-				callMcp<ArchitectureAuditResult>("ia-audit", {}).catch(() => null),
-			]);
-
-			const auditById = new Map(
-				(auditRes?.tables ?? []).map((t) => [t.identifier, t]),
-			);
-			return (tablesRes.tables ?? []).map((t) => {
-				const audited = auditById.get(t.identifier);
-				return {
-					id: t.id,
-					identifier: t.identifier,
-					description: t.description ?? null,
-					attributeCount: audited?.attributeCount ?? 0,
-					nodeCount: audited?.nodeCount ?? 0,
-					treeValidation: audited?.hierarchyValidation,
-				};
-			});
+			return await inspectArchInternal();
 		},
 
 		async getTableColumns(
@@ -665,6 +857,414 @@ export function createRemoteHttpClient(
 				"GET",
 				`/api/audit-log?limit=${limit}`,
 			);
+		},
+
+		async getDiagramCapabilities(): Promise<DiagramRendererCapabilities> {
+			return await callApi<DiagramRendererCapabilities>(
+				"GET",
+				"/api/diagrams/themes",
+			);
+		},
+
+		async renderStyledDiagram(
+			req: DiagramRenderRequest,
+		): Promise<DiagramRenderResult> {
+			return await callApi<DiagramRenderResult>(
+				"POST",
+				"/api/diagrams/render-svg",
+				req,
+			);
+		},
+
+		async getGraphologyGraph(opts: {
+			mode: "schema" | "graph";
+			tableIdentifier?: string;
+			focusNodeId?: string;
+			relationTypes?: string[];
+		}): Promise<SerializedGraphologyGraph> {
+			const params = new URLSearchParams({ mode: opts.mode });
+			if (opts.tableIdentifier) params.set("table", opts.tableIdentifier);
+			if (opts.focusNodeId) params.set("focus", opts.focusNodeId);
+			if (opts.relationTypes && opts.relationTypes.length > 0) {
+				params.set("relationTypes", opts.relationTypes.join(","));
+			}
+			return await callApi<SerializedGraphologyGraph>(
+				"GET",
+				`/api/diagrams/graphology?${params.toString()}`,
+			);
+		},
+
+		createTableSchema: async (
+			input: CreateTableSchemaInput,
+		): Promise<PlatformTableSummary> => {
+			const created = await callApi<{
+				id: string;
+				identifier: string;
+				description?: string | null;
+			}>("POST", "/api/tables", {
+				identifier: input.identifier,
+				description: input.description,
+			});
+			for (let idx = 0; idx < input.columns.length; idx += 1) {
+				const col = input.columns[idx];
+				if (!col) continue;
+				await addColumnInternal(created.id, created.identifier, col, idx + 1);
+			}
+			notify("schema", created.identifier);
+			const tables = await inspectArchInternal();
+			return (
+				tables.find((t) => t.identifier === created.identifier) ?? {
+					id: created.id,
+					identifier: created.identifier,
+					description: created.description ?? null,
+					attributeCount: input.columns.length,
+					nodeCount: 0,
+				}
+			);
+		},
+
+		addColumnToTable: async (
+			tableId: string,
+			tableIdentifier: string,
+			column: SchemaColumnDraft,
+		): Promise<TableColumnSummary> =>
+			await addColumnInternal(tableId, tableIdentifier, column),
+
+		async listAutoTemplates(
+			tableIdentifier: string,
+		): Promise<AutoQueryTemplateSummary[]> {
+			const profile = await this.getTableColumns(tableIdentifier);
+			const synthesized = synthesizeSchemaTemplates(
+				profile.tableId,
+				tableIdentifier,
+				profile.columns ?? [],
+			);
+			const synthesizedById = new Map(
+				synthesized.map((s) => [s.identifier, s]),
+			);
+			const remote = await callApi<{
+				templates?: Array<{
+					identifier: string;
+					name: string;
+					description?: string;
+					queryText?: string;
+					query?: string;
+				}>;
+			}>(
+				"GET",
+				`/api/templates/search?tags=${encodeURIComponent(tableIdentifier)}&limit=30`,
+			).catch(() => ({ templates: [] }));
+
+			const merged: AutoQueryTemplateSummary[] = [];
+			const seen = new Set<string>();
+			for (const s of synthesized) {
+				seen.add(s.identifier);
+				merged.push(s);
+			}
+			for (const tpl of remote.templates ?? []) {
+				const queryText = tpl.query ?? tpl.queryText ?? "";
+				if (!queryText.trim() || seen.has(tpl.identifier)) continue;
+				const fallback = synthesizedById.get(tpl.identifier);
+				seen.add(tpl.identifier);
+				merged.push({
+					identifier: tpl.identifier,
+					name: tpl.name || tpl.identifier,
+					description: tpl.description || "",
+					query: queryText,
+					operationType: queryText.trimStart().startsWith("mutation")
+						? "mutation"
+						: "query",
+					...(fallback?.defaultVariables
+						? { defaultVariables: fallback.defaultVariables }
+						: {}),
+				});
+			}
+			return merged;
+		},
+
+		async executeGraphQL(
+			query: string,
+			variables: Record<string, unknown> = {},
+		): Promise<GraphQLRunResult> {
+			return await executeGraphQLInternal(query, variables);
+		},
+
+		async updateTableDescription(
+			tableId: string,
+			description: string,
+		): Promise<PlatformTableSummary> {
+			const trimmed = description.trim();
+			const res = await executeGraphQLInternal(
+				`mutation UpdateTableDescription($id: ID!, $input: UpdateTableInput!) {
+					updateTable(id: $id, input: $input) {
+						success
+						table { id identifier description }
+						errors { message }
+					}
+				}`,
+				{
+					id: tableId,
+					input: { description: trimmed.length > 0 ? trimmed : null },
+				},
+			);
+			const payload = (
+				res.data as {
+					updateTable?: {
+						success?: boolean;
+						table?: { id: string; identifier: string; description?: string | null };
+						errors?: Array<{ message: string }>;
+					};
+				} | undefined
+			)?.updateTable;
+			if (res.errors?.length || !payload?.success) {
+				const msg =
+					res.errors?.[0]?.message ||
+					payload?.errors?.[0]?.message ||
+					"테이블 설명을 저장하지 못했습니다.";
+				throw new Error(msg);
+			}
+			notify("schema", tableId);
+			const tables = await this.inspectArchitecture();
+			return (
+				tables.find((t) => t.id === tableId) ?? {
+					id: payload.table?.id ?? tableId,
+					identifier: payload.table?.identifier ?? tableId,
+					description: payload.table?.description ?? (trimmed || null),
+					attributeCount: 0,
+					nodeCount: 0,
+				}
+			);
+		},
+
+		async updateColumnDescription(
+			attributeId: string,
+			patch: { description?: string; name?: string; isRequired?: boolean },
+		): Promise<void> {
+			const input: Record<string, unknown> = {};
+			if (patch.description !== undefined) {
+				const trimmed = patch.description.trim();
+				input.description = trimmed.length > 0 ? trimmed : null;
+			}
+			if (patch.name !== undefined) input.name = patch.name;
+			if (patch.isRequired !== undefined) input.isRequired = patch.isRequired;
+
+			const res = await executeGraphQLInternal(
+				`mutation UpdateColumnDescription($id: ID!, $input: UpdateAttributeInput!) {
+					updateAttribute(id: $id, input: $input) {
+						success
+						attribute { id identifier name description required }
+						errors { message }
+					}
+				}`,
+				{ id: attributeId, input },
+			);
+			const payload = (
+				res.data as {
+					updateAttribute?: {
+						success?: boolean;
+						errors?: Array<{ message: string }>;
+					};
+				} | undefined
+			)?.updateAttribute;
+			if (res.errors?.length || !payload?.success) {
+				const msg =
+					res.errors?.[0]?.message ||
+					payload?.errors?.[0]?.message ||
+					"컬럼 설명을 저장하지 못했습니다.";
+				throw new Error(msg);
+			}
+			notify("schema");
+		},
+
+		async listTableDocs(
+			tableId: string,
+			category?: PlatformDocCategory,
+		): Promise<PlatformTableDoc[]> {
+			return await listTableDocsInternal(tableId, category);
+		},
+
+		async saveTableDoc(
+			command: SaveTableDocCommand,
+		): Promise<PlatformTableDoc> {
+			const trimmed = command.content.trim();
+			if (!trimmed) {
+				throw new Error("문서 내용은 비어 있을 수 없습니다.");
+			}
+			if (command.docId && !command.asNewVersion) {
+				const res = await executeGraphQLInternal(
+					`mutation UpdateTableDoc($id: ID!, $input: UpdateDocInput!) {
+						updateDoc(id: $id, input: $input) {
+							success
+							doc {
+								id
+								category
+								version
+								content
+								isActive
+								createdAt
+								updatedAt
+							}
+							errors { message }
+						}
+					}`,
+					{ id: command.docId, input: { content: trimmed } },
+				);
+				const payload = (
+					res.data as {
+						updateDoc?: {
+							success?: boolean;
+							doc?: Omit<PlatformTableDoc, "tableId">;
+							errors?: Array<{ message: string }>;
+						};
+					} | undefined
+				)?.updateDoc;
+				if (res.errors?.length || !payload?.success || !payload.doc) {
+					throw new Error(
+						res.errors?.[0]?.message ||
+							payload?.errors?.[0]?.message ||
+							"문서를 수정하지 못했습니다.",
+					);
+				}
+				notify("schema", command.tableId);
+				return { ...payload.doc, tableId: command.tableId };
+			}
+
+			const existing = await listTableDocsInternal(
+				command.tableId,
+				command.category,
+			);
+			const nextVersion =
+				existing.reduce((max, doc) => Math.max(max, doc.version), 0) + 1;
+			const res = await executeGraphQLInternal(
+				`mutation CreateTableDoc($input: CreateDocInput!) {
+					createDoc(input: $input) {
+						success
+						doc {
+							id
+							category
+							version
+							content
+							isActive
+							createdAt
+							updatedAt
+						}
+						errors { message }
+					}
+				}`,
+				{
+					input: {
+						tableId: command.tableId,
+						category: command.category,
+						content: trimmed,
+						version: nextVersion,
+					},
+				},
+			);
+			const payload = (
+				res.data as {
+					createDoc?: {
+						success?: boolean;
+						doc?: Omit<PlatformTableDoc, "tableId">;
+						errors?: Array<{ message: string }>;
+					};
+				} | undefined
+			)?.createDoc;
+			if (res.errors?.length || !payload?.success || !payload.doc) {
+				throw new Error(
+					res.errors?.[0]?.message ||
+						payload?.errors?.[0]?.message ||
+						"새 버전 문서를 저장하지 못했습니다.",
+				);
+			}
+			notify("schema", command.tableId);
+			return { ...payload.doc, tableId: command.tableId };
+		},
+
+		async activateTableDoc(docId: string): Promise<PlatformTableDoc> {
+			const res = await executeGraphQLInternal(
+				`mutation ActivateTableDoc($id: ID!) {
+					activateDoc(id: $id) {
+						success
+						doc {
+							id
+							category
+							version
+							content
+							isActive
+							createdAt
+							updatedAt
+							table { id }
+						}
+						errors { message }
+					}
+				}`,
+				{ id: docId },
+			);
+			const payload = (
+				res.data as {
+					activateDoc?: {
+						success?: boolean;
+						doc?: {
+							id: string;
+							category: PlatformDocCategory;
+							version: number;
+							content: string;
+							isActive: boolean;
+							createdAt?: string;
+							updatedAt?: string;
+							table?: { id: string };
+						};
+						errors?: Array<{ message: string }>;
+					};
+				} | undefined
+			)?.activateDoc;
+			if (res.errors?.length || !payload?.success || !payload.doc) {
+				throw new Error(
+					res.errors?.[0]?.message ||
+						payload?.errors?.[0]?.message ||
+						"문서 버전을 활성화하지 못했습니다.",
+				);
+			}
+			const tableId = payload.doc.table?.id ?? "";
+			notify("schema", tableId || undefined);
+			return {
+				id: payload.doc.id,
+				tableId,
+				category: payload.doc.category,
+				content: payload.doc.content,
+				version: payload.doc.version,
+				isActive: payload.doc.isActive,
+				createdAt: payload.doc.createdAt,
+				updatedAt: payload.doc.updatedAt,
+			};
+		},
+
+		async deleteTableDoc(docId: string): Promise<void> {
+			const res = await executeGraphQLInternal(
+				`mutation DeleteTableDoc($id: ID!) {
+					deleteDoc(id: $id) {
+						success
+						errors { message }
+					}
+				}`,
+				{ id: docId },
+			);
+			const payload = (
+				res.data as {
+					deleteDoc?: {
+						success?: boolean;
+						errors?: Array<{ message: string }>;
+					};
+				} | undefined
+			)?.deleteDoc;
+			if (res.errors?.length || !payload?.success) {
+				throw new Error(
+					res.errors?.[0]?.message ||
+						payload?.errors?.[0]?.message ||
+						"문서를 삭제하지 못했습니다.",
+				);
+			}
+			notify("schema");
 		},
 
 		subscribe(listener) {

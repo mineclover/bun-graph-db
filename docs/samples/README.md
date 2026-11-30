@@ -65,7 +65,7 @@ bun run demo:performance
 - 중복 처리 옵션 (덮어쓰기/새 식별자)
 - 통계 정보 포함/제외 옵션
 - **실행**: `bun run demo:import-export`
-- **문서**: [완전한 사용 가이드](../docs/TEMPLATE_IMPORT_EXPORT.md)
+- **문서**: [완전한 사용 가이드](../templates/template-system-guide.md)
 
 ### 3. File Import/Export Demo (`file-import-export-demo.ts`) ⭐ **NEW**
 - **실제 파일 시스템**을 사용한 Import/Export 테스트
@@ -88,6 +88,14 @@ bun run demo:performance
 - 실행 시간 측정
 - 성능 메트릭 수집
 - 쿼리 최적화 시연
+
+## 시나리오 샘플 문서
+
+- [메모리 통합 시나리오 (`memory-integration-scenarios.md`)](./memory-integration-scenarios.md)
+- [프롬프트 관리 시나리오 (`prompt-management-scenarios.md`)](./prompt-management-scenarios.md)
+- [테이블 분리 시나리오 (`table-separation-scenarios.md`)](./table-separation-scenarios.md)
+- [템플릿 실행 패턴 (`template-execution-patterns.md`)](./template-execution-patterns.md)
+- [테스트 관리 시나리오 (`test-management-scenarios.md`)](./test-management-scenarios.md)
 
 ## Safety Notes
 

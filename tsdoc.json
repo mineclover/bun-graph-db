@@ -1,0 +1,300 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/tsdoc/v0/tsdoc.schema.json",
+  "tagDefinitions": [
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@doc"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@evidence"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@evidenceReview"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@algorithm"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@auditLog"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@authScope"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@boundary"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@callsExternal"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@complexity"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@consequences"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@context"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@contract"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@decision"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@delegatesTo"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@endpoint"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@enhances"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@errorPattern"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@evidenceExclude"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@feature"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@fileoverview"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@functionality"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@immutable"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@implements"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@invariant"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@invariants"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@layer"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@perfBudget"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@permission"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@pii"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@postcondition"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@precondition"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@problem"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@rateLimit"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@rationale"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@relatedTo"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@requires"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@responsibility"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@retryPolicy"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@sideEffect"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@solves"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@timeout"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@a11yDescriptionUsage"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@a11yNameStrategy"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@a11yStrategy"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@announcementKey"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@announcesVia"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@bindsContent"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@contentKey"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@criticality"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@designEmphasis"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@designOverflow"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@designSurface"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@designTextRole"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@domain"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@focusBehavior"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@i18nDomain"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@liveRegionOwner"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@liveRegionPoliteness"
+    },
+    {
+      "allowMultiple": true,
+      "syntaxKind": "block",
+      "tagName": "@maxLength"
+    }
+  ]
+}

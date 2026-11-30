@@ -33,4 +33,4 @@ wrangler deploy --config deploy/cloudflare/wrangler.jsonc
 ## Related Docs & Sibling Demos
 
 - **Guides**: [Cloudflare 단일 노드 아키텍처](../../docs/architecture/cloudflare-single-node.md) · [운영 및 관리 가이드](../../docs/guides/OPERATIONS_GUIDE.md)
-- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md)
+- **Sibling Demos**: [Role 1: MCP AI Memory](../mcp-ai-memory/README.md) · [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md) · [Role 5: GraphiForge Diagrams](../graphiforge-styled-diagrams/README.md)

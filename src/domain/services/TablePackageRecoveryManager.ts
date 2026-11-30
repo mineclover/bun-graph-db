@@ -1,6 +1,6 @@
 import type { ILogger } from '@/application/ports/ILogger.js'
 import type { TablePackageFormat, TablePackageImportResult } from '@/core/types/TablePackage.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { DomainException } from '@/shared/exceptions/DomainException.js'
 import type { INodeRepository } from '../repositories/INodeRepository.js'
 import type { IQueryTemplateRepository } from '../repositories/IQueryTemplateRepository.js'

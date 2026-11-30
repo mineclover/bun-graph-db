@@ -12,7 +12,7 @@ import { join } from 'node:path'
 import type { ILogger } from '@/application/ports/ILogger.js'
 import { getDatabasePath } from '@/config/database.js'
 import { Database } from '@/infrastructure/database/sqlite/SqliteAdapter.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import type { JsonlBackupService } from './JsonlBackupService.js'
 
 export interface AutoPersistenceConfig {

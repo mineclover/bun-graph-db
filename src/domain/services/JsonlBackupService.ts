@@ -52,9 +52,13 @@ import type { INodeRelationRepository } from '@/domain/repositories/INodeRelatio
 import type { INodeRepository } from '@/domain/repositories/INodeRepository.js'
 import type { IRelationTypeRepository } from '@/domain/repositories/IRelationTypeRepository.js'
 import type { ITableRepository } from '@/domain/repositories/ITableRepository.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import type { SafeJsonValue } from '@/shared/utils/safeJson.js'
 
+/**
+ * @doc [[PersistenceAndOpsSpec#REQ-BAK-001]]
+ * @responsibility 테이블별 Git 친화적 JSONL(노드·속성·관계·임베딩) 직렬화 백업 및 ID 리매핑 복원 서비스
+ */
 export class JsonlBackupService {
   private readonly defaultBackupDir = './backups/jsonl'
 

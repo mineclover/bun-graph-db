@@ -1,3 +1,4 @@
+import { createViewGuideBanner } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	ViewDataSlice,
@@ -23,6 +24,15 @@ export function createTimelineViewPlugin(): IVisualizationPlugin {
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
 		root.replaceChildren();
+
+		root.append(
+			createViewGuideBanner({
+				icon: "timeline",
+				title: "기억 기록 — AI가 저장한 기억의 중요도와 최신순을 보여줍니다",
+				description:
+					"5가지 막대(유사도·최신성·중요도·연결 거리 등)로 어떤 기억이 가장 관련 높은지 쉽게 비교할 수 있습니다.",
+			}),
+		);
 
 		const hits = slice.memoryHits ?? [];
 		const stats = slice.memoryStats;
@@ -133,7 +143,7 @@ export function createTimelineViewPlugin(): IVisualizationPlugin {
 
 	return {
 		id: "timeline",
-		label: "Timeline",
+		label: "기억 기록",
 		supports(table, _columns, slice) {
 			return (
 				table?.identifier === "ai_memories" ||

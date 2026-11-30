@@ -308,4 +308,4 @@ bun run report:system          # System health with batch metrics
 
 ---
 
-**For more information, see the main [README](../README.md) and [CLAUDE.md](../CLAUDE.md) documentation.**
+**For more information, see the main [README](../../README.md) and [CLAUDE.md](../../CLAUDE.md) documentation.**

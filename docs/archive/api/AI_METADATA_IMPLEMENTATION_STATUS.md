@@ -289,8 +289,8 @@ const syncResult = await syncPipeline.runFullSync('265');
 
 ### Created Documentation
 1. **[AI_METADATA_TEMPLATE_ANALYSIS.md](AI_METADATA_TEMPLATE_ANALYSIS.md)** - Comprehensive analysis and findings
-2. **[AI_METADATA_USAGE_GUIDE.md](AI_METADATA_USAGE_GUIDE.md)** - Developer usage guidelines
-3. **[AI_METADATA_GENERATION_GUIDE.md](AI_METADATA_GENERATION_GUIDE.md)** - Implementation guide
+2. **[AI_METADATA_USAGE_GUIDE.md](../../api/AI_METADATA_USAGE_GUIDE.md)** - Developer usage guidelines
+3. **[AI_METADATA_GENERATION_GUIDE.md](../../api/AI_METADATA_GENERATION_GUIDE.md)** - Implementation guide
 4. **[MCP_SUB_TABLE_TOOLS_COVERAGE.md](MCP_SUB_TABLE_TOOLS_COVERAGE.md)** - Complete system coverage
 5. **AI_METADATA_IMPLEMENTATION_STATUS.md** - This status document
 

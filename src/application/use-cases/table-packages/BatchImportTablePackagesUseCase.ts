@@ -6,7 +6,7 @@ import type {
   TablePackageImportResult,
 } from '@/core/types/TablePackage.js'
 import type { ITablePackageService } from '@/domain/services/ITablePackageService.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.ts'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 
 export interface BatchImportRequest {
   packages: TablePackageFormat[]

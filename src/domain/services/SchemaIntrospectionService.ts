@@ -16,7 +16,7 @@ import type { ILogger } from '@/application/ports/ILogger.js'
 import type { DIContainer } from '@/infrastructure/container/DIContainer.js'
 // NOTE: GraphQLSchemaBuilder is imported dynamically in getCurrentSchema() to avoid circular dependency:
 // TablePackageModule → TablePackageService → SchemaIntrospectionService → GraphQLSchemaBuilder → resolvers → container
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import type { JsonValue } from '@/core/types/GraphQLTypes.js'
 
 export interface SchemaAnalysisResult {

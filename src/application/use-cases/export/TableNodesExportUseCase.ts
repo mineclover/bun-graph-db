@@ -4,7 +4,7 @@ import type { IAttributeRepository } from '@/domain/repositories/IAttributeRepos
 import type { INodeAttributeRepository } from '@/domain/repositories/INodeAttributeRepository.js'
 import type { INodeRepository } from '@/domain/repositories/INodeRepository.js'
 import type { ITableRepository } from '@/domain/repositories/ITableRepository.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.ts'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { NotFoundException, ValidationException } from '@/shared/exceptions/DomainException.js'
 
 export interface TableNodesExportOptions {

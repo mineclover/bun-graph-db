@@ -1,6 +1,6 @@
 # Table-Based Data Export/Import System
 
-A comprehensive system for selective table package export/import with dependency resolution and auto-generated templates, implementing the requirements from [Feature Specification: Table-Based Data Export/Import System](../specs/001-users-junwoobang-project/spec.md).
+A comprehensive system for selective table package export/import with dependency resolution and auto-generated templates, implementing the requirements from Feature Specification: Table-Based Data Export/Import System ([ExportTablePackageUseCase.ts](../../src/application/use-cases/table-packages/ExportTablePackageUseCase.ts), [ImportTablePackageUseCase.ts](../../src/application/use-cases/table-packages/ImportTablePackageUseCase.ts)).
 
 ## Overview
 

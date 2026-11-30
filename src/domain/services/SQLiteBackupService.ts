@@ -24,7 +24,7 @@ import type {
   SQLiteRestoreOptions,
   SQLiteRestoreResult,
 } from '@/core/types/DatabaseBackup.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 
 export class SQLiteBackupService {
   private readonly backupDir = './backups/database'

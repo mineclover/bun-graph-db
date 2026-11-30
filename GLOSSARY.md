@@ -266,8 +266,24 @@
 ### 골든 테스트 데이터셋 (Golden Test Dataset)
 **정의**: 3개 표준 테이블과 2개 템플릿을 기반으로 10대 핵심 기능군의 기대 결과를 고정해 Node 26·Cloudflare DO SQLite·JSONL 복원 간 일관성을 검증하는 회귀 테스트 기준 세트 (`pnpm run test:golden`)
 
+### 외래 키 (Foreign Key / FK, `ColumnConfig.reference`)
+**정의**: 한 테이블의 컬럼이 다른 테이블의 노드를 직접 가리키도록 선언한 참조 규칙 (`targetTable`, `cardinality`, `onDelete`, `syncRelation`)
+**기능**: 데이터 저장 시 `ForeignKeyIntegrityService`가 대상 행 존재 여부를 검증하고 `node_relations` 연결선을 자동 생성·정리하며, Web Studio의 폼 드롭다운과 전체 표 관계 지도(ERD)가 이를 바탕으로 자동 구성됩니다.
+
+### 테이블 설명서 · 자기 설명 허브 (Self-Documentation Hub / `설명서`)
+**정의**: 사용자가 만든 테이블의 목적, 각 컬럼의 의미, 외래키(FK) 의존성, 5종 카테고리(`usage`/`guide`/`spec`/`example`/`general`) 버전별 마크다운 문서를 한곳에 기록·미리보기·내보내기(`handbook.md`)하는 Web Studio 허브 (`DocsViewPlugin`)
+
+### 간편 입력 (Schema-Driven Query Composer)
+**정의**: 테이블 스키마와 컬럼 설명·외래키 정의를 읽어 API 코드나 GraphQL 문법을 손으로 작성하지 않아도 입력 폼·검색 템플릿·Variables JSON을 자동 완성해 실행해 주는 도구 (`QueryComposerViewPlugin`)
+
+### 관계 지도 (`Graphology Interactive` / `Schema ERD` / `GraphiForge`)
+**정의**: 테이블 간 외래키(FK) 설계 구조(`Schema ERD`)와 노드 간 연결 그래프(`Graph`)를 브라우저 내 인터랙티브 카드(`Graphology Interactive`) 및 서버 스타일 SVG(`GraphiForge`)로 시각화하는 도구 (`GraphViewPlugin`)
+
+### 저장한 화면 (`Saved Views` / `ui_views`)
+**정의**: 현재 보고 있는 테이블, 뷰 탭(`table`/`docs`/`graph` 등), 정렬·검색·패싯·서브트리 필터, 보드 그룹 기준, 그래프 관계 필터 상태를 `ui_views` 메타 테이블에 영속 저장해 한 번에 불러오는 기능
+
 ---
 
 **용어 추가 제안**: 이 용어집에 없는 용어가 필요하면 먼저 용어집에 추가한 후 문서에서 사용하세요.
 
-**마지막 업데이트**: 2026-11-27
+**마지막 업데이트**: 2026-11-30

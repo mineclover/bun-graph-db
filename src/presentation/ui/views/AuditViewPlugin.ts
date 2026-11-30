@@ -1,4 +1,5 @@
 import type { PresetBlueprintName } from "@/application/blueprints/PresetBlueprints.js";
+import { createViewGuideBanner } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	ViewDataSlice,
@@ -12,6 +13,15 @@ export function createAuditViewPlugin(): IVisualizationPlugin {
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
 		root.replaceChildren();
+
+		root.append(
+			createViewGuideBanner({
+				icon: "audit",
+				title: "건강 점검 — 표 연결(FK)이나 데이터에 문제가 없는지 확인합니다",
+				description:
+					"끊어진 외래 키(FK), 빠진 값, 잘못된 상태가 있는지 자동으로 검사합니다. 위 버튼으로 샘플 표 묶음도 바로 깔 수 있어요.",
+			}),
+		);
 
 		const controls = document.createElement("div");
 		controls.className = "board-controls";
@@ -175,7 +185,7 @@ export function createAuditViewPlugin(): IVisualizationPlugin {
 
 	return {
 		id: "audit",
-		label: "Audit & Ops",
+		label: "건강 점검",
 		supports() {
 			return true;
 		},

@@ -6,13 +6,6 @@
  * Integration: Tool discovery for MCP protocol
  */
 
-// import toolsContract from '../../specs/005-graphql-mcp-graphql/contracts/graphql-tools.json'
-// import {
-//   createMcpToolFromContract,
-//   type McpToolDefinition,
-//   validateMcpToolDefinition,
-// } from '../models/McpToolDefinition.ts'
-
 import { debugMcp } from '@/shared/utils/debugLog.js'
 import { deriveDefaultToolAnnotations, type McpToolAnnotations } from '../../mcp/http-server/modern-protocol.js'
 
@@ -80,6 +73,10 @@ export interface ToolLookupResult {
   error?: string
 }
 
+/**
+ * @doc [[McpAndApiSpec#REQ-MCP-001]]
+ * @responsibility 루트(/mcp) 및 테이블 범위(/sub/:tableId/mcp) MCP 도구 스키마, 주석, 권한 계약 단일 레지스트리
+ */
 export class McpToolRegistry {
   private tools: Map<string, McpToolDefinition> = new Map()
   private loaded: boolean = false
@@ -2584,6 +2581,59 @@ export class McpToolRegistry {
               },
             },
           },
+        },
+      },
+      graphqlOperation: {
+        operationType: 'custom',
+        query: '',
+      },
+    })
+
+    this.register({
+      name: 'diagram-export-dot',
+      description:
+        'Export the live knowledge graph (nodes, relations, PageRank, Tarjan SCC clusters) or Typed EAV schema ERD as GraphiForge-compatible Graphviz DOT.',
+      operationType: 'query',
+      access: {
+        action: 'read',
+        scope: 'global',
+      },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          mode: { type: 'string', enum: ['graph', 'erd'], default: 'graph' },
+          tableIdentifier: { type: 'string' },
+          focusNodeId: { type: 'string' },
+          relationTypes: { type: 'array', items: { type: 'string' } },
+          rankdir: { type: 'string', enum: ['LR', 'TB'], default: 'LR' },
+          title: { type: 'string' },
+        },
+      },
+      graphqlOperation: {
+        operationType: 'custom',
+        query: '',
+      },
+    })
+
+    this.register({
+      name: 'diagram-export-graphology',
+      description:
+        'Export workspace tables (with declared FK edges and topological layers) or node subgraphs in standard Graphology JSON format.',
+      operationType: 'query',
+      access: {
+        action: 'read',
+        scope: 'global',
+      },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          mode: { type: 'string', enum: ['schema', 'graph'], default: 'schema' },
+          tableIdentifier: { type: 'string' },
+          focusNodeId: { type: 'string' },
+          relationTypes: { type: 'array', items: { type: 'string' } },
+          name: { type: 'string' },
         },
       },
       graphqlOperation: {

@@ -30,4 +30,4 @@ Copy [`claude_desktop_config.json`](./claude_desktop_config.json) into your MCP 
 ## Related Docs & Sibling Demos
 
 - **Guides**: [MCP 참조](../../docs/mcp/README.md) · [Web Embedded & AI Memory 가이드](../../docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md) · [플랫폼 UI 가이드](../../docs/guides/PLATFORM_UI_AND_WORKSPACE.md)
-- **Sibling Demos**: [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md)
+- **Sibling Demos**: [Role 2: Spec Lineage & OpenAPI](../spec-lineage-openapi/README.md) · [Role 3: Browser Embedded Platform](../web-embedded-ia-memory/README.md) · [Role 4: Cloudflare DO Worker](../cloudflare-do-worker/README.md) · [Role 5: GraphiForge Diagrams](../graphiforge-styled-diagrams/README.md)

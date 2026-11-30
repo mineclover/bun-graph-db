@@ -18,8 +18,9 @@ pnpm run dev
 ```
 
 **주요 엔드포인트 (기본 포트 `4141`)**:
+- **Web Studio / 플랫폼 UI**: `http://localhost:4141/studio` (8대 뷰: `table`, `docs` 자기 설명 허브, `outline`, `board`, `graph` Graphology/GraphiForge, `timeline`, `query` 간편 입력, `audit`)
 - **GraphQL API / 탐색기**: `http://localhost:4141/graphql`
-- **REST API**: `http://localhost:4141/api/*` (OpenAPI 3.2: `/api/openapi`)
+- **REST API**: `http://localhost:4141/api/*` (OpenAPI 3.2: `/api/openapi`, 다이어그램: `/api/diagrams/*`)
 - **전역 MCP 서버 (`2026-07-28` + `2025-11-25` LTS)**: `http://localhost:4141/mcp`
 - **테이블 격리 MCP 서버**: `http://localhost:4141/sub/:tableId/mcp`
 - **헬스체크**: `http://localhost:4141/health`
@@ -50,6 +51,7 @@ pnpm run dev
 
 - **그래프 탐색 & 계층 구조**: 양방향 레벨-오더 BFS, 다익스트라 가중 최적 경로, Tarjan SCC, PageRank 중심성, `parentOf` 기반 Tree/DAG 검증 및 `getLowestCommonAncestor`·`moveHierarchyNode` ([USE_CASES_AND_CAPABILITIES.md](docs/guides/USE_CASES_AND_CAPABILITIES.md))
 - **영속 임베딩 & `google/embeddinggemma-2` 하이브리드 검색**: 공식 태스크 프리픽스 + MRL(`768/512/256/128`) 재정규화 + Transformers.js(WebGPU)/HTTP 백엔드 + `EmbedNodesUseCase`, FTS5 + `value_num` 푸시다운 + `ExactVectorIndex` + N-홉 근접도 RRF 결합 (`hybridSearchNodes`)
+- **플랫폼 UI & 자기 설명 · 스키마/FK · 다이어그램**: `<graph-memory-workspace>` Web Component(`bun-graph-db/ui`), Schema/FK Builder(`ColumnConfig.reference` + `ForeignKeyIntegrityService`), Self-Documentation 허브(`설명서`), Schema-Driven Query Composer(`간편 입력`), Graphology/DOT/GraphiForge ERD (`PLATFORM_UI_AND_WORKSPACE.md`, [visualization-contract.md](docs/architecture/visualization-contract.md))
 - **웹 임베디드 런타임 & 정보구조화(IA) & AI Agent Memory**: `createEmbeddedWebGraphDb` (`sql.js`/`sqlite-wasm`), `InformationArchitectureService` 블루프린트·패싯 서브트리 쿼리, `AiMemoryService` 5-신호 회상·통합·컨텍스트 윈도우 + `memory-*` MCP 도구 ([EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - **스키마 게이트 & OpenAPI 3.2 투영**: 테이블별 JSON Schema 2020-12 검증 게이트(`NodeAttributeSchemaGate`), `oa-sdk` OpenAPI 3.2 계약 투영(`projection:check`)
 - **이중 백업 & 복원**: SQLite 바이너리 스냅샷 + Git 친화적 JSONL 백업(`exportJsonl`/`importJsonl`, 임베딩 포함)
@@ -68,6 +70,8 @@ pnpm run test:lanes:audit      # 테스트 레인 분류 정합성 감사
 pnpm run projection:check      # oa-sdk OpenAPI 3.2 투영 계약 검증
 pnpm run benchmark:hotpaths:ci # 핫패스 성능 회귀 게이트
 pnpm run codegen               # GraphQL 타입 및 schema.json 재생성
+ttsc-doc sync --check --cwd .  # 4-layer managed/ SpecGraph & Backlinks 검증
+ttsc-doc route graph-lint      # AST 심볼 바인딩 & import 순환 검증
 ```
 
 ---
@@ -75,12 +79,13 @@ pnpm run codegen               # GraphQL 타입 및 schema.json 재생성
 ## 📚 문서 & 레퍼런스
 
 - **시작 & 개요**: [README.md](README.md), [GETTING_STARTED.md](GETTING_STARTED.md), [docs/README.md](docs/README.md)
-- **활용 & 아키텍처**: [USE_CASES_AND_CAPABILITIES.md](docs/guides/USE_CASES_AND_CAPABILITIES.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md), [ARCHITECTURE_OVERVIEW.md](docs/architecture/ARCHITECTURE_OVERVIEW.md), [cloudflare-single-node.md](docs/architecture/cloudflare-single-node.md)
+- **4-Layer SSOT SpecGraph (`managed/`)**: [managed/README.md](managed/README.md), [managed/DOCUMENTATION-GUIDE.md](managed/DOCUMENTATION-GUIDE.md)
+- **플랫폼 UI · 활용 & 아키텍처**: [PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [visualization-contract.md](docs/architecture/visualization-contract.md), [USE_CASES_AND_CAPABILITIES.md](docs/guides/USE_CASES_AND_CAPABILITIES.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md), [overview.md](docs/architecture/overview.md), [cloudflare-single-node.md](docs/architecture/cloudflare-single-node.md)
 - **MCP 연동**: [docs/mcp/README.md](docs/mcp/README.md), [docs/guides/MCP_SETUP_GUIDE.md](docs/guides/MCP_SETUP_GUIDE.md)
-- **개발 & 검증**: [DEVELOPMENT_ENVIRONMENT_GUIDE.md](docs/development/DEVELOPMENT_ENVIRONMENT_GUIDE.md), [TESTING.md](docs/development/TESTING.md), [GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md), [DOCUMENTATION_POLICY.md](docs/development/DOCUMENTATION_POLICY.md)
+- **개발 · 검증 & 아카이브**: [DEVELOPMENT_ENVIRONMENT_GUIDE.md](docs/development/DEVELOPMENT_ENVIRONMENT_GUIDE.md), [TESTING.md](docs/development/TESTING.md), [GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md), [DOCUMENTATION_POLICY.md](docs/development/DOCUMENTATION_POLICY.md), [docs/archive/README.md](docs/archive/README.md)
 - **스크립트 가이드**: [docs/tooling/scripts.md](docs/tooling/scripts.md)
 
 ---
 
 **라이선스**: [MIT License](LICENSE)  
-**마지막 업데이트**: 2026-11-27
+**마지막 업데이트**: 2026-11-30

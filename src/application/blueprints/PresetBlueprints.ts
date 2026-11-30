@@ -25,6 +25,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'slug',
             name: 'Slug',
+            description: '토픽 노드의 고유 영문 식별 슬러그',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'slug', searchable: true, filterable: true, displayOrder: 1 },
@@ -32,6 +33,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'depth',
             name: 'Depth',
+            description: '트리 루트(0) 기준 계층 깊이 수준',
             typeIdentifier: 'integer',
             isRequired: true,
             options: { role: 'metric', sortable: true, filterable: true, displayOrder: 2 },
@@ -74,6 +76,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'domain',
             name: 'Domain',
+            description: '문서가 속한 도메인 영역',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'category', facetable: true, filterable: true, displayOrder: 1 },
@@ -81,6 +84,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'audience',
             name: 'Audience',
+            description: '주요 독자 대상 (예: beginner, developer, architect)',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'category', facetable: true, filterable: true, displayOrder: 2 },
@@ -88,6 +92,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'status',
             name: 'Status',
+            description: '문서 발행 상태 (draft, published, archived)',
             typeIdentifier: 'string',
             isRequired: true,
             options: {
@@ -102,6 +107,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'priority',
             name: 'Priority',
+            description: '문서 중요도 및 정렬 우선순위 수치',
             typeIdentifier: 'integer',
             isRequired: true,
             options: { role: 'priority', sortable: true, filterable: true, displayOrder: 4 },
@@ -109,6 +115,7 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
           {
             identifier: 'topic_slug',
             name: 'Topic Slug',
+            description: '연결된 IA 토픽(ia_topics)의 슬러그',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'slug', searchable: true, filterable: true, displayOrder: 5 },
@@ -168,7 +175,13 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
         description: 'Multi-parent DAG of foundational engineering concepts',
         hierarchy: { mode: 'DAG', relationType: 'dependsOn' },
         attributes: [
-          { identifier: 'category', name: 'Category', typeIdentifier: 'string', isRequired: true },
+          {
+            identifier: 'category',
+            name: 'Category',
+            description: '개념 분류 카테고리 (예: storage, embeddings)',
+            typeIdentifier: 'string',
+            isRequired: true,
+          },
         ],
         nodes: [
           {
@@ -230,6 +243,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'slug',
             name: 'Slug',
+            description: '도메인 고유 영문/URL 식별 슬러그',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'slug', searchable: true, filterable: true, displayOrder: 1 },
@@ -237,6 +251,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'owner_team',
             name: 'Owner Team',
+            description: '해당 도메인을 관리하는 담당 팀 이름',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'owner', facetable: true, filterable: true, displayOrder: 2 },
@@ -272,6 +287,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'status',
             name: 'Status',
+            description: '요구사항 진행 상태 (draft, approved, deprecated)',
             typeIdentifier: 'string',
             isRequired: true,
             options: {
@@ -286,6 +302,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'priority',
             name: 'Priority',
+            description: '요구사항 구현 우선순위 점수',
             typeIdentifier: 'integer',
             isRequired: true,
             options: { role: 'priority', sortable: true, filterable: true, displayOrder: 2 },
@@ -293,6 +310,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'owner',
             name: 'Owner',
+            description: '요구사항 책임 담당자 또는 리드',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'owner', facetable: true, filterable: true, displayOrder: 3 },
@@ -300,6 +318,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'release',
             name: 'Release',
+            description: '목표 릴리스 마일스톤 버전',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'category', facetable: true, filterable: true, displayOrder: 4 },
@@ -334,6 +353,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'layer',
             name: 'Layer',
+            description: '아키텍처 계층 구분 (infrastructure, application, presentation)',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'category', facetable: true, filterable: true, displayOrder: 1 },
@@ -341,6 +361,7 @@ export function createProductSpecArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'stability',
             name: 'Stability',
+            description: '컴포넌트 성숙도/안정성 등급 (experimental, beta, stable)',
             typeIdentifier: 'string',
             isRequired: true,
             options: {
@@ -410,7 +431,13 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
         description: 'Engineering decision domains structured as a TREE',
         hierarchy: { mode: 'TREE', relationType: 'parentOf' },
         attributes: [
-          { identifier: 'code', name: 'Area Code', typeIdentifier: 'string', isRequired: true },
+          {
+            identifier: 'code',
+            name: 'Area Code',
+            description: 'ADR 영역 약칭 코드 (예: ENG, STR)',
+            typeIdentifier: 'string',
+            isRequired: true,
+          },
         ],
         nodes: [
           {
@@ -435,6 +462,7 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'status',
             name: 'Status',
+            description: 'ADR 결정 상태 (proposed, accepted, superseded, deprecated)',
             typeIdentifier: 'string',
             isRequired: true,
             options: {
@@ -449,6 +477,7 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'impact',
             name: 'Impact',
+            description: '결정 영향도 등급 (low, medium, high)',
             typeIdentifier: 'string',
             isRequired: true,
             options: {
@@ -463,6 +492,7 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'decided_at',
             name: 'Decided At',
+            description: '의사결정 확정 일자 (YYYY-MM-DD)',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'date', sortable: true, filterable: true, displayOrder: 3 },
@@ -490,6 +520,7 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'source_type',
             name: 'Source Type',
+            description: '근거 자료 출처 유형 (benchmark, test, incident 등)',
             typeIdentifier: 'string',
             isRequired: true,
             options: { role: 'category', facetable: true, filterable: true, displayOrder: 1 },
@@ -497,6 +528,7 @@ export function createDecisionLogArchitectureBlueprint(): InformationArchitectur
           {
             identifier: 'verified',
             name: 'Verified',
+            description: '근거 검증 완료 여부 (true/false)',
             typeIdentifier: 'boolean',
             isRequired: true,
             options: { role: 'status', facetable: true, filterable: true, displayOrder: 2 },

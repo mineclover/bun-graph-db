@@ -72,6 +72,10 @@ export interface PortableGraphNode {
 	dispose(): Promise<void>;
 }
 
+/**
+ * @doc [[PersistenceAndOpsSpec#REQ-PORT-001]]
+ * @responsibility Node, Browser WASM, Cloudflare DO SQLite 겸용 포터블 단일 노드 Fetch 부트스트랩
+ */
 export async function createPortableGraphNode(
 	database: ISqliteDatabase,
 	options: PortableGraphNodeOptions = {},

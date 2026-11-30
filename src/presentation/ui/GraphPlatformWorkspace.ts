@@ -3,6 +3,20 @@ import type {
 	MemoryStatsOutput,
 	RecalledMemoryHit,
 } from "@/application/services/AiMemoryService.js";
+import {
+	buildSchemaErdRelations,
+	computeDiagramSubgraph,
+	type ErdSchemaTableInput,
+	exportGraphToDot,
+	exportSchemaToErdDot,
+	GRAPHIFORGE_ROUTING_MODES,
+	GRAPHIFORGE_THEME_PRESETS,
+} from "@/application/services/DiagramDotExporter.js";
+import {
+	exportSchemaToGraphology,
+	exportSubgraphToGraphology,
+	type SerializedGraphologyGraph,
+} from "@/application/services/GraphologyExporter.js";
 import type {
 	ArchitectureAuditResult,
 	IaOutlineNode,
@@ -10,16 +24,26 @@ import type {
 } from "@/application/services/InformationArchitectureTypes.js";
 import { AuthoringCommandStack } from "@/presentation/ui/authoring/AuthoringController.js";
 import { createDefaultFieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
-import { UI_VIEWS_TABLE_IDENTIFIER } from "@/presentation/ui/clients/sharedHelpers.js";
+import {
+	buildTableHandbookMarkdown,
+	UI_VIEWS_TABLE_IDENTIFIER,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import { mountQuickCaptureDialog } from "@/presentation/ui/components/QuickCaptureDialog.js";
 import { mountRightInspectorDrawer } from "@/presentation/ui/components/RightInspectorDrawer.js";
+import { mountSchemaBuilderDialog } from "@/presentation/ui/components/SchemaBuilderDialog.js";
 import type {
+	AutoQueryTemplateSummary,
+	DiagramRendererCapabilities,
+	DiagramRendererKind,
+	DiagramViewMode,
+	DiagramViewState,
 	GraphSubgraph,
 	IGraphPlatformClient,
 	IVisualizationPlugin,
 	PlatformRelation,
 	PlatformRelationType,
 	PlatformRow,
+	PlatformTableDoc,
 	PlatformTableSummary,
 	SavedViewConfig,
 	ViewDataSlice,
@@ -27,6 +51,10 @@ import type {
 	ViewPluginId,
 } from "@/presentation/ui/contracts.js";
 import { createDefaultViewRegistry } from "@/presentation/ui/views/ViewRegistry.js";
+import {
+	createUiIcon,
+	type UiIconName,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 
 export interface MountGraphPlatformWorkspaceOptions {
 	title?: string;
@@ -102,13 +130,38 @@ function buildFilterQueryFromFacets(facets: Record<string, string>): string | un
 	return entries.map(([k, v]) => `${k}:"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(" AND ");
 }
 
+function downloadTextFile(filename: string, content: string, mimeType: string): boolean {
+	if (typeof document === "undefined" || typeof URL === "undefined") {
+		return false;
+	}
+	if (typeof URL.createObjectURL !== "function") {
+		return false;
+	}
+	const blob = new Blob([content], { type: mimeType });
+	const url = URL.createObjectURL(blob);
+	const anchor = document.createElement("a");
+	anchor.href = url;
+	anchor.download = filename;
+	anchor.style.display = "none";
+	document.body.append(anchor);
+	anchor.click();
+	anchor.remove();
+	setTimeout(() => URL.revokeObjectURL(url), 1000);
+	return true;
+}
+
+/**
+ * @doc [[ArchitectureSpec#REQ-UI-001]]
+ * @responsibility 8대 시각화 플러그인과 단방향 ViewDataSlice/ViewIntent 루프를 조율하는 플랫폼 워크스페이스 셸
+ * @invariants 비동기 refresh() 경합 시 refreshSeq 시퀀스 가드로 오래된 응답을 폐기한다
+ */
 export function mountGraphPlatformWorkspace(
 	root: HTMLElement,
 	client: IGraphPlatformClient,
 	options: MountGraphPlatformWorkspaceOptions = {},
 ): GraphPlatformWorkspaceHandle {
 	const editors = createDefaultFieldEditorRegistry();
-	const plugins: IVisualizationPlugin[] = createDefaultViewRegistry(editors);
+	const plugins: IVisualizationPlugin[] = createDefaultViewRegistry(editors, client);
 	const commandStack = new AuthoringCommandStack();
 
 	let activeTableIdentifier: string | null = options.initialTable ?? null;
@@ -141,6 +194,39 @@ export function mountGraphPlatformWorkspace(
 	let opsHealth: Record<string, unknown> | undefined;
 	let opsMetrics: Record<string, unknown> | undefined;
 	let opsAuditLog: Record<string, unknown> | undefined;
+	let diagramMode: DiagramViewMode = "graph";
+	let diagramRenderer: DiagramRendererKind = "builtin";
+	let diagramTheme = "cloud-light";
+	let diagramRouting = "auto";
+	let diagramLineJump = true;
+	let diagramRankdir: "TB" | "LR" = "TB";
+	let diagramCapabilities: DiagramRendererCapabilities = {
+		available: false,
+		dotAvailable: false,
+		themes: GRAPHIFORGE_THEME_PRESETS,
+		routingModes: GRAPHIFORGE_ROUTING_MODES,
+		reason:
+			client.mode === "local-headless"
+				? "GraphiForge styled SVG rendering requires Node HTTP Studio server; built-in SVG and DOT export work offline."
+				: "Checking GraphiForge renderer capabilities...",
+	};
+	let diagramCapabilitiesLoaded = false;
+	let diagramLoading = false;
+	let diagramError: string | undefined;
+	let diagramSvg: string | undefined;
+	let diagramDot: string | undefined;
+	let diagramGraphology: SerializedGraphologyGraph | undefined;
+	let currentAutoTemplates: AutoQueryTemplateSummary[] = [];
+	let currentTableDocs: PlatformTableDoc[] = [];
+	let currentRefCandidatesByTable: Record<
+		string,
+		Array<{ id: string; label: string }>
+	> = {};
+	let diagramRenderedTheme: string | undefined;
+	let diagramRenderedRouting: string | undefined;
+	let diagramRenderedMode: DiagramViewMode | undefined;
+	let diagramElapsedMs: number | undefined;
+	let diagramRequestSeq = 0;
 	let currentSlice: ViewDataSlice = {
 		mode: client.mode,
 		table: null,
@@ -163,6 +249,23 @@ export function mountGraphPlatformWorkspace(
 	root.replaceChildren();
 	const shell = document.createElement("div");
 	shell.className = "workspace-shell";
+
+	let uiTheme: "light" | "dark" = "light";
+	try {
+		if (
+			typeof localStorage !== "undefined" &&
+			localStorage.getItem("bun_graph_db_theme") === "dark"
+		) {
+			uiTheme = "dark";
+		}
+	} catch {
+		// ignore sandbox storage restrictions
+	}
+	shell.dataset.theme = uiTheme;
+	if (typeof document !== "undefined" && document.documentElement) {
+		document.documentElement.dataset.theme = uiTheme;
+	}
+	let showQuickstart = true;
 
 	// 1. Top Command Bar
 	const header = document.createElement("header");
@@ -200,7 +303,10 @@ export function mountGraphPlatformWorkspace(
 		tab.type = "button";
 		tab.className = "view-tab";
 		tab.dataset.viewId = plugin.id;
-		tab.textContent = plugin.label;
+		tab.append(
+			createUiIcon(plugin.id as UiIconName) as unknown as Node,
+			plugin.label,
+		);
 		tab.setAttribute("aria-selected", plugin.id === activeViewId ? "true" : "false");
 		if (plugin.id === activeViewId) tab.setAttribute("focusgroupstart", "");
 		tab.addEventListener("click", () => {
@@ -326,10 +432,51 @@ export function mountGraphPlatformWorkspace(
 		shell.append(authPop);
 	}
 
+	const themeBtn = document.createElement("button");
+	themeBtn.type = "button";
+	themeBtn.className = "ghost";
+	const syncThemeBtn = (): void => {
+		themeBtn.replaceChildren(
+			createUiIcon(uiTheme === "light" ? "moon" : "sun") as unknown as Node,
+			uiTheme === "light" ? "어둡게" : "밝게",
+		);
+		themeBtn.setAttribute(
+			"aria-label",
+			uiTheme === "light" ? "Switch to dark theme" : "Switch to light theme",
+		);
+	};
+	syncThemeBtn();
+	themeBtn.addEventListener("click", () => {
+		uiTheme = uiTheme === "light" ? "dark" : "light";
+		shell.dataset.theme = uiTheme;
+		if (typeof document !== "undefined" && document.documentElement) {
+			document.documentElement.dataset.theme = uiTheme;
+		}
+		syncThemeBtn();
+		try {
+			if (typeof localStorage !== "undefined") {
+				localStorage.setItem("bun_graph_db_theme", uiTheme);
+			}
+		} catch {
+			// ignore sandbox storage restrictions
+		}
+	});
+
+	const helpToggleBtn = document.createElement("button");
+	helpToggleBtn.type = "button";
+	helpToggleBtn.className = "ghost";
+	helpToggleBtn.append(createUiIcon("help") as unknown as Node, "사용법");
+	helpToggleBtn.setAttribute("aria-pressed", "true");
+	helpToggleBtn.addEventListener("click", () => {
+		showQuickstart = !showQuickstart;
+		quickstartEl.hidden = !showQuickstart;
+		helpToggleBtn.setAttribute("aria-pressed", String(showQuickstart));
+	});
+
 	const refreshBtn = document.createElement("button");
 	refreshBtn.type = "button";
-	refreshBtn.textContent = "Refresh";
-	actionToolbar.append(refreshBtn);
+	refreshBtn.append(createUiIcon("refresh") as unknown as Node, "새로고침");
+	actionToolbar.append(themeBtn, helpToggleBtn, refreshBtn);
 	installRovingFocusFallback(actionToolbar, "button", "horizontal");
 
 	topRight.append(actionToolbar);
@@ -364,6 +511,74 @@ export function mountGraphPlatformWorkspace(
 	searchForm.append(searchInput, searchBtn);
 	stageToolbar.append(searchForm, kpiStrip);
 
+	const quickstartEl = document.createElement("div");
+	quickstartEl.className = "quickstart-strip";
+	quickstartEl.setAttribute("aria-label", "3단계 빠른 시작 가이드");
+	const makeQuickStep = (
+		num: string,
+		title: string,
+		desc: string,
+		onClick: () => void,
+	): HTMLButtonElement => {
+		const btn = document.createElement("button");
+		btn.type = "button";
+		btn.className = "quickstart-step";
+		const badge = document.createElement("span");
+		badge.className = "quickstart-step__num";
+		badge.textContent = num;
+		const body = document.createElement("span");
+		body.className = "quickstart-step__body";
+		const t = document.createElement("span");
+		t.className = "quickstart-step__title";
+		t.textContent = title;
+		const d = document.createElement("span");
+		d.className = "quickstart-step__desc";
+		d.textContent = desc;
+		body.append(t, d);
+		btn.append(badge, body);
+		btn.addEventListener("click", onClick);
+		return btn;
+	};
+	const closeGuideBtn = document.createElement("button");
+	closeGuideBtn.type = "button";
+	closeGuideBtn.className = "ghost";
+	closeGuideBtn.textContent = "닫기 ×";
+	closeGuideBtn.addEventListener("click", () => {
+		showQuickstart = false;
+		quickstartEl.hidden = true;
+		helpToggleBtn.setAttribute("aria-pressed", "false");
+	});
+	quickstartEl.append(
+		makeQuickStep(
+			"1",
+			"표 만들기 (+ Table)",
+			"저장할 칸 이름과 다른 표 연결(FK)을 정해요",
+			() => schemaBuilder.open(currentSlice, "table"),
+		),
+		makeQuickStep(
+			"2",
+			"데이터 넣기 · 찾기",
+			"API 코드 없이 빈칸만 채워서 바로 저장해요",
+			() => selectView("query"),
+		),
+		makeQuickStep(
+			"3",
+			"관계 지도 보기",
+			"모든 표가 선으로 연결된 그림을 확인해요",
+			() => {
+				diagramMode = "erd";
+				diagramRenderer = "graphology";
+				activeViewId = "graph";
+				void refresh();
+			},
+		),
+		closeGuideBtn,
+	);
+
+	const tableContextStrip = document.createElement("div");
+	tableContextStrip.className = "table-context-strip";
+	tableContextStrip.setAttribute("aria-label", "선택한 표의 요약과 설명 바로가기");
+
 	const pluginCanvas = document.createElement("section");
 	pluginCanvas.className = "stage-canvas";
 	pluginCanvas.setAttribute("aria-label", "Active visualization panel");
@@ -379,13 +594,21 @@ export function mountGraphPlatformWorkspace(
 	footerBar.append(statusMsg, footerMeta);
 
 	const rawDetails = document.createElement("details");
+	rawDetails.className = "dev-drawer";
 	const rawSummary = document.createElement("summary");
-	rawSummary.textContent = "Raw Slice Inspector (JSON)";
+	rawSummary.textContent = "개발자용 전체 상태 (Raw Slice JSON)";
 	const rawPre = document.createElement("pre");
 	rawPre.className = "raw-json";
 	rawDetails.append(rawSummary, rawPre);
 
-	centerStage.append(stageToolbar, pluginCanvas, footerBar, rawDetails);
+	centerStage.append(
+		stageToolbar,
+		quickstartEl,
+		tableContextStrip,
+		pluginCanvas,
+		footerBar,
+		rawDetails,
+	);
 
 	const inspectorEl = document.createElement("aside");
 	inspectorEl.className = "inspector-drawer";
@@ -428,14 +651,42 @@ export function mountGraphPlatformWorkspace(
 		commandStack,
 	);
 
+	const schemaBuilder = mountSchemaBuilderDialog(
+		shell,
+		client,
+		async (msg, selectTableIdentifier) => {
+			if (selectTableIdentifier) {
+				activeTableIdentifier = selectTableIdentifier;
+				selectedNodeId = null;
+				activeSubtreeRootId = null;
+				activeFacets = {};
+			}
+			await refresh();
+			setStatus(msg);
+		},
+		(errMsg) => setStatus(errMsg, true),
+	);
+
 	const renderLeftRail = (): void => {
 		leftRail.replaceChildren();
 
 		// Tables section
 		const tableSec = document.createElement("section");
+		const tableHeaderRow = document.createElement("div");
+		tableHeaderRow.className = "inspector-header";
+		tableHeaderRow.style.marginBottom = "0.35rem";
 		const tableTitle = document.createElement("h2");
 		tableTitle.className = "rail-section-title";
-		tableTitle.textContent = "Tables";
+		tableTitle.style.margin = "0";
+		tableTitle.textContent = "내 표 목록 (Tables)";
+		const addTableBtn = document.createElement("button");
+		addTableBtn.type = "button";
+		addTableBtn.className = "ghost";
+		addTableBtn.textContent = "+ Table";
+		addTableBtn.addEventListener("click", () => {
+			schemaBuilder.open(currentSlice, "table");
+		});
+		tableHeaderRow.append(tableTitle, addTableBtn);
 		const tableList = document.createElement("ul");
 		tableList.className = "nav-list";
 
@@ -461,7 +712,7 @@ export function mountGraphPlatformWorkspace(
 			li.append(btn);
 			tableList.append(li);
 		}
-		tableSec.append(tableTitle, tableList);
+		tableSec.append(tableHeaderRow, tableList);
 		leftRail.append(tableSec);
 
 		// Topic Tree section
@@ -469,7 +720,7 @@ export function mountGraphPlatformWorkspace(
 			const topicSec = document.createElement("section");
 			const topicTitle = document.createElement("h2");
 			topicTitle.className = "rail-section-title";
-			topicTitle.textContent = `Topics (${currentTopicOutline.tableIdentifier})`;
+			topicTitle.textContent = `주제 폴더 (${currentTopicOutline.tableIdentifier})`;
 			const topicList = document.createElement("ul");
 			topicList.className = "nav-list";
 
@@ -498,14 +749,14 @@ export function mountGraphPlatformWorkspace(
 		const viewSec = document.createElement("section");
 		const viewTitle = document.createElement("h2");
 		viewTitle.className = "rail-section-title";
-		viewTitle.textContent = "Saved Views";
+		viewTitle.textContent = "저장한 화면";
 		const viewList = document.createElement("ul");
 		viewList.className = "nav-list";
 		if (savedViews.length === 0) {
 			const li = document.createElement("li");
 			li.className = "muted";
 			li.style.fontSize = "0.78rem";
-			li.textContent = "No saved views yet.";
+			li.textContent = "저장된 화면이 없습니다.";
 			viewList.append(li);
 		} else {
 			for (const sv of savedViews) {
@@ -551,7 +802,7 @@ export function mountGraphPlatformWorkspace(
 		const presetSec = document.createElement("section");
 		const presetTitle = document.createElement("h2");
 		presetTitle.className = "rail-section-title";
-		presetTitle.textContent = "Apply Preset";
+		presetTitle.textContent = "샘플 표 묶음 깔기";
 		const presetList = document.createElement("div");
 		presetList.className = "chip-list";
 		for (const preset of [
@@ -587,6 +838,52 @@ export function mountGraphPlatformWorkspace(
 		if (currentSlice.activeSubtreeRootId) {
 			addPill("Subtree", `#${currentSlice.activeSubtreeRootId}`);
 		}
+
+		tableContextStrip.replaceChildren();
+		if (currentSlice.table) {
+			const ctxMain = document.createElement("div");
+			ctxMain.className = "table-context-strip__main";
+			const tblBadge = document.createElement("span");
+			tblBadge.className = "badge badge--accent";
+			tblBadge.textContent = currentSlice.table.identifier;
+			const descSpan = document.createElement("span");
+			descSpan.className = currentSlice.table.description?.trim()
+				? "table-context-strip__desc"
+				: "table-context-strip__desc is-missing";
+			descSpan.textContent =
+				currentSlice.table.description?.trim() ||
+				"이 표의 설명이 아직 없습니다. '설명서'에서 한줄 소개를 추가해 보세요.";
+			ctxMain.append(tblBadge, descSpan);
+
+			const ctxMeta = document.createElement("div");
+			ctxMeta.className = "table-context-strip__meta";
+			const explainedCount = currentSlice.columns.filter((c) =>
+				Boolean(c.description?.trim()),
+			).length;
+			const colInfo = document.createElement("span");
+			colInfo.className = "kpi-pill";
+			colInfo.textContent = `설명된 컬럼 ${explainedCount}/${currentSlice.columns.length}`;
+			const activeDocCount = new Set(
+				(currentSlice.tableDocs ?? [])
+					.filter((d) => d.isActive)
+					.map((d) => d.category),
+			).size;
+			const docInfo = document.createElement("span");
+			docInfo.className = "kpi-pill";
+			docInfo.textContent = `문서 ${activeDocCount}종`;
+			const openDocsBtn = document.createElement("button");
+			openDocsBtn.type = "button";
+			openDocsBtn.textContent = "설명서 관리";
+			openDocsBtn.addEventListener("click", () => {
+				selectView("docs");
+			});
+			ctxMeta.append(colInfo, docInfo, openDocsBtn);
+			tableContextStrip.append(ctxMain, ctxMeta);
+			tableContextStrip.hidden = false;
+		} else {
+			tableContextStrip.hidden = true;
+		}
+
 		footerMeta.textContent = `${currentSlice.rows.length} rows · sorted by ${sortColumn ?? "id"} (${sortDirection})`;
 		rawPre.textContent = JSON.stringify(
 			{
@@ -676,6 +973,7 @@ export function mountGraphPlatformWorkspace(
 			audit,
 			views,
 			topicOutline,
+			tableDocs,
 		] = await Promise.all([
 			activeTable
 				? client.getTableColumns(activeTable.identifier).catch(() => null)
@@ -698,6 +996,9 @@ export function mountGraphPlatformWorkspace(
 						.getOutline({ tableIdentifier: "ia_topics", maxDepth: 4 })
 						.catch(() => undefined)
 				: Promise.resolve(undefined),
+			activeTable && client.listTableDocs
+				? client.listTableDocs(activeTable.id).catch(() => [])
+				: Promise.resolve([]),
 		]);
 		if (seq !== refreshSeq) return;
 
@@ -706,6 +1007,7 @@ export function mountGraphPlatformWorkspace(
 		currentAudit = audit;
 		savedViews = views;
 		currentTopicOutline = topicOutline;
+		currentTableDocs = tableDocs;
 
 		const rows: PlatformRow[] = (queryRes?.hits ?? []).map((hit) => ({
 			id: hit.node.id,
@@ -783,6 +1085,141 @@ export function mountGraphPlatformWorkspace(
 		}
 		if (seq !== refreshSeq) return;
 
+		if (!diagramCapabilitiesLoaded && activeViewId === "graph") {
+			diagramCapabilitiesLoaded = true;
+			if (client.getDiagramCapabilities) {
+				diagramCapabilities = await client
+					.getDiagramCapabilities()
+					.catch((err) => ({
+						available: false,
+						dotAvailable: false,
+						themes: GRAPHIFORGE_THEME_PRESETS,
+						routingModes: GRAPHIFORGE_ROUTING_MODES,
+						reason: err instanceof Error ? err.message : String(err),
+					}));
+			}
+			if (seq !== refreshSeq) return;
+		}
+
+		const buildDiagramViewState = (): DiagramViewState => ({
+			mode: diagramMode,
+			renderer: diagramRenderer,
+			theme: diagramTheme,
+			routing: diagramRouting,
+			lineJump: diagramLineJump,
+			rankdir: diagramRankdir,
+			capabilities: diagramCapabilities,
+			loading: diagramLoading,
+			...(diagramError ? { error: diagramError } : {}),
+			...(diagramSvg ? { svg: diagramSvg } : {}),
+			...(diagramDot ? { dot: diagramDot } : {}),
+			...(diagramGraphology ? { graphology: diagramGraphology } : {}),
+			...(diagramRenderedTheme ? { renderedTheme: diagramRenderedTheme } : {}),
+			...(diagramRenderedRouting
+				? { renderedRouting: diagramRenderedRouting }
+				: {}),
+			...(diagramRenderedMode ? { renderedMode: diagramRenderedMode } : {}),
+			...(diagramElapsedMs !== undefined
+				? { elapsedMs: diagramElapsedMs }
+				: {}),
+		});
+
+		if (activeTable && columnProfile?.foreignKeyColumns?.length) {
+			const fkTargets = [
+				...new Set(
+					columnProfile.foreignKeyColumns.map((f) => f.reference.targetTable),
+				),
+			];
+			const entries = await Promise.all(
+				fkTargets.map(async (targetIdent) => {
+					const fkRes = await client
+						.queryTable({ tableIdentifier: targetIdent, limit: 100 })
+						.catch(() => null);
+					const list = (fkRes?.hits ?? []).map((h) => ({
+						id: h.node.id,
+						label: `${h.node.title || h.node.content.slice(0, 28) || `#${h.node.id}`} (#${h.node.id})`,
+					}));
+					return [targetIdent, list] as const;
+				}),
+			);
+			if (seq !== refreshSeq) return;
+			currentRefCandidatesByTable = Object.fromEntries(entries);
+		} else {
+			currentRefCandidatesByTable = {};
+		}
+
+		if (activeTable && activeViewId === "query" && client.listAutoTemplates) {
+			currentAutoTemplates = await client
+				.listAutoTemplates(activeTable.identifier)
+				.catch(() => []);
+			if (seq !== refreshSeq) return;
+		} else if (!activeTable) {
+			currentAutoTemplates = [];
+		}
+
+		if (activeViewId === "graph") {
+			const schemaTables = tables.filter(
+				(t) => t.identifier !== UI_VIEWS_TABLE_IDENTIFIER,
+			);
+			if (diagramMode === "erd" && schemaTables.length > 0) {
+				const erdInputs: ErdSchemaTableInput[] = await Promise.all(
+					schemaTables.map(async (t) => ({
+						id: t.id,
+						identifier: t.identifier,
+						description: t.description,
+						nodeCount: t.nodeCount,
+						columns:
+							t.id === activeTable?.id
+								? (columnProfile?.columns ?? [])
+								: await client
+										.getTableColumns(t.identifier)
+										.then((p) => p?.columns ?? [])
+										.catch(() => []),
+					})),
+				);
+				if (seq !== refreshSeq) return;
+				const nodeTableById = new Map(
+					rows.map((r) => [r.id, r.tableIdentifier]),
+				);
+				const erdRelations = buildSchemaErdRelations(
+					erdInputs,
+					currentRelations,
+					nodeTableById,
+				);
+				diagramDot = exportSchemaToErdDot(erdInputs, erdRelations, {
+					rankdir: diagramRankdir,
+				});
+				if (client.getGraphologyGraph) {
+					diagramGraphology = await client
+						.getGraphologyGraph({ mode: "schema" })
+						.catch(() => exportSchemaToGraphology(erdInputs, erdRelations));
+					if (seq !== refreshSeq) return;
+				} else {
+					diagramGraphology = exportSchemaToGraphology(erdInputs, erdRelations);
+				}
+			} else if (activeTable) {
+				const subgraph =
+					currentGraph ??
+					computeDiagramSubgraph(
+						rows.map((r) => ({
+							id: r.id,
+							label: r.title?.trim() || r.content.slice(0, 42) || `#${r.id}`,
+							tableIdentifier: r.tableIdentifier,
+						})),
+						currentRelations,
+						focusGraphNodeId ?? selectedNodeId ?? undefined,
+						graphRelationTypes.length > 0 ? graphRelationTypes : undefined,
+					);
+				diagramDot = exportGraphToDot(subgraph, {
+					title: `${activeTable.identifier} graph`,
+					rankdir: diagramRankdir,
+				});
+				diagramGraphology = exportSubgraphToGraphology(subgraph, {
+					name: `${activeTable.identifier} Dependency Graph`,
+				});
+			}
+		}
+
 		const selection = new Set<string>();
 		if (selectedNodeId) selection.add(selectedNodeId);
 
@@ -798,6 +1235,10 @@ export function mountGraphPlatformWorkspace(
 			facets: queryRes?.facets ?? {},
 			outline: currentOutline,
 			graph: currentGraph,
+			diagram: buildDiagramViewState(),
+			autoTemplates: currentAutoTemplates,
+			tableDocs: currentTableDocs,
+			referenceCandidatesByTable: currentRefCandidatesByTable,
 			memoryHits: currentMemoryHits,
 			memoryStats: currentMemoryStats,
 			audit: currentAudit,
@@ -816,6 +1257,56 @@ export function mountGraphPlatformWorkspace(
 		renderLeftRail();
 		renderKpis();
 		renderActivePlugin();
+
+		if (activeViewId === "graph" && diagramRenderer === "graphiforge") {
+			if (!client.renderStyledDiagram || !diagramCapabilities.available) {
+				diagramError =
+					diagramCapabilities.reason ??
+					"GraphiForge styled SVG rendering is unavailable in this environment.";
+				diagramLoading = false;
+				currentSlice = { ...currentSlice, diagram: buildDiagramViewState() };
+				renderActivePlugin();
+			} else {
+				const dSeq = ++diagramRequestSeq;
+				diagramLoading = true;
+				diagramError = undefined;
+				currentSlice = { ...currentSlice, diagram: buildDiagramViewState() };
+				renderActivePlugin();
+				void client
+					.renderStyledDiagram({
+						mode: diagramMode,
+						tableIdentifier:
+							diagramMode === "graph" ? activeTable?.identifier : undefined,
+						focusNodeId: focusGraphNodeId ?? selectedNodeId ?? undefined,
+						relationTypes:
+							graphRelationTypes.length > 0 ? graphRelationTypes : undefined,
+						theme: diagramTheme,
+						routing: diagramRouting,
+						lineJump: diagramLineJump,
+						rankdir: diagramRankdir,
+					})
+					.then((res) => {
+						if (dSeq !== diagramRequestSeq || seq !== refreshSeq) return;
+						diagramSvg = res.svg;
+						diagramDot = res.dot;
+						diagramRenderedTheme = res.theme;
+						diagramRenderedRouting = res.routing;
+						diagramRenderedMode = res.mode;
+						diagramElapsedMs = res.elapsedMs;
+						diagramLoading = false;
+						diagramError = undefined;
+						currentSlice = { ...currentSlice, diagram: buildDiagramViewState() };
+						renderActivePlugin();
+					})
+					.catch((err) => {
+						if (dSeq !== diagramRequestSeq || seq !== refreshSeq) return;
+						diagramLoading = false;
+						diagramError = err instanceof Error ? err.message : String(err);
+						currentSlice = { ...currentSlice, diagram: buildDiagramViewState() };
+						renderActivePlugin();
+					});
+			}
+		}
 	};
 
 	const selectTable = async (tableIdentifier: string): Promise<void> => {
@@ -833,7 +1324,9 @@ export function mountGraphPlatformWorkspace(
 		activeViewId = viewId;
 		if (
 			viewId === "outline" ||
+			viewId === "graph" ||
 			viewId === "timeline" ||
+			viewId === "query" ||
 			viewId === "audit"
 		) {
 			void refresh();
@@ -1023,6 +1516,232 @@ export function mountGraphPlatformWorkspace(
 					graphRelationTypes = intent.relationTypes;
 					await refresh();
 					break;
+				case "configure-diagram":
+					if (intent.mode) diagramMode = intent.mode;
+					if (intent.renderer) diagramRenderer = intent.renderer;
+					if (intent.theme) diagramTheme = intent.theme;
+					if (intent.routing) diagramRouting = intent.routing;
+					if (intent.lineJump !== undefined) diagramLineJump = intent.lineJump;
+					if (intent.rankdir) diagramRankdir = intent.rankdir;
+					if (intent.mode === "erd" && activeViewId !== "graph") {
+						activeViewId = "graph";
+					}
+					diagramError = undefined;
+					await refresh();
+					setStatus(
+						`Updated diagram config: ${diagramMode} · ${diagramRenderer} · ${diagramTheme} · ${diagramRouting}.`,
+					);
+					break;
+				case "export-diagram-dot": {
+					const dotText = diagramDot ?? currentSlice.diagram?.dot;
+					if (!dotText) {
+						setStatus("No DOT diagram output available to export.", true);
+						break;
+					}
+					const filename = `${currentSlice.table?.identifier ?? "schema"}-${diagramMode}.dot`;
+					const downloaded = downloadTextFile(
+						filename,
+						dotText,
+						"text/vnd.graphviz;charset=utf-8",
+					);
+					setStatus(
+						downloaded
+							? `Exported ${filename} (${dotText.length} chars).`
+							: `Prepared ${filename} (${dotText.length} chars).`,
+					);
+					break;
+				}
+				case "export-diagram-svg": {
+					let svgText = diagramSvg ?? currentSlice.diagram?.svg;
+					if (!svgText && diagramRenderer === "builtin") {
+						const builtinSvgEl = pluginCanvas.querySelector("svg.graph-svg");
+						if (builtinSvgEl && typeof XMLSerializer !== "undefined") {
+							svgText = new XMLSerializer().serializeToString(builtinSvgEl);
+						}
+					}
+					if (
+						!svgText &&
+						client.renderStyledDiagram &&
+						diagramCapabilities.available
+					) {
+						const rendered = await client.renderStyledDiagram({
+							mode: diagramMode,
+							tableIdentifier:
+								diagramMode === "graph"
+									? currentSlice.table?.identifier
+									: undefined,
+							focusNodeId: focusGraphNodeId ?? selectedNodeId ?? undefined,
+							relationTypes:
+								graphRelationTypes.length > 0 ? graphRelationTypes : undefined,
+							theme: diagramTheme,
+							routing: diagramRouting,
+							lineJump: diagramLineJump,
+							rankdir: diagramRankdir,
+						});
+						svgText = rendered.svg;
+						diagramSvg = rendered.svg;
+						diagramDot = rendered.dot;
+					}
+					if (!svgText) {
+						setStatus(
+							diagramCapabilities.reason ??
+								"No rendered SVG diagram available to export.",
+							true,
+						);
+						break;
+					}
+					const filename = `${currentSlice.table?.identifier ?? "schema"}-${diagramMode}-${diagramTheme}.svg`;
+					const downloaded = downloadTextFile(
+						filename,
+						svgText,
+						"image/svg+xml;charset=utf-8",
+					);
+					setStatus(
+						downloaded
+							? `Exported ${filename} (${svgText.length} bytes).`
+							: `Prepared ${filename} (${svgText.length} bytes).`,
+					);
+					break;
+				}
+				case "export-diagram-graphology": {
+					const gJson = diagramGraphology ?? currentSlice.diagram?.graphology;
+					if (!gJson) {
+						setStatus("No Graphology JSON output available to export.", true);
+						break;
+					}
+					const jsonStr = JSON.stringify(gJson, null, 2);
+					const filename = `${diagramMode === "erd" ? "schema" : currentSlice.table?.identifier ?? "graph"}-${diagramMode}.graphology.json`;
+					const downloaded = downloadTextFile(
+						filename,
+						jsonStr,
+						"application/json;charset=utf-8",
+					);
+					setStatus(
+						downloaded
+							? `Exported ${filename} (${gJson.nodes.length} nodes, ${gJson.edges.length} edges).`
+							: `Prepared ${filename} (${gJson.nodes.length} nodes, ${gJson.edges.length} edges).`,
+					);
+					break;
+				}
+				case "select-table":
+					await selectTable(intent.tableIdentifier);
+					break;
+				case "open-schema-builder":
+					schemaBuilder.open(currentSlice, intent.mode ?? "table");
+					break;
+				case "open-table-docs":
+					if (
+						intent.tableIdentifier &&
+						intent.tableIdentifier !== activeTableIdentifier
+					) {
+						activeTableIdentifier = intent.tableIdentifier;
+						selectedNodeId = null;
+					}
+					activeViewId = "docs";
+					await refresh();
+					setStatus(
+						`'${currentSlice.table?.identifier ?? ""}' 설명서 허브를 열었습니다.`,
+					);
+					break;
+				case "update-table-description":
+					if (!client.updateTableDescription) {
+						setStatus("현재 클라이언트는 테이블 설명 수정을 지원하지 않습니다.", true);
+						break;
+					}
+					await client.updateTableDescription(intent.tableId, intent.description);
+					await refresh();
+					setStatus("테이블 설명을 저장했습니다.");
+					break;
+				case "update-column-description":
+					if (!client.updateColumnDescription) {
+						setStatus("현재 클라이언트는 컬럼 설명 수정을 지원하지 않습니다.", true);
+						break;
+					}
+					await client.updateColumnDescription(intent.attributeId, {
+						description: intent.description,
+						...(intent.name !== undefined ? { name: intent.name } : {}),
+						...(intent.isRequired !== undefined
+							? { isRequired: intent.isRequired }
+							: {}),
+					});
+					await refresh();
+					setStatus(`컬럼 '${intent.identifier}' 설명을 저장했습니다.`);
+					break;
+				case "save-table-doc": {
+					if (!client.saveTableDoc) {
+						setStatus("현재 클라이언트는 문서 저장을 지원하지 않습니다.", true);
+						break;
+					}
+					const savedDoc = await client.saveTableDoc({
+						tableId: intent.tableId,
+						category: intent.category,
+						content: intent.content,
+						docId: intent.docId,
+						asNewVersion: intent.asNewVersion,
+					});
+					await refresh();
+					setStatus(
+						`설명서(${savedDoc.category} v${savedDoc.version})를 저장했습니다.`,
+					);
+					break;
+				}
+				case "activate-table-doc": {
+					if (!client.activateTableDoc) {
+						setStatus("현재 클라이언트는 문서 버전 활성화를 지원하지 않습니다.", true);
+						break;
+					}
+					const activated = await client.activateTableDoc(intent.docId);
+					await refresh();
+					setStatus(`설명서 v${activated.version} 버전을 활성화했습니다.`);
+					break;
+				}
+				case "delete-table-doc":
+					if (!client.deleteTableDoc) {
+						setStatus("현재 클라이언트는 문서 삭제를 지원하지 않습니다.", true);
+						break;
+					}
+					await client.deleteTableDoc(intent.docId);
+					await refresh();
+					setStatus("설명서 버전을 삭제했습니다.");
+					break;
+				case "export-table-docs-markdown": {
+					const targetTbl =
+						(intent.tableIdentifier
+							? tables.find((t) => t.identifier === intent.tableIdentifier)
+							: currentSlice.table) ?? currentSlice.table;
+					if (!targetTbl) {
+						setStatus("내보낼 테이블이 선택되지 않았습니다.", true);
+						break;
+					}
+					const md = buildTableHandbookMarkdown({
+						table: targetTbl,
+						columns:
+							targetTbl.id === currentSlice.table?.id
+								? currentSlice.columns
+								: await client
+										.getTableColumns(targetTbl.identifier)
+										.then((p) => p.columns)
+										.catch(() => []),
+						docs:
+							targetTbl.id === currentSlice.table?.id
+								? (currentSlice.tableDocs ?? [])
+								: await (client.listTableDocs?.(targetTbl.id) ??
+										Promise.resolve([])),
+						allTables: tables,
+					});
+					const filename = `${targetTbl.identifier}-handbook.md`;
+					const downloaded = downloadTextFile(
+						filename,
+						md,
+						"text/markdown;charset=utf-8",
+					);
+					setStatus(
+						downloaded
+							? `${filename} 핸드북을 다운로드했습니다.`
+							: `${filename} 핸드북 마크다운을 생성했습니다.`,
+					);
+					break;
+				}
 				case "consolidate-memory": {
 					const activeIds = currentMemoryHits
 						.filter((h) => h.memory.status === "active")
@@ -1190,6 +1909,7 @@ export function mountGraphPlatformWorkspace(
 			mountedPlugin?.destroy();
 			inspector.destroy();
 			quickCapture.destroy();
+			schemaBuilder.destroy();
 			root.replaceChildren();
 		},
 	};

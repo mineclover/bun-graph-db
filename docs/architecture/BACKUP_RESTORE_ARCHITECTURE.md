@@ -499,7 +499,7 @@ interface BackupMetrics {
 
 ### 구현 파일
 - [SQLiteBackupService.ts](../../src/domain/services/SQLiteBackupService.ts) - 백업 서비스 구현
-- [BackupCommands.ts](../../src/application/cli/commands/BackupCommands.ts) - CLI 명령어
+- [src/cli/index.ts](../../src/cli/index.ts) - CLI 명령어
 - [DatabaseBackup.ts](../../src/core/types/DatabaseBackup.ts) - 타입 정의
 
 ---

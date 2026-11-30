@@ -1,5 +1,8 @@
 # Bun Graph Database 사용자 가이드
 
+> [!NOTE] 정본 문서 안내
+> 최신 Web Studio(`/studio` 8대 뷰 · `설명서` 허브 · `간편 입력` · Graphology ERD) 사용법은 [GETTING_STARTED.md](../../GETTING_STARTED.md)와 [PLATFORM_UI_AND_WORKSPACE.md](./PLATFORM_UI_AND_WORKSPACE.md)가 정본입니다. 이 문서는 초기 한국어 GraphQL/설치 레퍼런스 보조 자료입니다.
+
 **버전**: 1.0.0
 **최종 업데이트**: 2026-11-27
 **테스트 커버리지**: 100% (60/60 기능 작동)

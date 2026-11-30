@@ -10,6 +10,11 @@ import type {
 	RememberInput,
 	RememberOutput,
 } from "@/application/services/AiMemoryService.js";
+import type {
+	GraphiForgeRoutingMode,
+	GraphiForgeThemePresetMeta,
+} from "@/application/services/DiagramDotExporter.js";
+import type { SerializedGraphologyGraph } from "@/application/services/GraphologyExporter.js";
 import type { HierarchyValidationResultDto } from "@/application/services/GraphHierarchyService.js";
 import type {
 	AppliedBlueprintResult,
@@ -25,6 +30,8 @@ import type {
 } from "@/application/services/InformationArchitectureTypes.js";
 import type {
 	ColumnConfig,
+	ColumnReferenceConfig,
+	ColumnSemanticRole,
 	TableColumnProfile,
 	TableColumnSummary,
 } from "@/domain/value-objects/ColumnConfig.js";
@@ -41,11 +48,39 @@ export type PlatformMode = "local-headless" | "remote-http" | "cloudflare-do";
 
 export type ViewPluginId =
 	| "table"
+	| "docs"
 	| "outline"
 	| "board"
 	| "graph"
 	| "timeline"
+	| "query"
 	| "audit";
+
+export type PlatformDocCategory =
+	| "usage"
+	| "guide"
+	| "example"
+	| "spec"
+	| "general";
+
+export interface PlatformTableDoc {
+	id: string;
+	tableId: string;
+	category: PlatformDocCategory;
+	content: string;
+	version: number;
+	isActive: boolean;
+	createdAt?: string;
+	updatedAt?: string;
+}
+
+export interface SaveTableDocCommand {
+	tableId: string;
+	category: PlatformDocCategory;
+	content: string;
+	docId?: string;
+	asNewVersion?: boolean;
+}
 
 export interface PlatformTableSummary {
 	id: string;
@@ -178,6 +213,93 @@ export interface DependencyGraphQuery {
 	limit?: number;
 }
 
+export type DiagramViewMode = "graph" | "erd";
+export type DiagramRendererKind = "builtin" | "graphology" | "graphiforge";
+
+export interface SchemaColumnDraft {
+	identifier: string;
+	name?: string;
+	description?: string;
+	typeIdentifier: string;
+	isRequired?: boolean;
+	role?: ColumnSemanticRole;
+	enumValues?: string[];
+	defaultValue?: string;
+	reference?: ColumnReferenceConfig;
+}
+
+export interface CreateTableSchemaInput {
+	identifier: string;
+	description?: string;
+	columns: SchemaColumnDraft[];
+}
+
+export interface AutoQueryTemplateSummary {
+	identifier: string;
+	name: string;
+	description: string;
+	query: string;
+	operationType: "query" | "mutation";
+	defaultVariables?: Record<string, unknown>;
+}
+
+export interface GraphQLRunResult {
+	data?: unknown;
+	errors?: Array<{ message: string }>;
+	elapsedMs: number;
+}
+
+export interface DiagramRendererCapabilities {
+	available: boolean;
+	dotAvailable: boolean;
+	themes: readonly GraphiForgeThemePresetMeta[];
+	routingModes: readonly GraphiForgeRoutingMode[];
+	reason?: string;
+}
+
+export interface DiagramRenderRequest {
+	mode: DiagramViewMode;
+	tableIdentifier?: string;
+	focusNodeId?: string;
+	relationTypes?: string[];
+	theme?: string;
+	routing?: string;
+	lineJump?: boolean;
+	rankdir?: "TB" | "LR";
+	limit?: number;
+}
+
+export interface DiagramRenderResult {
+	mode: DiagramViewMode;
+	theme: string;
+	routing: string;
+	lineJump: boolean;
+	dot: string;
+	svg: string;
+	elapsedMs: number;
+	nodeCount?: number;
+	edgeCount?: number;
+}
+
+export interface DiagramViewState {
+	mode: DiagramViewMode;
+	renderer: DiagramRendererKind;
+	theme: string;
+	routing: string;
+	lineJump: boolean;
+	rankdir: "TB" | "LR";
+	capabilities: DiagramRendererCapabilities;
+	loading: boolean;
+	error?: string;
+	svg?: string;
+	dot?: string;
+	graphology?: SerializedGraphologyGraph;
+	renderedTheme?: string;
+	renderedRouting?: string;
+	renderedMode?: DiagramViewMode;
+	elapsedMs?: number;
+}
+
 export interface SavedViewConfig {
 	id: string;
 	name: string;
@@ -206,6 +328,13 @@ export interface ViewDataSlice {
 	facets: Record<string, IaFacetBucket[]>;
 	outline?: IaOutlineResult;
 	graph?: GraphSubgraph;
+	diagram?: DiagramViewState;
+	autoTemplates?: AutoQueryTemplateSummary[];
+	tableDocs?: PlatformTableDoc[];
+	referenceCandidatesByTable?: Record<
+		string,
+		Array<{ id: string; label: string }>
+	>;
 	memoryHits?: RecalledMemoryHit[];
 	memoryStats?: MemoryStatsOutput;
 	audit?: ArchitectureAuditResult;
@@ -257,6 +386,45 @@ export type ViewIntent =
 	| { type: "delete-relation"; relationId: string }
 	| { type: "focus-graph-node"; nodeId: string | null }
 	| { type: "filter-graph-relations"; relationTypes: string[] }
+	| {
+			type: "configure-diagram";
+			mode?: DiagramViewMode;
+			renderer?: DiagramRendererKind;
+			theme?: string;
+			routing?: string;
+			lineJump?: boolean;
+			rankdir?: "TB" | "LR";
+	  }
+	| { type: "export-diagram-dot" }
+	| { type: "export-diagram-svg" }
+	| { type: "export-diagram-graphology" }
+	| { type: "select-table"; tableIdentifier: string }
+	| { type: "open-schema-builder"; mode?: "table" | "column" }
+	| { type: "open-table-docs"; tableIdentifier?: string }
+	| {
+			type: "update-table-description";
+			tableId: string;
+			description: string;
+	  }
+	| {
+			type: "update-column-description";
+			attributeId: string;
+			identifier: string;
+			description: string;
+			isRequired?: boolean;
+			name?: string;
+	  }
+	| {
+			type: "save-table-doc";
+			tableId: string;
+			category: PlatformDocCategory;
+			content: string;
+			docId?: string;
+			asNewVersion?: boolean;
+	  }
+	| { type: "activate-table-doc"; docId: string }
+	| { type: "delete-table-doc"; docId: string }
+	| { type: "export-table-docs-markdown"; tableIdentifier?: string }
 	| { type: "consolidate-memory"; namespace?: string; dryRun?: boolean }
 	| { type: "apply-preset"; preset: PresetBlueprintName }
 	| { type: "refresh-ops" }
@@ -352,6 +520,48 @@ export interface IGraphPlatformClient {
 	getHealth?(): Promise<Record<string, unknown>>;
 	getMetricsJson?(): Promise<Record<string, unknown>>;
 	getAuditLog?(limit?: number): Promise<Record<string, unknown>>;
+	getDiagramCapabilities?(): Promise<DiagramRendererCapabilities>;
+	renderStyledDiagram?(
+		req: DiagramRenderRequest,
+	): Promise<DiagramRenderResult>;
+	getGraphologyGraph?(opts: {
+		mode: "schema" | "graph";
+		tableIdentifier?: string;
+		focusNodeId?: string;
+		relationTypes?: string[];
+	}): Promise<SerializedGraphologyGraph>;
+
+	createTableSchema?(
+		input: CreateTableSchemaInput,
+	): Promise<PlatformTableSummary>;
+	addColumnToTable?(
+		tableId: string,
+		tableIdentifier: string,
+		column: SchemaColumnDraft,
+	): Promise<TableColumnSummary>;
+	listAutoTemplates?(
+		tableIdentifier: string,
+	): Promise<AutoQueryTemplateSummary[]>;
+	executeGraphQL?(
+		query: string,
+		variables?: Record<string, unknown>,
+	): Promise<GraphQLRunResult>;
+
+	updateTableDescription?(
+		tableId: string,
+		description: string,
+	): Promise<PlatformTableSummary>;
+	updateColumnDescription?(
+		attributeId: string,
+		patch: { description?: string; name?: string; isRequired?: boolean },
+	): Promise<void>;
+	listTableDocs?(
+		tableId: string,
+		category?: PlatformDocCategory,
+	): Promise<PlatformTableDoc[]>;
+	saveTableDoc?(command: SaveTableDocCommand): Promise<PlatformTableDoc>;
+	activateTableDoc?(docId: string): Promise<PlatformTableDoc>;
+	deleteTableDoc?(docId: string): Promise<void>;
 
 	subscribe(
 		listener: (event: { scope: ChangeScope; tableId?: string }) => void,

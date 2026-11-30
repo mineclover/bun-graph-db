@@ -5,7 +5,7 @@ import {
   type PerformanceHint,
   type SortOptimization,
 } from './SortComplexityAnalyzer.js'
-import { buildEnhancedMultiCriteriaSort } from './SortStrategyFactory.js'
+import { buildEnhancedMultiCriteriaSort } from './SortStrategyCore.js'
 
 export interface AdaptiveSortResult extends MultiCriteriaSortResult {
   performance: {

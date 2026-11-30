@@ -244,6 +244,8 @@ export async function handleRootCustomTool(
 			case "ia-audit":
 			case "ia-get-columns":
 			case "ia-configure-column":
+			case "diagram-export-dot":
+			case "diagram-export-graphology":
 				return await handleIaTool(host, id, toolName, args);
 
 			default:
@@ -807,7 +809,9 @@ async function handleIaTool(
 		| "ia-assemble-context"
 		| "ia-audit"
 		| "ia-get-columns"
-		| "ia-configure-column",
+		| "ia-configure-column"
+		| "diagram-export-dot"
+		| "diagram-export-graphology",
 	args: McpCustomToolArgs,
 ): Promise<McpToolResponse> {
 	if (!host.iaService) {
@@ -915,6 +919,29 @@ async function handleIaTool(
 				raw.attributeIdentifier,
 				raw.options,
 			);
+			break;
+		}
+		case "diagram-export-dot": {
+			const raw = args as {
+				mode?: "graph" | "erd";
+				tableIdentifier?: string;
+				focusNodeId?: string;
+				relationTypes?: string[];
+				rankdir?: "LR" | "TB";
+				title?: string;
+			};
+			payload = await host.iaService.exportDiagramDot(raw);
+			break;
+		}
+		case "diagram-export-graphology": {
+			const raw = args as {
+				mode?: "schema" | "graph";
+				tableIdentifier?: string;
+				focusNodeId?: string;
+				relationTypes?: string[];
+				name?: string;
+			};
+			payload = await host.iaService.exportGraphology(raw);
 			break;
 		}
 	}

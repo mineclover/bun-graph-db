@@ -1,5 +1,5 @@
 import type { ILogger } from '@/application/ports/ILogger.js'
-import { toErrorMeta } from '@/presentation/http/utils/errorHelpers.js'
+import { toErrorMeta } from '@/shared/utils/errorHelpers.js'
 import { QueryTemplate } from '../entities/QueryTemplate.js'
 import type { IAttributeRepository } from '../repositories/IAttributeRepository.js'
 import type { IAttributeTypeRepository } from '../repositories/IAttributeTypeRepository.js'

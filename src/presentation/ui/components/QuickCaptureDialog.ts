@@ -117,9 +117,14 @@ export function mountQuickCaptureDialog(
 				const l = document.createElement("label");
 				l.textContent = `${col.name || col.identifier}${col.isRequired ? " *" : ""}`;
 				const spec = editors.resolve(col);
+				const fkTarget = col.config.reference?.targetTable;
+				const colCandidates = fkTarget
+					? slice.referenceCandidatesByTable?.[fkTarget]
+					: undefined;
 				const el = spec.renderEditor({
 					column: col,
 					value: attrValues[col.identifier],
+					referenceCandidates: colCandidates,
 					onChange(v) {
 						if (v === null || v === "") delete attrValues[col.identifier];
 						else attrValues[col.identifier] = v;

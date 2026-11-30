@@ -21,6 +21,10 @@ import type { UpdateNodeUseCase } from "@/application/use-cases/nodes/UpdateNode
 import type { CreateRelationUseCase } from "@/application/use-cases/relations/CreateRelation.js";
 import type { CreateTableUseCase } from "@/application/use-cases/tables/CreateTable.js";
 import type { TableSchemaConformanceReport } from "@/core/schema/TableSchemaProjection.js";
+import type {
+	DiagramDotExportResult,
+	DiagramMode,
+} from "@/application/services/DiagramDotExporter.js";
 import type { IAttributeRepository } from "@/domain/repositories/IAttributeRepository.js";
 import type { IAttributeTypeRepository } from "@/domain/repositories/IAttributeTypeRepository.js";
 import type { IDocRepository } from "@/domain/repositories/IDocRepository.js";
@@ -438,4 +442,23 @@ export interface InformationArchitectureDeps {
 	schemaLifecycle?: Pick<TableSchemaLifecycleAspect, "onTableSchemaChanged">;
 	embedNodesUseCase?: EmbedNodesUseCase;
 	logger?: ILogger;
+}
+
+export interface IaDiagramDotOptions {
+	mode?: DiagramMode;
+	tableIdentifier?: string;
+	focusNodeId?: string;
+	relationTypes?: string[];
+	rankdir?: "LR" | "TB";
+	title?: string;
+}
+
+export type IaDiagramDotResult = DiagramDotExportResult;
+
+export interface IaGraphologyOptions {
+	mode?: "schema" | "graph";
+	tableIdentifier?: string;
+	focusNodeId?: string;
+	relationTypes?: string[];
+	name?: string;
 }

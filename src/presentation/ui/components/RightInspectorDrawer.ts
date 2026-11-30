@@ -123,11 +123,16 @@ export function mountRightInspectorDrawer(
 				lbl.textContent = `${col.name || col.identifier}${col.isRequired ? " *" : ""}`;
 				const spec = editors.resolve(col);
 				const err = fieldErrors.get(col.identifier);
+				const fkTarget = col.config.reference?.targetTable;
+				const colCandidates =
+					fkTarget && slice.referenceCandidatesByTable?.[fkTarget]
+						? slice.referenceCandidatesByTable[fkTarget]
+						: refCandidates;
 				const inputEl = spec.renderEditor({
 					column: col,
 					value: attrDraft[col.identifier],
 					error: err,
-					referenceCandidates: refCandidates,
+					referenceCandidates: colCandidates,
 					onChange(next) {
 						if (next === null || next === "") {
 							delete attrDraft[col.identifier];

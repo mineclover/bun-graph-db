@@ -22,6 +22,7 @@ import type {
 import { fromEntity as tableFromEntity } from "@/application/dtos/TableDto.js";
 import { type ILogger, LogLevel } from "@/application/ports/ILogger.js";
 import { AiMemoryService } from "@/application/services/AiMemoryService.js";
+import { ForeignKeyIntegrityService } from "@/application/services/ForeignKeyIntegrityService.js";
 import { GraphHierarchyService } from "@/application/services/GraphHierarchyService.js";
 import { GraphTraversalService } from "@/application/services/GraphTraversalService.js";
 import { InformationArchitectureService } from "@/application/services/InformationArchitectureService.js";
@@ -149,6 +150,10 @@ export interface HeadlessGraphDb {
  * Wires SQLite, Typed EAV schema validation, zero-embedding Information Architecture,
  * 5-signal AI Agent Memory, graph traversal, and optional embeddings without loading
  * GraphQL, HTTP servers, or Node-only runtime modules.
+ *
+ * @doc [[ArchitectureSpec#REQ-CORE-001]]
+ * @responsibility SQLite, Typed EAV 스키마 게이트, IA, 5-신호 AI 메모리 및 스냅샷 부트스트랩
+ * @invariants dist/core 번들에는 node:* built-in 및 외부 런타임 패키지 import가 0개여야 한다
  */
 export async function createHeadlessGraphDb(
 	options: HeadlessGraphDbOptions,
@@ -293,6 +298,13 @@ export async function createHeadlessGraphDb(
 			return { attribute: attributeFromEntity(saved) };
 		},
 	};
+	const foreignKeyService = new ForeignKeyIntegrityService({
+		tableRepository: tables,
+		attributeRepository: attributes,
+		nodeRepository: nodes,
+		nodeRelationRepository: nodeRelations,
+		relationTypeRepository: relationTypes,
+	});
 	const createNodeUseCase = new CreateNodeUseCase(
 		nodes,
 		nodeAttributes,
@@ -301,6 +313,7 @@ export async function createHeadlessGraphDb(
 		logger,
 		schemaProjection,
 		nodeMutations,
+		foreignKeyService,
 	);
 	const updateNodeUseCase = new UpdateNodeUseCase(
 		nodes,
@@ -310,6 +323,7 @@ export async function createHeadlessGraphDb(
 		logger,
 		schemaProjection,
 		nodeMutations,
+		foreignKeyService,
 	);
 	const createRelationUseCase = new CreateRelationUseCase(
 		nodeRelations,
