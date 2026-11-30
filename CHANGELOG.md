@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **5 Runnable Product Role Demos**: Added `pnpm run demo:mcp`, `demo:spec`, `demo:web`, `demo:cf`, `demo:diagram`, and `demo:all` under `examples/` covering MCP AI memory, Spec Lineage/OpenAPI graph, Browser WASM offline workspace, Cloudflare DO Worker, and GraphiForge Graph/ERD diagramming
 
 ### Changed
+- **Core Architecture Layer Hygiene & Strict Lint Gate**: Extracted pure `toErrorMeta`/`getErrorMessage` helpers into `src/shared/utils/errorHelpers.ts` (re-exported for HTTP compatibility in `src/presentation/http/utils/errorHelpers.ts`) eliminating 20 cross-layer `domain`/`application`/`infrastructure` -> `presentation` imports, pruned unreferenced source files (`ImportTablePackageUseCase.ts`, `ErrorResponse.ts`, `McpToolDefinition.ts`) and updated stale references, upgraded `check:biome` to `--error-on-warnings` across `index.ts src tests/unit/schema`, and synchronized `managed/DOCUMENTATION-GUIDE.md` against `ttsc@0.38.4`
 - **Dependency & Entrypoint Cleanup**: Moved `@modelcontextprotocol/server` and `@graphql-tools/load-files` to `devDependencies`, removed unused `graphql-request` and `zod` from `dependencies`, and deduplicated `src/embedded.ts` via `export * from "@/core-sdk.js"`
 - **Deterministic Embedded Studio Asset Generation**: Updated `scripts/generate-embedded-assets.ts` to emit `EMBEDDED_STUDIO_CSS` from the shared UI CSS layers and `EMBEDDED_STUDIO_JS` from `studio-entry.ts` with `tsupBuild({ config: false })`
 
