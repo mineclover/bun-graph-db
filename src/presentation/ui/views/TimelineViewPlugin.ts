@@ -1,4 +1,7 @@
-import { createViewGuideBanner } from "@/presentation/ui/clients/sharedHelpers.js";
+import {
+	createViewGuideBanner,
+	decodeHtmlEntities,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	ViewDataSlice,
@@ -119,7 +122,7 @@ export function createTimelineViewPlugin(): IVisualizationPlugin {
 
 			const contentP = document.createElement("p");
 			contentP.style.margin = "0";
-			contentP.textContent = hit.memory.content;
+			contentP.textContent = decodeHtmlEntities(hit.memory.content);
 
 			const signals = document.createElement("div");
 			signals.className = "signal-bars";

@@ -8,6 +8,9 @@
 import Ajv, { type ValidateFunction } from "ajv";
 import type { AiMemoryService } from "../../application/services/AiMemoryService.js";
 import type { InformationArchitectureService } from "../../application/services/InformationArchitectureService.js";
+import type { KeyIssuanceService } from "../../application/services/KeyIssuanceService.js";
+import type { SequenceLedgerService } from "../../application/services/SequenceLedgerService.js";
+import type { WorkflowFrameworkService } from "../../application/services/WorkflowFrameworkService.js";
 import {
 	type McpToolAction,
 	type McpToolAudience,
@@ -137,6 +140,9 @@ export class McpHttpServer {
 		fetchImpl?: FetchLike,
 		private readonly aiMemoryService?: AiMemoryService,
 		private readonly iaService?: InformationArchitectureService,
+		private readonly sequenceLedgerService?: SequenceLedgerService,
+		private readonly workflowFrameworkService?: WorkflowFrameworkService,
+		private readonly keyIssuanceService?: KeyIssuanceService,
 	) {
 		this.toolRegistry = new McpToolRegistry();
 		this.graphqlExecutor = new GraphQLOperationExecutor(
@@ -1071,6 +1077,9 @@ export class McpHttpServer {
 			restApiClient: this.restApiClient,
 			aiMemoryService: this.aiMemoryService,
 			iaService: this.iaService,
+			sequenceLedgerService: this.sequenceLedgerService,
+			workflowFrameworkService: this.workflowFrameworkService,
+			keyIssuanceService: this.keyIssuanceService,
 			createErrorMcpResponse: (errId, code, message, data) =>
 				this.createErrorMcpResponse(errId, code, message, data),
 			debugHotpath: (...debugArgs) => this.debugHotpath(...debugArgs),

@@ -289,6 +289,10 @@ export class CreateNodeUseCase {
       return value
     }
 
+    if (value === 'null' && Array.isArray(schema.type) && schema.type.includes('null')) {
+      return null
+    }
+
     const type = this.firstJsonType(schema.type)
     if (!type || type === 'string') {
       return value

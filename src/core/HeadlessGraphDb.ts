@@ -2,6 +2,8 @@ import {
 	getPresetBlueprint,
 	type PresetBlueprintName,
 } from "@/application/blueprints/PresetBlueprints.js";
+import { ensureSequenceLedgerAttributeTypes } from "@/application/blueprints/SequenceLedgerBlueprint.js";
+import { ensureWorkflowFrameworkAttributeTypes } from "@/application/blueprints/WorkflowFrameworkBlueprint.js";
 import {
 	fromEntity as attributeFromEntity,
 	type CreateAttributeInput,
@@ -20,14 +22,19 @@ import type {
 	TableDto,
 } from "@/application/dtos/TableDto.js";
 import { fromEntity as tableFromEntity } from "@/application/dtos/TableDto.js";
+import { GovernanceExecutionAspect } from "@/application/aspects/GovernanceExecutionAspect.js";
 import { type ILogger, LogLevel } from "@/application/ports/ILogger.js";
 import { AiMemoryService } from "@/application/services/AiMemoryService.js";
+import { EavGovernanceGuard } from "@/application/services/EavGovernanceGuard.js";
 import { ForeignKeyIntegrityService } from "@/application/services/ForeignKeyIntegrityService.js";
 import { GraphHierarchyService } from "@/application/services/GraphHierarchyService.js";
 import { GraphTraversalService } from "@/application/services/GraphTraversalService.js";
 import { InformationArchitectureService } from "@/application/services/InformationArchitectureService.js";
+import { KeyIssuanceService } from "@/application/services/KeyIssuanceService.js";
 import { NodeAttributeSchemaGate } from "@/application/services/NodeAttributeSchemaGate.js";
+import { SequenceLedgerService } from "@/application/services/SequenceLedgerService.js";
 import { TableSchemaProjectionService } from "@/application/services/TableSchemaProjectionService.js";
+import { WorkflowFrameworkService } from "@/application/services/WorkflowFrameworkService.js";
 import { CreateDocUseCase } from "@/application/use-cases/docs/CreateDoc.js";
 import { CreateNodeUseCase } from "@/application/use-cases/nodes/CreateNode.js";
 import { EmbedNodesUseCase } from "@/application/use-cases/nodes/EmbedNodes.js";
@@ -116,6 +123,10 @@ export interface HeadlessGraphDb {
 	readonly database: ISqliteDatabase;
 	readonly ia: InformationArchitectureService;
 	readonly aiMemory: AiMemoryService;
+	readonly sequenceLedger: SequenceLedgerService;
+	readonly keyIssuance: KeyIssuanceService;
+	readonly workflowFramework: WorkflowFrameworkService;
+	readonly governanceAspect: GovernanceExecutionAspect;
 	readonly hierarchy: GraphHierarchyService;
 	readonly traversal: GraphTraversalService;
 	readonly schemaGate: NodeAttributeSchemaGate;
@@ -305,6 +316,13 @@ export async function createHeadlessGraphDb(
 		nodeRelationRepository: nodeRelations,
 		relationTypeRepository: relationTypes,
 	});
+	const governanceGuard = new EavGovernanceGuard({
+		tableRepository: tables,
+		attributeRepository: attributes,
+		nodeRepository: nodes,
+		nodeAttributeRepository: nodeAttributes,
+		nodeRelationRepository: nodeRelations,
+	});
 	const createNodeUseCase = new CreateNodeUseCase(
 		nodes,
 		nodeAttributes,
@@ -324,6 +342,7 @@ export async function createHeadlessGraphDb(
 		schemaProjection,
 		nodeMutations,
 		foreignKeyService,
+		governanceGuard,
 	);
 	const createRelationUseCase = new CreateRelationUseCase(
 		nodeRelations,
@@ -331,6 +350,7 @@ export async function createHeadlessGraphDb(
 		nodes,
 		tables,
 		logger,
+		governanceGuard,
 	);
 	const createDocUseCase = new CreateDocUseCase(docs, tables, logger);
 	const searchNodesUseCase = new SearchNodesUseCase(
@@ -395,8 +415,17 @@ export async function createHeadlessGraphDb(
 		logger,
 	};
 
+	const governanceAspect = new GovernanceExecutionAspect({ logger });
 	const ia = new InformationArchitectureService(iaDeps);
 	const aiMemory = new AiMemoryService(iaDeps);
+	const sequenceLedger = new SequenceLedgerService(iaDeps, governanceAspect);
+	const keyIssuance = new KeyIssuanceService(iaDeps, governanceAspect);
+	const workflowFramework = new WorkflowFrameworkService(
+		iaDeps,
+		sequenceLedger,
+		governanceAspect,
+		keyIssuance,
+	);
 
 	const exportDatabaseBytes = (): Uint8Array | null => {
 		if (database instanceof WebSqliteDatabase) {
@@ -409,6 +438,10 @@ export async function createHeadlessGraphDb(
 		database,
 		ia,
 		aiMemory,
+		sequenceLedger,
+		keyIssuance,
+		workflowFramework,
+		governanceAspect,
 		hierarchy,
 		traversal,
 		schemaGate,
@@ -467,6 +500,7 @@ export async function createHeadlessGraphDb(
 			return await updateNodeUseCase.execute(nodeId, input);
 		},
 		async deleteNode(nodeId) {
+			await governanceGuard.assertNodeDeleteAllowed(nodeId as NodeId);
 			await nodes.delete(nodeId as NodeId);
 		},
 		async createRelation(input) {
@@ -479,6 +513,11 @@ export async function createHeadlessGraphDb(
 			return await hybridSearchNodesUseCase.execute(input);
 		},
 		async applyPresetBlueprint(preset) {
+			if (preset === "sequence-ledger") {
+				await ensureSequenceLedgerAttributeTypes(attributeTypes);
+			} else if (preset === "workflow-framework") {
+				await ensureWorkflowFrameworkAttributeTypes(attributeTypes);
+			}
 			return await ia.applyBlueprint(getPresetBlueprint(preset));
 		},
 		exportDatabaseBytes,

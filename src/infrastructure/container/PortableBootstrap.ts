@@ -7,7 +7,14 @@ import {
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
 import type { AiMemoryService } from "@/application/services/AiMemoryService.js";
+import {
+	GRAPHIFORGE_ROUTING_MODES,
+	GRAPHIFORGE_THEME_PRESETS,
+} from "@/application/services/DiagramDotExporter.js";
 import type { InformationArchitectureService } from "@/application/services/InformationArchitectureService.js";
+import type { KeyIssuanceService } from "@/application/services/KeyIssuanceService.js";
+import type { SequenceLedgerService } from "@/application/services/SequenceLedgerService.js";
+import type { WorkflowFrameworkService } from "@/application/services/WorkflowFrameworkService.js";
 import type { EmbedNodesUseCase } from "@/application/use-cases/nodes/EmbedNodes.js";
 import type { IEmbeddingProvider } from "@/domain/ports/IEmbeddingProvider.js";
 import type { ISnapshotStoragePort } from "@/domain/ports/ISnapshotStoragePort.js";
@@ -32,6 +39,7 @@ import {
 	handleOpsOrStudioRoute,
 	recordHttpResponseMetric,
 } from "@/presentation/http/observability/OpsRoutes.js";
+import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import { DIContainer } from "./DIContainer.js";
 import { registerCoreModule } from "./modules/CoreModule.js";
 import { registerGraphQLModule } from "./modules/GraphQLModule.js";
@@ -62,6 +70,9 @@ export interface PortableGraphNode {
 	readonly embedNodes?: EmbedNodesUseCase;
 	readonly ia: InformationArchitectureService;
 	readonly aiMemory: AiMemoryService;
+	readonly sequenceLedger: SequenceLedgerService;
+	readonly keyIssuance: KeyIssuanceService;
+	readonly workflowFramework: WorkflowFrameworkService;
 	readonly metrics: MetricsRegistry;
 	fetch(request: Request): Promise<Response>;
 	executeGraphQL(
@@ -247,6 +258,123 @@ export async function createPortableGraphNode(
 			);
 		}
 
+		if (request.method === "GET" && pathname === "/api/diagrams/themes") {
+			return recordHttpResponseMetric(
+				metrics,
+				request,
+				pathname,
+				new Response(
+					JSON.stringify({
+						success: true,
+						data: {
+							available: false,
+							dotAvailable: false,
+							themes: GRAPHIFORGE_THEME_PRESETS,
+							routingModes: GRAPHIFORGE_ROUTING_MODES,
+							reason:
+								"GraphiForge styled SVG rendering requires Node HTTP Studio server; DOT and Graphology JSON exports are available.",
+						},
+					}),
+					{
+						headers: {
+							"Content-Type": "application/json",
+							"Cache-Control": "no-store",
+						},
+					},
+				),
+				startedAt,
+			);
+		}
+
+		if (request.method === "GET" && pathname === "/api/diagrams/dot") {
+			const mode = url.searchParams.get("mode") === "erd" ? "erd" : "graph";
+			const tableIdentifier = url.searchParams.get("table")?.trim() || undefined;
+			const focusNodeId = url.searchParams.get("focus")?.trim() || undefined;
+			const rankdir = url.searchParams.get("rankdir") === "TB" ? "TB" : "LR";
+			const relationTypesRaw = url.searchParams.get("relationTypes")?.trim();
+			const relationTypes = relationTypesRaw
+				? relationTypesRaw
+						.split(",")
+						.map((v) => v.trim())
+						.filter(Boolean)
+				: undefined;
+			const exported = await surface.iaService.exportDiagramDot({
+				mode,
+				tableIdentifier,
+				focusNodeId,
+				relationTypes,
+				rankdir,
+			});
+			const diagramRes =
+				url.searchParams.get("format") === "dot"
+					? new Response(exported.dot, {
+							status: 200,
+							headers: {
+								"Content-Type": "text/vnd.graphviz; charset=utf-8",
+								"Cache-Control": "no-store",
+							},
+						})
+					: new Response(JSON.stringify({ success: true, data: exported }), {
+							status: 200,
+							headers: {
+								"Content-Type": "application/json",
+								"Cache-Control": "no-store",
+							},
+						});
+			return recordHttpResponseMetric(
+				metrics,
+				request,
+				pathname,
+				diagramRes,
+				startedAt,
+			);
+		}
+
+		if (request.method === "GET" && pathname === "/api/diagrams/graphology") {
+			const mode = url.searchParams.get("mode") === "graph" ? "graph" : "schema";
+			const tableIdentifier = url.searchParams.get("table")?.trim() || undefined;
+			const focusNodeId = url.searchParams.get("focus")?.trim() || undefined;
+			const name = url.searchParams.get("name")?.trim() || undefined;
+			const relationTypesRaw = url.searchParams.get("relationTypes")?.trim();
+			const relationTypes = relationTypesRaw
+				? relationTypesRaw
+						.split(",")
+						.map((v) => v.trim())
+						.filter(Boolean)
+				: undefined;
+			const graph = await surface.iaService.exportGraphology({
+				mode,
+				tableIdentifier,
+				focusNodeId,
+				relationTypes,
+				name,
+			});
+			return recordHttpResponseMetric(
+				metrics,
+				request,
+				pathname,
+				new Response(JSON.stringify({ success: true, data: graph }), {
+					status: 200,
+					headers: {
+						"Content-Type": "application/json",
+						"Cache-Control": "no-store",
+					},
+				}),
+				startedAt,
+			);
+		}
+
+		if (pathname.startsWith("/api/keys")) {
+			const keyResponse = await handleKeyIssuanceRoute(
+				request,
+				url,
+				surface.keyIssuanceService,
+			);
+			if (keyResponse) {
+				return recordHttpResponseMetric(metrics, request, pathname, keyResponse, startedAt);
+			}
+		}
+
 		if (pathname.startsWith("/api")) {
 			return recordHttpResponseMetric(
 				metrics,
@@ -285,6 +413,9 @@ export async function createPortableGraphNode(
 		embedNodes: surface.embedNodesUseCase,
 		ia: surface.iaService,
 		aiMemory: surface.aiMemoryService,
+		sequenceLedger: surface.sequenceLedgerService,
+		keyIssuance: surface.keyIssuanceService,
+		workflowFramework: surface.workflowFrameworkService,
 		metrics,
 		fetch: fetchHandler,
 		async executeGraphQL(

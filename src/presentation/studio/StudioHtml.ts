@@ -3,10 +3,14 @@ import {
 	EMBEDDED_STUDIO_JS,
 } from "@/generated/embedded-assets.js";
 
+import type { UiAudienceMode } from "@/presentation/ui/contracts.js";
+
 export interface StudioHtmlOptions {
 	title?: string;
 	version?: string;
 	defaultEndpointBase?: string;
+	lang?: string;
+	audience?: UiAudienceMode;
 }
 
 /**
@@ -30,9 +34,13 @@ export function renderStudioHtml(options: StudioHtmlOptions = {}): string {
 	const title = options.title ?? "Bun Graph DB Studio";
 	const version = options.version ?? "1.0.0";
 	const baseUrl = (options.defaultEndpointBase ?? "").replace(/\/+$/, "");
+	const lang = options.lang ?? "ko";
+	const audienceAttr = options.audience
+		? `\n    audience="${escapeHtml(options.audience)}"`
+		: "";
 
 	return `<!doctype html>
-<html lang="en">
+<html lang="${escapeHtml(lang)}">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -45,7 +53,7 @@ export function renderStudioHtml(options: StudioHtmlOptions = {}): string {
     mode="remote-http"
     endpoint-base="${escapeHtml(baseUrl)}"
     title="${escapeHtml(title)}"
-    version="${escapeHtml(version)}">
+    version="${escapeHtml(version)}"${audienceAttr}>
   </graph-memory-workspace>
   <script type="module" src="${escapeHtml(baseUrl)}/studio.js"></script>
 </body>

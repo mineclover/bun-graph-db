@@ -38,6 +38,8 @@ export function classifyHttpSurface(pathname: string): HttpSurfaceKind {
 	if (pathname === "/metrics") return "metrics";
 	if (
 		pathname === "/studio" ||
+		pathname === "/studio/user" ||
+		pathname === "/studio/dev" ||
 		pathname === "/studio.css" ||
 		pathname === "/studio.js" ||
 		pathname === "/"

@@ -1,8 +1,13 @@
+import type { FieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
 import {
+	applyFieldValidationState,
 	createUiIcon,
 	createViewGuideBanner,
+	decodeHtmlEntities,
+	focusFirstInvalidControl,
+	localizeDomainErrorMessage,
+	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
-import type { FieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
 import type {
 	AutoQueryTemplateSummary,
 	GraphQLRunResult,
@@ -26,12 +31,14 @@ export function createQueryComposerViewPlugin(
 ): IVisualizationPlugin {
 	let root: HTMLElement | null = null;
 	let emit: (intent: ViewIntent) => void = () => {};
+	let latestSlice: ViewDataSlice | null = null;
 	let activeTableId: string | null = null;
 	let selectedTemplateId: string | null = null;
 	let queryText = "";
 	let variablesText = "{}";
 	let lastResult: GraphQLRunResult | null = null;
 	let runError: string | null = null;
+	let fieldErrors = new Map<string, string>();
 	let isRunning = false;
 
 	const pickDefaultTemplate = (
@@ -59,15 +66,19 @@ export function createQueryComposerViewPlugin(
 			return;
 		}
 		const activeTable = slice.table;
+		const isUserMode = (slice.uiAudience ?? "developer") === "user";
 
 		root.append(
 			createViewGuideBanner({
 				icon: "query",
-				title: "간편 입력 — API 코드를 직접 쓰지 않아도 데이터가 자동으로 저장·조회됩니다",
-				description:
-					"① 아래에서 할 일을 고르고 ② 빈칸을 채운 다음 ③ '바로 실행' 버튼을 누르세요. 다른 표와 연결(FK)을 고르면 그래프 선이 자동으로 이어집니다.",
+				title: isUserMode
+					? "간편 입력 — 빈칸만 채워 데이터를 바로 추가·조회하세요"
+					: "간편 입력 — API 코드를 직접 쓰지 않아도 데이터가 자동으로 저장·조회됩니다",
+				description: isUserMode
+					? "할 일을 고르고 빈칸을 채운 뒤 '바로 실행' 버튼을 누르면 즉시 저장됩니다."
+					: "① 아래에서 할 일을 고르고 ② 빈칸을 채운 다음 ③ '바로 실행' 버튼을 누르세요. 다른 표와 연결(FK)을 고르면 그래프 선이 자동으로 이어집니다.",
 				actionLabel: "표에서 데이터 보기",
-				onAction: () => emit({ type: "refresh" }),
+				onAction: () => emit({ type: "select-view", viewId: "table" }),
 			}),
 		);
 
@@ -127,7 +138,10 @@ export function createQueryComposerViewPlugin(
 					sub: tpl.operationType === "mutation" ? "데이터 변경" : "데이터 조회",
 				};
 			};
-			for (const tpl of templates.slice(0, 3)) {
+			const visibleActionTemplates = isUserMode
+				? templates.filter((t) => !t.identifier.startsWith("auto-schema-")).slice(0, 2)
+				: templates.slice(0, 3);
+			for (const tpl of visibleActionTemplates) {
 				const meta = friendlyMeta(tpl);
 				const pill = document.createElement("button");
 				pill.type = "button";
@@ -191,47 +205,113 @@ export function createQueryComposerViewPlugin(
 		runBtn.className = "primary";
 		runBtn.append(
 			createUiIcon("play") as unknown as Node,
-			isRunning ? "실행 중..." : "바로 실행 (Run GraphQL)",
+			isRunning
+				? "실행 중..."
+				: isUserMode
+					? "바로 실행"
+					: "바로 실행 (Run GraphQL)",
 		);
 		runBtn.disabled = isRunning || !executeGraphQL;
+		let varsTa!: HTMLTextAreaElement;
+		let devDrawer!: HTMLDetailsElement;
 		runBtn.addEventListener("click", async () => {
 			if (!executeGraphQL) return;
+			fieldErrors = new Map<string, string>();
 			let parsedVars: Record<string, unknown> = {};
 			try {
 				parsedVars = variablesText.trim()
 					? (JSON.parse(variablesText) as Record<string, unknown>)
 					: {};
 			} catch (err) {
-				runError = `Invalid variables JSON: ${err instanceof Error ? err.message : String(err)}`;
+				runError = `Variables JSON 형식이 올바르지 않습니다: ${err instanceof Error ? err.message : String(err)}`;
+				fieldErrors.set("variables", runError);
+				if (devDrawer) devDrawer.open = true;
 				render(slice);
+				focusFirstInvalidControl(root);
 				return;
 			}
+			const createInput = parsedVars.input as
+				| {
+						content?: string;
+						attributes?:
+							| Record<string, unknown>
+							| Array<{ attributeId: string; value: string }>;
+				  }
+				| undefined;
+			if (
+				selectedTemplateId?.startsWith("auto-create-") &&
+				createInput &&
+				typeof createInput === "object"
+			) {
+				const flatAttrs: Record<string, unknown> = {};
+				if (Array.isArray(createInput.attributes)) {
+					for (const item of createInput.attributes) {
+						const col = slice.columns.find(
+							(c) => c.id === item.attributeId || c.identifier === item.attributeId,
+						);
+						if (col) flatAttrs[col.identifier] = item.value;
+					}
+				} else if (createInput.attributes && typeof createInput.attributes === "object") {
+					Object.assign(flatAttrs, createInput.attributes);
+				}
+				const draftCheck = validateRowDraft(
+					slice.columns,
+					{ content: createInput.content, attributes: flatAttrs },
+					true,
+				);
+				if (!draftCheck.valid) {
+					fieldErrors = new Map(
+						draftCheck.issues.map((i) => [i.field, localizeDomainErrorMessage(i.message)]),
+					);
+					runError = "붉게 표시된 필수 입력값을 채운 뒤 다시 실행해 주세요.";
+					render(slice);
+					focusFirstInvalidControl(root);
+					return;
+				}
+			}
+
 			isRunning = true;
 			runError = null;
 			render(slice);
 			try {
 				lastResult = await executeGraphQL(queryText, parsedVars);
+				const cnErrs = (
+					(lastResult?.data as { createNode?: { errors?: Array<{ message: string; field?: string }> } })
+						?.createNode?.errors ?? []
+				);
+				for (const e of cnErrs) {
+					if (e.field) {
+						fieldErrors.set(e.field, localizeDomainErrorMessage(e.message));
+					}
+				}
 				if (
 					queryText.trimStart().startsWith("mutation") &&
-					!(lastResult.errors && lastResult.errors.length > 0)
+					!(lastResult.errors && lastResult.errors.length > 0) &&
+					cnErrs.length === 0
 				) {
 					emit({ type: "refresh" });
 				}
 			} catch (err) {
-				runError = err instanceof Error ? err.message : String(err);
+				runError = localizeDomainErrorMessage(
+					err instanceof Error ? err.message : String(err),
+				);
 			} finally {
 				isRunning = false;
-				render(slice);
+				render(latestSlice ?? slice);
 			}
 		});
 
 		actionGroup.append(schemaBtn, runBtn);
-		toolbar.append(tplGroup, actionGroup);
+		if (!isUserMode) {
+			toolbar.append(tplGroup, actionGroup);
+		} else {
+			toolbar.append(actionGroup);
+		}
 		root.append(toolbar);
 
 		// Schema-driven variable builder when creating a node
 		const currentTpl = templates.find((t) => t.identifier === selectedTemplateId);
-		if (currentTpl?.description) {
+		if (!isUserMode && currentTpl?.description) {
 			const descP = document.createElement("p");
 			descP.className = "muted";
 			descP.style.fontSize = "0.78rem";
@@ -323,13 +403,26 @@ export function createQueryComposerViewPlugin(
 			const contentLbl = document.createElement("label");
 			contentLbl.textContent = "내용 * (Content · 필수)";
 			const contentInp = document.createElement("input");
+			contentInp.className = "field-input";
 			contentInp.value = String(inputDraft.content ?? "");
 			contentInp.placeholder = "Node body/content...";
+			const contentErrEl = document.createElement("p");
+			contentErrEl.className = "field-error";
+			const contentErr = fieldErrors.get("content");
+			if (contentErr) {
+				applyFieldValidationState(contentInp, true, contentField);
+				contentErrEl.textContent = contentErr;
+			}
 			contentInp.addEventListener("input", () => {
 				inputDraft.content = contentInp.value;
+				if (contentInp.value.trim().length > 0 && fieldErrors.has("content")) {
+					fieldErrors.delete("content");
+					applyFieldValidationState(contentInp, false, contentField);
+					contentErrEl.textContent = "";
+				}
 				syncVarsTextarea();
 			});
-			contentField.append(contentLbl, contentInp);
+			contentField.append(contentLbl, contentInp, contentErrEl);
 
 			formCard.append(titleField, contentField);
 
@@ -341,6 +434,10 @@ export function createQueryComposerViewPlugin(
 					? ` ['${col.config.reference.targetTable}' 표에서 선택]`
 					: "";
 				l.textContent = `${col.name || col.identifier}${col.isRequired ? " * (필수)" : ""}${fkNote}`;
+				const colErr = fieldErrors.get(col.identifier);
+				const colErrEl = document.createElement("p");
+				colErrEl.className = "field-error";
+				if (colErr) colErrEl.textContent = colErr;
 				const targetCandidates = col.config.reference?.targetTable
 					? slice.referenceCandidatesByTable?.[col.config.reference.targetTable]
 					: undefined;
@@ -355,6 +452,7 @@ export function createQueryComposerViewPlugin(
 				const el = spec.renderEditor({
 					column: col,
 					value: currentAttrValue,
+					error: colErr,
 					referenceCandidates: targetCandidates,
 					onChange(v) {
 						if (isAttrArray) {
@@ -378,12 +476,20 @@ export function createQueryComposerViewPlugin(
 						} else {
 							attrDraft[col.identifier] = v;
 						}
+						if (fieldErrors.has(col.identifier)) {
+							fieldErrors.delete(col.identifier);
+							applyFieldValidationState(el, false, f);
+							colErrEl.textContent = "";
+						}
 						syncVarsTextarea();
 					},
 					onCommit() {
 						syncVarsTextarea();
 					},
 				});
+				if (colErr) {
+					applyFieldValidationState(el, true, f);
+				}
 				f.append(l, el);
 				if (col.description?.trim()) {
 					const hint = document.createElement("small");
@@ -391,47 +497,70 @@ export function createQueryComposerViewPlugin(
 					hint.textContent = col.description.trim();
 					f.append(hint);
 				}
+				f.append(colErrEl);
 				formCard.append(f);
 			}
 			leftPane.append(formCard);
 		}
 
-		const devDrawer = document.createElement("details");
-		devDrawer.className = "dev-drawer";
-		const devSummary = document.createElement("summary");
-		devSummary.append(
-			createUiIcon("code") as unknown as Node,
-			" 자동 생성된 GraphQL 코드 · 변수 JSON 직접 보기 (고급)",
-		);
+		if (!isUserMode) {
+			devDrawer = document.createElement("details");
+			devDrawer.className = "dev-drawer";
+			if (fieldErrors.has("variables")) {
+				devDrawer.open = true;
+			}
+			const devSummary = document.createElement("summary");
+			devSummary.append(
+				createUiIcon("code") as unknown as Node,
+				" 자동 생성된 GraphQL 코드 · 변수 JSON 직접 보기 (고급)",
+			);
 
-		const queryLbl = document.createElement("label");
-		queryLbl.className = "rail-section-title";
-		queryLbl.style.marginTop = "0.5rem";
-		queryLbl.textContent = "GraphQL Operation";
-		const queryTa = document.createElement("textarea");
-		queryTa.className = "field-input mono query-editor-textarea";
-		queryTa.setAttribute("aria-label", "GraphQL query editor");
-		queryTa.rows = 8;
-		queryTa.value = queryText;
-		queryTa.addEventListener("input", () => {
-			queryText = queryTa.value;
-		});
+			const queryLbl = document.createElement("label");
+			queryLbl.className = "rail-section-title";
+			queryLbl.style.marginTop = "0.5rem";
+			queryLbl.textContent = "GraphQL Operation";
+			const queryTa = document.createElement("textarea");
+			queryTa.className = "field-input mono query-editor-textarea";
+			queryTa.setAttribute("aria-label", "GraphQL query editor");
+			queryTa.rows = 8;
+			queryTa.value = queryText;
+			queryTa.addEventListener("input", () => {
+				queryText = queryTa.value;
+			});
 
-		const varsLbl = document.createElement("label");
-		varsLbl.className = "rail-section-title";
-		varsLbl.style.marginTop = "0.5rem";
-		varsLbl.textContent = "Variables JSON";
-		const varsTa = document.createElement("textarea");
-		varsTa.className = "field-input mono query-editor-textarea";
-		varsTa.setAttribute("aria-label", "GraphQL variables JSON");
-		varsTa.rows = 6;
-		varsTa.value = variablesText;
-		varsTa.addEventListener("input", () => {
-			variablesText = varsTa.value;
-		});
+			const varsLbl = document.createElement("label");
+			varsLbl.className = "rail-section-title";
+			varsLbl.style.marginTop = "0.5rem";
+			varsLbl.textContent = "Variables JSON";
+			varsTa = document.createElement("textarea");
+			varsTa.className = "field-input mono query-editor-textarea";
+			varsTa.setAttribute("aria-label", "GraphQL variables JSON");
+			varsTa.rows = 6;
+			varsTa.value = variablesText;
+			const varsErr = fieldErrors.get("variables");
+			const varsErrEl = document.createElement("p");
+			varsErrEl.className = "field-error";
+			if (varsErr) {
+				applyFieldValidationState(varsTa, true);
+				varsErrEl.textContent = varsErr;
+			}
+			varsTa.addEventListener("input", () => {
+				variablesText = varsTa.value;
+				if (fieldErrors.has("variables")) {
+					try {
+						if (variablesText.trim()) JSON.parse(variablesText);
+						fieldErrors.delete("variables");
+						applyFieldValidationState(varsTa, false);
+						varsErrEl.textContent = "";
+					} catch {
+						// keep error until valid JSON
+					}
+				}
+			});
 
-		devDrawer.append(devSummary, queryLbl, queryTa, varsLbl, varsTa);
-		leftPane.append(devDrawer);
+			devDrawer.append(devSummary, queryLbl, queryTa, varsLbl, varsTa, varsErrEl);
+			leftPane.append(devDrawer);
+		}
 
 		// Right panel: Human-friendly Result Card + Collapsible Raw JSON
 		const rightPane = document.createElement("div");
@@ -477,7 +606,7 @@ export function createQueryComposerViewPlugin(
 				const head = document.createElement("strong");
 				head.append(
 					createUiIcon("check") as unknown as Node,
-					` 저장 완료! (#${cn.node?.id ?? ""} · ${cn.node?.title || "제목 없음"})`,
+					` 저장 완료! (#${cn.node?.id ?? ""} · ${decodeHtmlEntities(cn.node?.title || "") || "제목 없음"})`,
 				);
 				const body = document.createElement("div");
 				body.className = "muted";
@@ -525,7 +654,7 @@ export function createQueryComposerViewPlugin(
 			for (const item of items.slice(0, 6)) {
 				const li = document.createElement("li");
 				li.className = "relation-item";
-				li.textContent = `#${item.id} · ${item.title || "(제목 없음)"} — ${String(item.content ?? "").slice(0, 48)}`;
+				li.textContent = `#${item.id} · ${decodeHtmlEntities(item.title || "") || "(제목 없음)"} — ${decodeHtmlEntities(String(item.content ?? "")).slice(0, 48)}`;
 				previewList.append(li);
 			}
 			friendlyBox.append(previewList);
@@ -538,18 +667,20 @@ export function createQueryComposerViewPlugin(
 		}
 		rightPane.append(friendlyBox);
 
-		const rawResDetails = document.createElement("details");
-		rawResDetails.className = "dev-drawer";
-		if (lastResult) rawResDetails.open = true;
-		const rawResSummary = document.createElement("summary");
-		rawResSummary.textContent = "서버 응답 원본 (JSON)";
-		const resultPre = document.createElement("pre");
-		resultPre.className = "raw-json query-result-pre";
-		resultPre.textContent = lastResult
-			? JSON.stringify(lastResult, null, 2)
-			: "// 실행 결과가 여기에 표시됩니다.";
-		rawResDetails.append(rawResSummary, resultPre);
-		rightPane.append(rawResDetails);
+		if (!isUserMode) {
+			const rawResDetails = document.createElement("details");
+			rawResDetails.className = "dev-drawer";
+			if (lastResult) rawResDetails.open = true;
+			const rawResSummary = document.createElement("summary");
+			rawResSummary.textContent = "서버 응답 원본 (JSON)";
+			const resultPre = document.createElement("pre");
+			resultPre.className = "raw-json query-result-pre";
+			resultPre.textContent = lastResult
+				? JSON.stringify(lastResult, null, 2)
+				: "// 실행 결과가 여기에 표시됩니다.";
+			rawResDetails.append(rawResSummary, resultPre);
+			rightPane.append(rawResDetails);
+		}
 
 		grid.append(leftPane, rightPane);
 		root.append(grid);
@@ -566,9 +697,11 @@ export function createQueryComposerViewPlugin(
 			emit = onIntent;
 		},
 		update(slice) {
+			latestSlice = slice;
 			render(slice);
 		},
 		destroy() {
+			latestSlice = null;
 			activeTableId = null;
 			selectedTemplateId = null;
 			queryText = "";

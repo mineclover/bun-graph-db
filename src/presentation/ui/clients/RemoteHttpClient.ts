@@ -33,6 +33,7 @@ import {
 	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
+	AllocatedKeySummary,
 	AutoQueryTemplateSummary,
 	ChangeScope,
 	CreateRowCommand,
@@ -44,6 +45,7 @@ import type {
 	GraphQLRunResult,
 	GraphSubgraph,
 	IGraphPlatformClient,
+	KeyRuleSummary,
 	MoveHierarchyCommand,
 	PlatformDocCategory,
 	PlatformMode,
@@ -84,7 +86,26 @@ export function createRemoteHttpClient(
 	>();
 	let rpcId = 0;
 
+	const CACHE_TTL_MS = 1500;
+	type CachedTableItem = { id: string; identifier: string; description: string | null };
+	let cachedTables: { value: CachedTableItem[]; expiresAt: number } | null = null;
+	let inFlightTables: Promise<CachedTableItem[]> | null = null;
+	let cachedAudit: { value: ArchitectureAuditResult | null; expiresAt: number } | null = null;
+	let inFlightAudit: Promise<ArchitectureAuditResult | null> | null = null;
+	let cachedRelationTypes: { value: PlatformRelationType[]; expiresAt: number } | null = null;
+	let inFlightRelationTypes: Promise<PlatformRelationType[]> | null = null;
+
+	const invalidateReadCache = (): void => {
+		cachedTables = null;
+		inFlightTables = null;
+		cachedAudit = null;
+		inFlightAudit = null;
+		cachedRelationTypes = null;
+		inFlightRelationTypes = null;
+	};
+
 	const notify = (scope: ChangeScope, tableId?: string): void => {
+		invalidateReadCache();
 		for (const listener of listeners) {
 			listener(tableId ? { scope, tableId } : { scope });
 		}
@@ -187,15 +208,87 @@ export function createRemoteHttpClient(
 		return json.data as T;
 	};
 
-	const ensureUiViewsTable = async (): Promise<string> => {
-		let allTables: Array<{ id: string; identifier: string }> = [];
-		for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
-			const page = await callApi<{ tables?: Array<{ id: string; identifier: string }>; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
-			const items = page.tables ?? [];
-			allTables = allTables.concat(items);
-			if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
-			offset += 100;
+	const fetchAllTables = async (): Promise<CachedTableItem[]> => {
+		const now = Date.now();
+		if (cachedTables && cachedTables.expiresAt > now) {
+			return cachedTables.value;
 		}
+		if (inFlightTables) {
+			return await inFlightTables;
+		}
+		const pending = (async () => {
+			let tableItems: CachedTableItem[] = [];
+			for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
+				const page = await callApi<{
+					tables?: CachedTableItem[];
+					hasNextPage?: boolean;
+					hasMore?: boolean;
+				}>("GET", `/api/tables?limit=100&offset=${offset}`);
+				const items = page.tables ?? [];
+				tableItems = tableItems.concat(items);
+				if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
+				offset += 100;
+			}
+			cachedTables = { value: tableItems, expiresAt: Date.now() + CACHE_TTL_MS };
+			return tableItems;
+		})();
+		inFlightTables = pending;
+		try {
+			return await pending;
+		} finally {
+			if (inFlightTables === pending) inFlightTables = null;
+		}
+	};
+
+	const fetchAuditCached = async (): Promise<ArchitectureAuditResult | null> => {
+		const now = Date.now();
+		if (cachedAudit && cachedAudit.expiresAt > now) {
+			return cachedAudit.value;
+		}
+		if (inFlightAudit) {
+			return await inFlightAudit;
+		}
+		const pending = (async () => {
+			const result = await callMcp<ArchitectureAuditResult>("ia-audit", {}).catch(
+				() => null,
+			);
+			cachedAudit = { value: result, expiresAt: Date.now() + CACHE_TTL_MS };
+			return result;
+		})();
+		inFlightAudit = pending;
+		try {
+			return await pending;
+		} finally {
+			if (inFlightAudit === pending) inFlightAudit = null;
+		}
+	};
+
+	const fetchRelationTypesCached = async (): Promise<PlatformRelationType[]> => {
+		const now = Date.now();
+		if (cachedRelationTypes && cachedRelationTypes.expiresAt > now) {
+			return cachedRelationTypes.value;
+		}
+		if (inFlightRelationTypes) {
+			return await inFlightRelationTypes;
+		}
+		const pending = (async () => {
+			const res = await callApi<{
+				relationTypes?: PlatformRelationType[];
+			}>("GET", "/api/relation-types?limit=200");
+			const list = res.relationTypes ?? [];
+			cachedRelationTypes = { value: list, expiresAt: Date.now() + CACHE_TTL_MS };
+			return list;
+		})();
+		inFlightRelationTypes = pending;
+		try {
+			return await pending;
+		} finally {
+			if (inFlightRelationTypes === pending) inFlightRelationTypes = null;
+		}
+	};
+
+	const ensureUiViewsTable = async (): Promise<string> => {
+		const allTables = await fetchAllTables();
 		const existing = allTables.find(
 			(t) => t.identifier === UI_VIEWS_TABLE_IDENTIFIER,
 		);
@@ -208,27 +301,20 @@ export function createRemoteHttpClient(
 				description: "Platform Saved View definitions (SSOT)",
 			},
 		);
+		invalidateReadCache();
 		return created.table?.id ?? created.id ?? UI_VIEWS_TABLE_IDENTIFIER;
 	};
 
 	const inspectArchInternal = async (): Promise<PlatformTableSummary[]> => {
-		let tableItems: Array<{ id: string; identifier: string; description: string | null }> = [];
-		for (let offset = 0, pageNo = 0; pageNo < 10_000; pageNo += 1) {
-			const page = await callApi<{ tables?: typeof tableItems; hasNextPage?: boolean; hasMore?: boolean }>("GET", `/api/tables?limit=100&offset=${offset}`);
-			const items = page.tables ?? [];
-			tableItems = tableItems.concat(items);
-			if (!(page.hasNextPage || page.hasMore) || items.length === 0) break;
-			offset += 100;
-		}
-		const [tablesRes, auditRes] = await Promise.all([
-			Promise.resolve({ tables: tableItems }),
-			callMcp<ArchitectureAuditResult>("ia-audit", {}).catch(() => null),
+		const [tableItems, auditRes] = await Promise.all([
+			fetchAllTables(),
+			fetchAuditCached(),
 		]);
 
 		const auditById = new Map(
 			(auditRes?.tables ?? []).map((t) => [t.identifier, t]),
 		);
-		return (tablesRes.tables ?? []).map((t) => {
+		return tableItems.map((t) => {
 			const audited = auditById.get(t.identifier);
 			return {
 				id: t.id,
@@ -421,6 +507,7 @@ export function createRemoteHttpClient(
 
 		setAuthToken(token: string) {
 			authToken = token.trim();
+			invalidateReadCache();
 		},
 
 		getAuthToken() {
@@ -496,7 +583,7 @@ export function createRemoteHttpClient(
 	async createRow(input: CreateRowCommand): Promise<NodeDto> {
 			let resolvedTableId = input.tableId;
 			if (!resolvedTableId && input.tableIdentifier) {
-				const tables = await this.inspectArchitecture();
+				const tables = await fetchAllTables();
 				const match = tables.find(
 					(t) => t.identifier === input.tableIdentifier,
 				);
@@ -538,18 +625,15 @@ export function createRemoteHttpClient(
 		},
 
 		async listRelationTypes(): Promise<PlatformRelationType[]> {
-			const res = await callApi<{
-				relationTypes?: PlatformRelationType[];
-			}>("GET", "/api/relation-types?limit=200");
-			return res.relationTypes ?? [];
+			return await fetchRelationTypesCached();
 		},
 
 		async listRelations(
 			tableIdOrIdentifier?: string,
 		): Promise<PlatformRelation[]> {
 			const [relTypes, tables] = await Promise.all([
-				this.listRelationTypes(),
-				this.inspectArchitecture(),
+				fetchRelationTypesCached(),
+				fetchAllTables(),
 			]);
 			const typeById = new Map(relTypes.map((rt) => [rt.id, rt.identifier]));
 			const targetTables = tableIdOrIdentifier
@@ -745,7 +829,17 @@ export function createRemoteHttpClient(
 		},
 
 		async auditArchitecture(): Promise<ArchitectureAuditResult> {
-			return await callMcp<ArchitectureAuditResult>("ia-audit", {});
+			const now = Date.now();
+			if (cachedAudit && cachedAudit.expiresAt > now && cachedAudit.value) {
+				return cachedAudit.value;
+			}
+			if (inFlightAudit) {
+				const waited = await inFlightAudit;
+				if (waited) return waited;
+			}
+			const result = await callMcp<ArchitectureAuditResult>("ia-audit", {});
+			cachedAudit = { value: result, expiresAt: Date.now() + CACHE_TTL_MS };
+			return result;
 		},
 
 		async remember(input: RememberInput): Promise<RememberOutput> {
@@ -780,7 +874,7 @@ export function createRemoteHttpClient(
 		},
 
 		async listSavedViews(): Promise<SavedViewConfig[]> {
-			const tables = await this.inspectArchitecture();
+			const tables = await fetchAllTables();
 			const viewTable = tables.find(
 				(t) => t.identifier === UI_VIEWS_TABLE_IDENTIFIER,
 			);
@@ -1265,6 +1359,37 @@ export function createRemoteHttpClient(
 				);
 			}
 			notify("schema");
+		},
+
+		async listKeyRules(
+			filter?: { targetTable?: string },
+		): Promise<KeyRuleSummary[]> {
+			const params = new URLSearchParams();
+			if (filter?.targetTable) params.set("targetTable", filter.targetTable);
+			const qs = params.toString();
+			return await callApi<KeyRuleSummary[]>(
+				"GET",
+				`/api/keys/rules${qs ? `?${qs}` : ""}`,
+			);
+		},
+
+		async allocateKey(input: {
+			ruleCode: string;
+			domainKey?: string;
+			idempotencyKey?: string;
+			targetTable?: string;
+			targetColumn?: string;
+		}): Promise<AllocatedKeySummary> {
+			const res = await callApi<{
+				record: { issuedKey: string; ruleCode: string; sequenceNo: number };
+				idempotentReplay: boolean;
+			}>("POST", "/api/keys/allocate", input);
+			return {
+				issuedKey: res.record.issuedKey,
+				ruleCode: res.record.ruleCode,
+				sequenceNo: res.record.sequenceNo,
+				idempotentReplay: res.idempotentReplay,
+			};
 		},
 
 		subscribe(listener) {

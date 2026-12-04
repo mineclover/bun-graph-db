@@ -59,7 +59,7 @@ async function bundleStudioClientJs(): Promise<string> {
 			bundle: true,
 			dts: false,
 			sourcemap: false,
-			minify: false,
+			minify: true,
 			silent: true,
 			clean: true,
 		});

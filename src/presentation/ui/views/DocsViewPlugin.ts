@@ -377,7 +377,11 @@ export function createDocsViewPlugin(): IVisualizationPlugin {
 		const fkCols = slice.columns.filter((col) =>
 			Boolean(col.config?.reference?.targetTable),
 		);
-		const schemaEdges = slice.diagram?.graphology?.edges ?? [];
+		const schemaEdges =
+			slice.schemaGraphology?.edges ??
+			(slice.diagram?.graphology?.attributes.mode === "schema"
+				? slice.diagram.graphology.edges
+				: []);
 		const incomingEdges = schemaEdges.filter(
 			(edge) =>
 				edge.attributes.target === table.identifier ||

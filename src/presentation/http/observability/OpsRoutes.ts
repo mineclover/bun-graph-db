@@ -1,5 +1,7 @@
 import type { AccessControl } from "@/application/security/AccessControl.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
+import { EMBEDDED_ASSETS_VERSION_HASH } from "@/generated/embedded-assets.js";
+import type { UiAudienceMode } from "@/presentation/ui/contracts.js";
 import {
 	renderStudioCss,
 	renderStudioHtml,
@@ -10,8 +12,31 @@ import {
 	type MetricsRegistry,
 } from "./MetricsRegistry.js";
 
+const STUDIO_CSP =
+	"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+
+function matchesIfNoneMatch(request: Request, etag: string): boolean {
+	const header = request.headers.get("If-None-Match");
+	if (!header) return false;
+	if (header.trim() === "*") return true;
+	const normalize = (tag: string): string =>
+		tag.trim().replace(/^W\//i, "");
+	const expected = normalize(etag);
+	return header
+		.split(",")
+		.some((candidate) => normalize(candidate) === expected);
+}
+
+function resolveStudioQueryAudience(url: URL): UiAudienceMode | undefined {
+	const param =
+		url.searchParams.get("mode") ?? url.searchParams.get("audience");
+	if (param === "developer" || param === "dev") return "developer";
+	if (param === "user") return "user";
+	return undefined;
+}
+
 /**
- * Shared handler for operational observability & inspector routes (`/studio`, `/metrics`, `/api/audit-log`).
+ * Shared handler for operational observability & inspector routes (`/studio`, `/studio/user`, `/studio/dev`, `/metrics`, `/api/audit-log`).
  * Returns `null` when the request does not match an ops/studio route.
  */
 export function handleOpsOrStudioRoute(
@@ -23,35 +48,92 @@ export function handleOpsOrStudioRoute(
 ): Response | null {
 	if (request.method !== "GET") return null;
 
+	const studioHeaders = {
+		"Content-Type": "text/html; charset=utf-8",
+		"Cache-Control": "no-cache",
+		"Content-Security-Policy": STUDIO_CSP,
+		"X-Content-Type-Options": "nosniff",
+		"Referrer-Policy": "no-referrer",
+	};
+
 	if (url.pathname === "/studio") {
+		const audience = resolveStudioQueryAudience(url);
 		return new Response(
 			renderStudioHtml({
 				title: studioTitle,
 				version: BUN_GRAPH_DB_API_VERSION,
+				...(audience ? { audience } : {}),
 			}),
-			{
-				headers: {
-					"Content-Type": "text/html; charset=utf-8",
-					"Cache-Control": "no-cache",
-				},
-			},
+			{ headers: studioHeaders },
 		);
 	}
 
+	if (url.pathname === "/studio/user") {
+		return new Response(
+			renderStudioHtml({
+				title: studioTitle
+					? `${studioTitle} · Workspace`
+					: "Bun Graph DB Workspace",
+				version: BUN_GRAPH_DB_API_VERSION,
+				audience: "user",
+			}),
+			{ headers: studioHeaders },
+		);
+	}
+
+	if (url.pathname === "/studio/dev") {
+		return new Response(
+			renderStudioHtml({
+				title: studioTitle
+					? `${studioTitle} · Developer`
+					: "Bun Graph DB Developer Studio",
+				version: BUN_GRAPH_DB_API_VERSION,
+				audience: "developer",
+			}),
+			{ headers: studioHeaders },
+		);
+	}
+
+	const assetEtag = `"${EMBEDDED_ASSETS_VERSION_HASH}"`;
+
 	if (url.pathname === "/studio.css") {
+		if (matchesIfNoneMatch(request, assetEtag)) {
+			return new Response(null, {
+				status: 304,
+				headers: {
+					ETag: assetEtag,
+					"Cache-Control": "no-cache",
+					"X-Content-Type-Options": "nosniff",
+				},
+			});
+		}
 		return new Response(renderStudioCss(), {
 			headers: {
 				"Content-Type": "text/css; charset=utf-8",
 				"Cache-Control": "no-cache",
+				ETag: assetEtag,
+				"X-Content-Type-Options": "nosniff",
 			},
 		});
 	}
 
 	if (url.pathname === "/studio.js") {
+		if (matchesIfNoneMatch(request, assetEtag)) {
+			return new Response(null, {
+				status: 304,
+				headers: {
+					ETag: assetEtag,
+					"Cache-Control": "no-cache",
+					"X-Content-Type-Options": "nosniff",
+				},
+			});
+		}
 		return new Response(renderStudioJs(), {
 			headers: {
 				"Content-Type": "text/javascript; charset=utf-8",
 				"Cache-Control": "no-cache",
+				ETag: assetEtag,
+				"X-Content-Type-Options": "nosniff",
 			},
 		});
 	}

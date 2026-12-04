@@ -2244,7 +2244,7 @@ export class McpToolRegistry {
         properties: {
           preset: {
             type: 'string',
-            enum: ['knowledge', 'product-spec', 'decision-log'],
+            enum: ['knowledge', 'product-spec', 'decision-log', 'sequence-ledger', 'workflow-framework'],
             description: 'Built-in IA blueprint preset name',
           },
           blueprint: {
@@ -2640,6 +2640,712 @@ export class McpToolRegistry {
         operationType: 'custom',
         query: '',
       },
+    })
+
+    this.register({
+      name: 'sequence-ensure-schema',
+      description: 'Idempotently initialize the 3-tier (+ Tier 0) Sequence Ledger EAV tables, custom Draft 2020-12 attribute types, and relation types.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {},
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-define-type',
+      description: 'Define a Tier 0 artifact_type_defs entry with secondary Draft 2020-12 payload_schema.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['typeCode', 'category', 'payloadSchema'],
+        properties: {
+          typeCode: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,31}$' },
+          category: { type: 'string', enum: ['PRIMARY', 'ATTACHMENT', 'ASSEMBLY', 'REFERENCE'] },
+          isTemporal: { type: 'boolean', default: true },
+          payloadSchema: { type: 'object' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-create-artifact',
+      description: 'Create a position-agnostic Tier 1 atomic artifact validated against its Tier 0 payload_schema.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['typeCode', 'lineageId', 'payload'],
+        properties: {
+          artifactId: { type: 'string' },
+          typeCode: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,31}$' },
+          lineageId: { type: 'string', pattern: '^[A-Za-z]+-[0-9]{4,8}$' },
+          revisionNo: { type: 'integer', minimum: 1, default: 1 },
+          status: { type: 'string', enum: ['DRAFT', 'SEALED', 'DEPRECATED'], default: 'DRAFT' },
+          intrinsicDurationMs: { type: ['integer', 'null'], minimum: 0 },
+          contentSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          storageUri: { type: ['string', 'null'] },
+          payload: { type: 'object' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-seal-artifact',
+      description: 'Transition a Tier 1 DRAFT atomic artifact to immutable SEALED state.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['artifactId'],
+        properties: {
+          artifactId: { type: 'string', minLength: 1 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-create-revision',
+      description: 'Insert revision_no + 1 for a Tier 1 lineage_id and link a revises relation edge.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['lineageId', 'payload'],
+        properties: {
+          lineageId: { type: 'string', pattern: '^[A-Za-z]+-[0-9]{4,8}$' },
+          artifactId: { type: 'string' },
+          status: { type: 'string', enum: ['DRAFT', 'SEALED', 'DEPRECATED'], default: 'SEALED' },
+          intrinsicDurationMs: { type: ['integer', 'null'], minimum: 0 },
+          contentSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          storageUri: { type: ['string', 'null'] },
+          payload: { type: 'object' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-create-workspace',
+      description: 'Create a Tier 2 sequence editing workspace, optionally branched from a Tier 3 snapshot.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['workspaceCode', 'title'],
+        properties: {
+          workspaceId: { type: 'string' },
+          workspaceCode: { type: 'string', minLength: 1 },
+          baseSnapshotId: { type: ['string', 'null'] },
+          title: { type: 'string', minLength: 1 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-insert-slot',
+      description: 'Insert a Tier 2 placement slot with ASCII LexoRank ordering and relative timing.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['workspaceIdOrCode', 'lineageId', 'pinnedArtifactId', 'effectiveDurationMs'],
+        properties: {
+          slotId: { type: 'string' },
+          workspaceIdOrCode: { type: 'string', minLength: 1 },
+          trackCode: { type: 'string', default: 'MAIN' },
+          rankKey: { type: 'string' },
+          beforeSlotId: { type: ['string', 'null'] },
+          afterSlotId: { type: ['string', 'null'] },
+          lineageId: { type: 'string', pattern: '^[A-Za-z]+-[0-9]{4,8}$' },
+          pinnedArtifactId: { type: 'string', minLength: 1 },
+          pinPolicy: { type: 'string', enum: ['PINNED', 'TRACK_LATEST'], default: 'PINNED' },
+          preGapMs: { type: 'integer', default: 0 },
+          trimInMs: { type: 'integer', minimum: 0, default: 0 },
+          effectiveDurationMs: { type: 'integer', minimum: 1 },
+          slotOverrides: { type: 'object' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-move-slot',
+      description: 'Reorder a single Tier 2 placement slot by updating only its rank_key.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['slotId'],
+        properties: {
+          slotId: { type: 'string', minLength: 1 },
+          beforeSlotId: { type: ['string', 'null'] },
+          afterSlotId: { type: ['string', 'null'] },
+          rankKey: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-attach-slot',
+      description: 'Attach a Tier 1 artifact relative to a parent Tier 2 placement slot START or END.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['parentSlotId', 'artifactId', 'roleCode'],
+        properties: {
+          attachmentId: { type: 'string' },
+          parentSlotId: { type: 'string', minLength: 1 },
+          artifactId: { type: 'string', minLength: 1 },
+          roleCode: { type: 'string', minLength: 1 },
+          anchorPoint: { type: 'string', enum: ['START', 'END'], default: 'START' },
+          offsetMs: { type: 'integer', default: 0 },
+          durationMs: { type: ['integer', 'null'], minimum: 0 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-resolve-timeline',
+      description: 'Compute absolute resolved start/end timestamps, attachment intervals, and boundary edges from relative Tier 2 slots.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['workspaceIdOrCode'],
+        properties: {
+          workspaceIdOrCode: { type: 'string', minLength: 1 },
+          trackCode: { type: 'string', default: 'MAIN' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-commit-snapshot',
+      description: 'Freeze the resolved timeline and boundary edges into an append-only Tier 3 assembly_snapshots ledger entry.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['workspaceIdOrCode', 'committedBy'],
+        properties: {
+          workspaceIdOrCode: { type: 'string', minLength: 1 },
+          trackCode: { type: 'string', default: 'MAIN' },
+          assemblyNo: { type: 'string', pattern: '^SEQ-[0-9]{4}-[0-9]{4,8}$' },
+          parentSnapshotId: { type: ['string', 'null'] },
+          committedBy: { type: 'string', minLength: 1 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-diff-boundaries',
+      description: 'Compare boundary_edges between two Tier 3 snapshots in O(N) using edge_digest_sha256.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['fromSnapshotIdOrNo', 'toSnapshotIdOrNo'],
+        properties: {
+          fromSnapshotIdOrNo: { type: 'string', minLength: 1 },
+          toSnapshotIdOrNo: { type: 'string', minLength: 1 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'sequence-restore-snapshot',
+      description: 'Restore a historical Tier 3 assembly snapshot into a new Tier 2 workspace for non-destructive rollback.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['snapshotIdOrNo', 'workspaceCode', 'title'],
+        properties: {
+          snapshotIdOrNo: { type: 'string', minLength: 1 },
+          workspaceCode: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1 },
+          trackCode: { type: 'string', default: 'MAIN' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-triage-deliverable',
+      description: 'Stage 1: Classify a deliverable into one of the 5 logical archetypes (REFERENCE_MASTER, UPSTREAM_ARRANGEMENT, ATOMIC, DOWNSTREAM_ARRANGEMENT, LEDGER) using the 3-question triage tree and detect composite documents.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'name',
+          'q1ReferencedOutsideWorkflows',
+          'q2ImmutableHistoricalRecord',
+          'q3HoldsSubstantiveContent',
+        ],
+        properties: {
+          name: { type: 'string', minLength: 1 },
+          q1ReferencedOutsideWorkflows: { type: 'boolean' },
+          q2ImmutableHistoricalRecord: { type: 'boolean' },
+          q3HoldsSubstantiveContent: { type: 'boolean' },
+          arrangementPhase: { type: 'string', enum: ['pre-materialization', 'post-materialization'] },
+          containsSequenceOrdering: { type: 'boolean' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-apply-template',
+      description: 'Stage 2 & 4: Apply a complete 5-archetype workflow template (video-production or erp-procurement) with Tier 0 types and worksheet specs.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['profile'],
+        properties: {
+          profile: { type: 'string', enum: ['video-production', 'erp-procurement'] },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-validate-design',
+      description: 'Stage 3 & 4: Validate registered workflow worksheet specs and live atomic artifacts for causal completeness, forbidden reverse edges, and atomic position pollution.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          domainProfile: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-register-spec',
+      description: 'Stage 4: Register a 5-column workflow archetype specification row.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: [
+          'specCode',
+          'domainProfile',
+          'artifactTypeName',
+          'archetype',
+          'numberingBoundary',
+          'idPattern',
+          'upstreamRefSpecs',
+          'isolationPolicy',
+        ],
+        properties: {
+          specCode: { type: 'string', minLength: 1 },
+          domainProfile: { type: 'string', minLength: 1 },
+          artifactTypeName: { type: 'string', minLength: 1 },
+          archetype: {
+            type: 'string',
+            enum: [
+              'REFERENCE_MASTER',
+              'UPSTREAM_ARRANGEMENT',
+              'ATOMIC',
+              'DOWNSTREAM_ARRANGEMENT',
+              'LEDGER',
+            ],
+          },
+          numberingBoundary: { type: 'string', minLength: 1 },
+          idPattern: { type: 'string', minLength: 1 },
+          upstreamRefSpecs: { type: 'array', items: { type: 'string' } },
+          isolationPolicy: { type: 'string', minLength: 1 },
+          linkedTypeCode: { type: ['string', 'null'] },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-create-master',
+      description: 'Create a cross-workflow Reference Master record validated against its Tier 0 schema.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['masterCode', 'typeCode', 'payload'],
+        properties: {
+          masterId: { type: 'string' },
+          masterCode: { type: 'string', pattern: '^[A-Za-z][A-Za-z0-9_-]{1,63}$' },
+          typeCode: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,31}$' },
+          revisionNo: { type: 'integer', minimum: 1, default: 1 },
+          status: { type: 'string', enum: ['DRAFT', 'APPROVED', 'DEPRECATED'], default: 'DRAFT' },
+          contentSha256: { type: 'string', pattern: '^[a-f0-9]{64}$' },
+          payload: { type: 'object' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-approve-master',
+      description: 'Transition a Reference Master from DRAFT to immutable APPROVED status.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['masterIdOrCode'],
+        properties: {
+          masterIdOrCode: { type: 'string', minLength: 1 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-create-plan',
+      description: 'Create a pre-materialization Upstream Arrangement plan with budget and approved Reference Master bindings.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['planCode', 'title', 'totalBudgetMs'],
+        properties: {
+          planId: { type: 'string' },
+          planCode: { type: 'string', minLength: 1 },
+          title: { type: 'string', minLength: 1 },
+          status: { type: 'string', enum: ['PLANNING', 'APPROVED', 'ARCHIVED'], default: 'PLANNING' },
+          totalBudgetMs: { type: 'integer', minimum: 0 },
+          boundMasterIds: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-add-plan-item',
+      description: 'Add a conceptual item with ASCII LexoRank ordering and budget to an Upstream Arrangement plan.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['planIdOrCode', 'title', 'budgetMs', 'targetTypeCode', 'draftSpec'],
+        properties: {
+          itemId: { type: 'string' },
+          planIdOrCode: { type: 'string', minLength: 1 },
+          rankKey: { type: 'string' },
+          beforeItemId: { type: ['string', 'null'] },
+          afterItemId: { type: ['string', 'null'] },
+          title: { type: 'string', minLength: 1 },
+          budgetMs: { type: 'integer', minimum: 0 },
+          targetTypeCode: { type: 'string', pattern: '^[A-Z][A-Z0-9_]{1,31}$' },
+          draftSpec: { type: 'object' },
+          boundMasterIds: { type: 'array', items: { type: 'string' } },
+          status: { type: 'string', enum: ['CONCEPT', 'READY', 'MATERIALIZED', 'DROPPED'], default: 'CONCEPT' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-reorder-plan-item',
+      description: 'Reorder a conceptual item within an Upstream Arrangement plan using ASCII LexoRank.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['itemId'],
+        properties: {
+          itemId: { type: 'string', minLength: 1 },
+          beforeItemId: { type: ['string', 'null'] },
+          afterItemId: { type: ['string', 'null'] },
+          rankKey: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-materialize-item',
+      description: 'Derivation #2: Materialize an Upstream Arrangement item into an immutable-lineage Atomic Artifact inheriting approved Reference Master bindings.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['itemId', 'lineageId'],
+        properties: {
+          itemId: { type: 'string', minLength: 1 },
+          lineageId: { type: 'string', pattern: '^[A-Za-z]+-[0-9]{4,8}$' },
+          intrinsicDurationMs: { type: ['integer', 'null'], minimum: 0 },
+          storageUri: { type: ['string', 'null'] },
+          payloadOverride: { type: 'object' },
+          sealImmediately: { type: 'boolean', default: false },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-import-tsp',
+      description: 'Parse a TypeSpec (.tsp) schema document and build Tier 0 artifact types, Stage 4 workflow archetype specs, and custom EAV blueprint tables.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['tspSource'],
+        properties: {
+          tspSource: { type: 'string', minLength: 1 },
+          dryRun: { type: 'boolean', default: false },
+          overwriteExisting: { type: 'boolean', default: false },
+          applyBlueprint: { type: 'boolean', default: true },
+          validateDesign: { type: 'boolean', default: true },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workflow-export-tsp',
+      description: 'Export live Tier 0 artifact types, Stage 4 workflow archetype specs, and EAV tables as a canonical TypeSpec (.tsp) schema document.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          namespace: { type: 'string' },
+          domainProfile: { type: 'string' },
+          includeEavTables: { type: 'boolean', default: true },
+          includeSystemTables: { type: 'boolean', default: false },
+          tableIdentifiers: { type: 'array', items: { type: 'string' } },
+          headerDoc: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-register-rule',
+      description: 'Register or update a governed Key Issuance rule validated against workflow archetype rules.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ruleCode', 'archetype', 'prefix'],
+        properties: {
+          ruleCode: { type: 'string', minLength: 2 },
+          archetype: {
+            type: 'string',
+            enum: [
+              'REFERENCE_MASTER',
+              'UPSTREAM_ARRANGEMENT',
+              'ATOMIC',
+              'DOWNSTREAM_ARRANGEMENT',
+              'LEDGER',
+            ],
+          },
+          prefix: { type: 'string', minLength: 1 },
+          scope: { type: 'string', enum: ['GLOBAL', 'YEARLY', 'MONTHLY', 'DOMAIN'], default: 'GLOBAL' },
+          paddingWidth: { type: 'integer', minimum: 2, maximum: 10, default: 4 },
+          resetPolicy: { type: 'string', enum: ['NEVER', 'YEARLY', 'MONTHLY'], default: 'NEVER' },
+          gapPolicy: { type: 'string', enum: ['GAP_ALLOWED', 'GAPLESS_STRICT'], default: 'GAP_ALLOWED' },
+          checkDigit: { type: 'string', enum: ['NONE', 'MOD36'], default: 'NONE' },
+          separator: { type: 'string', enum: ['-', '_'], default: '-' },
+          targetTable: { type: ['string', 'null'] },
+          targetColumn: { type: ['string', 'null'] },
+          linkedSpecCode: { type: ['string', 'null'] },
+          description: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-list-rules',
+      description: 'List registered key issuance rules filtered optionally by archetype or target table.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          archetype: {
+            type: 'string',
+            enum: [
+              'REFERENCE_MASTER',
+              'UPSTREAM_ARRANGEMENT',
+              'ATOMIC',
+              'DOWNSTREAM_ARRANGEMENT',
+              'LEDGER',
+            ],
+          },
+          targetTable: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-allocate',
+      description: 'Atomically allocate and commit a monotonic business/lineage key with optional idempotencyKey.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ruleCode'],
+        properties: {
+          ruleCode: { type: 'string', minLength: 1 },
+          domainKey: { type: 'string' },
+          idempotencyKey: { type: 'string' },
+          targetTable: { type: ['string', 'null'] },
+          targetColumn: { type: ['string', 'null'] },
+          targetNodeId: { type: ['string', 'null'] },
+          issuedBy: { type: ['string', 'null'] },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-reserve',
+      description: 'Reserve a monotonic key with a TTL lease before target creation (2-stage issuance).',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['ruleCode'],
+        properties: {
+          ruleCode: { type: 'string', minLength: 1 },
+          domainKey: { type: 'string' },
+          idempotencyKey: { type: 'string' },
+          targetTable: { type: ['string', 'null'] },
+          targetColumn: { type: ['string', 'null'] },
+          issuedBy: { type: ['string', 'null'] },
+          ttlSeconds: { type: 'integer', minimum: 1, default: 900 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-commit',
+      description: 'Commit a RESERVED key lease to a created target entity.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          issuedKey: { type: 'string' },
+          issuanceId: { type: 'string' },
+          targetTable: { type: ['string', 'null'] },
+          targetColumn: { type: ['string', 'null'] },
+          targetNodeId: { type: ['string', 'null'] },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-void',
+      description: 'Void a RESERVED key lease and permanently record a non-reusable gap in key_issuance_ledger.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          issuedKey: { type: 'string' },
+          issuanceId: { type: 'string' },
+          reason: { type: 'string' },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-verify',
+      description: 'Verify key format, check digit, archetype positional hygiene, and ledger status.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['key'],
+        properties: {
+          key: { type: 'string', minLength: 1 },
+          ruleCode: { type: 'string' },
+          archetype: {
+            type: 'string',
+            enum: [
+              'REFERENCE_MASTER',
+              'UPSTREAM_ARRANGEMENT',
+              'ATOMIC',
+              'DOWNSTREAM_ARRANGEMENT',
+              'LEDGER',
+            ],
+          },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'key-ledger',
+      description: 'List issued keys from the append-only key_issuance_ledger.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'global' },
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ruleCode: { type: 'string' },
+          status: { type: 'string', enum: ['RESERVED', 'COMMITTED', 'VOIDED'] },
+          targetTable: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: 500 },
+        },
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
     })
 
     debugMcp('root tool registry initialized', () => ({ tools: this.getToolCount() }))

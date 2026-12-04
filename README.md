@@ -10,7 +10,7 @@
 [![Quality Gates](https://img.shields.io/badge/Build%20%2B%20Typecheck%20%2B%20Lint-Passing-brightgreen)](./docs/README.md)
 [![Test Status](https://img.shields.io/badge/pnpm%20run%20test-Passing-brightgreen)](./docs/development/TESTING.md)
 [![Documentation](https://img.shields.io/badge/Docs-Complete-blue)](./docs/README.md)
-[![Last Updated](https://img.shields.io/badge/Updated-2026--11--30-blue)](#)
+[![Last Updated](https://img.shields.io/badge/Updated-2026--12--04-blue)](#)
 
 ## ⚡ 빠른 시작
 
@@ -32,9 +32,10 @@ curl -X POST http://localhost:4141/graphql -H "Content-Type: application/json" \
 ```
 
 **접속 주소:**
-- Web Studio / 플랫폼 UI: `http://localhost:4141/studio` (`/studio.css`, `/studio.js`)
+- Web Studio / 플랫폼 UI: `http://localhost:4141/studio` (`사용자용: /studio/user` · `개발자용: /studio/dev` · `/studio.css` · `/studio.js`)
 - 메인 GraphQL 인터페이스: `http://localhost:4141/graphql`
 - AI 전역 MCP: `http://localhost:4141/mcp` (테이블 격리: `/sub/:tableId/mcp`)
+- 키 설계·발급 REST API: `http://localhost:4141/api/keys/*` (`/rules`, `/allocate`, `/reserve`, `/commit`, `/void`, `/verify`, `/ledger`, `/stats`)
 - 운영 관측 지표(admin): `http://localhost:4141/metrics`, `http://localhost:4141/api/audit-log`
 
 ### 📦 패키지 엔트리포인트 (`.js` + `.d.ts`)
@@ -62,13 +63,13 @@ pnpm run demo:all   # 5개 역할 데모 일괄 검증
 
 ## 📌 검증 스냅샷
 
-2026-11-30 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
+2026-12-04 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
 
 - `pnpm run check:static` (`check:embedded` + `check:docs` + `ci:versions` + `check:biome` + `typecheck` + `typecheck:contract` + `typecheck:benchmark` + `check:codegen` + `build` + `.d.ts` 생성) 통과
 - `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개, 전체 exports/bin/`.d.ts` 계약) 통과
 - `pnpm run check:mcp-spec` (`@modelcontextprotocol/server` 공식 스키마 기반 LTS `2025-11-25` & Modern `2026-07-28`, `memory-stats`, `/sub/:tableId/mcp` 적합성 검증) 통과
 - `pnpm run test:golden` (핵심 10대 기능군 골든 데이터셋 3-런타임 교차 검증) 통과 ([GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md))
-- `pnpm run test:lanes:audit` 및 `pnpm run test` (Vitest 5 기반 4개 레인 전체 142개 테스트 파일) 통과
+- `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 151개 테스트 파일 감사) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과
 - 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 8대 뷰 · Self-Documentation 허브(`설명서`) · 선언적 외래 키 무결성 `ColumnConfig.reference` · Schema Builder · 자동 완성 GraphQL Query Composer · Graphology Interactive/JSON · `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지 · CORS · `memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - `pnpm run projection:check` (`oa-sdk` OpenAPI 3.2 스키마 투영 계약) 통과
 - `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
@@ -97,6 +98,12 @@ BFS/Dijkstra/Tarjan SCC/PageRank 탐색, Tree/DAG 계층 구조, FTS5 + `Embeddi
 
 ### 6. 브라우저 오프라인 WASM · 단일 노드 엣지 배포
 외부 의존성 0개의 `bun-graph-db/core` · `bun-graph-db/ui` SDK로 브라우저(`sql.js` + IndexedDB 스냅샷)와 `Cloudflare Durable Objects` SQLite까지 동일 API로 실행합니다.
+
+### 7. 불변 채번 시퀀스 원장 · 4단계 워크플로우 · TypeSpec(`.tsp`) 양방향 스키마 빌드
+Tier 0–3 시퀀스 원장(ASCII `LexoRank`, `SEALED` 불변 원자 산출물, `SEQ-YYYY-NNNN` append-only 확정 원장), 5대 논리 원형 4단계 워크플로우 거버넌스(3문항 판별·5대 정방향 파생·3대 역참조 차단), 제로-의존 양방향 `TypeSpec (.tsp) ↔ EAV` 코덱(`workflow-import-tsp` / `workflow-export-tsp`, `@keyRule` 포함)을 기본 제공합니다 ([상세 가이드](docs/guides/SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md)).
+
+### 8. 키 설계 거버넌스 & 단조 키 발급 시스템
+4대 키 축 분리, 5대 논리 원형별 채번 위생 검사(`ATOMIC_POSITIONAL_KEY_POLLUTION`·`MASTER_TEMPORAL_KEY_POLLUTION` 차단), 버킷별 직렬화 단조 카운터(`key_counters`), `idempotencyKey` 재생과 2단계 예약/확정/폐기(`RESERVED`→`COMMITTED`\|`VOIDED`), Mod-36 체크 디지트, append-only 감사 원장(`key_issuance_ledger`), REST(`/api/keys/*`)·MCP(`key-*` 8종)·Studio UI(`자동 채번`)를 제공합니다 ([상세 가이드](docs/guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md)).
 
 ---
 
@@ -180,7 +187,9 @@ tests/
 - **[시각화 계약 명세 (`visualization-contract.md`)](docs/architecture/visualization-contract.md)** - `ViewDataSlice`, `IVisualizationPlugin.supports`, Graphology/GraphiForge 인코딩 및 `ViewIntent` 계약
 - **[Web Embedded · IA · AI Memory 가이드](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)** - `bun-graph-db/core`·`bun-graph-db/embedded`, IndexedDB, `google/embeddinggemma-2`, 5-신호 메모리
 - **[운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)** - 기동, 역할·테이블 권한, 마이그레이션, 하이브리드 검색, JSONL 재해 복구, 품질 게이트
-- **[실전 활용 정의 및 기능 성숙도 매트릭스](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 8대 활용 시나리오, 계층 구조(Tree/DAG) 가이드, SDL 연결 현황
+- **[실전 활용 정의 및 기능 성숙도 매트릭스](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 11대 활용 시나리오, 계층 구조(Tree/DAG) 가이드, SDL 연결 현황
+- **[불변 채번 시퀀스 원장 · 4단계 워크플로우 · TypeSpec(`.tsp`) 가이드](docs/guides/SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md)** - Tier 0–3 원장, 4단계 논리 원형 프레임워크, 양방향 `.tsp` 코덱
+- **[키 설계 가이드 & 키 발급 시스템 구성 가이드](docs/guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md)** - 4대 키 축 분리, 원형별 채번 경계, 단조 발급·예약/폐기·`@keyRule`·자동 채번
 - **[아키텍처 개요](docs/architecture/overview.md)** - 모듈형 모놀리스 계층과 운영 경계
 - **[GraphQL 필드 탐색 계약과 계층 경계](docs/architecture/graph-traversal.md)** - BFS·Dijkstra/Yen·계층 쿼리 계약
 - **[Cloudflare 단일 노드 아키텍처 검토](docs/architecture/cloudflare-single-node.md)** - Durable Object SQLite Phase 1 및 `PortableBootstrap`

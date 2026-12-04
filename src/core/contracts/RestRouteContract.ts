@@ -87,7 +87,8 @@ export function isRestReadOnlyOperation(
 		(upper === "POST" &&
 			(pathname === "/api/nodes/hybrid-search" ||
 				pathname === "/api/nodes/shortest-path" ||
-				pathname === "/api/diagrams/render-svg"))
+				pathname === "/api/diagrams/render-svg" ||
+				pathname === "/api/keys/verify"))
 	);
 }
 

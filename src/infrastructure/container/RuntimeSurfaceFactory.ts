@@ -4,8 +4,11 @@ import type { ExternalResourceAccessResolver } from '@/application/security/Acce
 import { AiMemoryService } from '@/application/services/AiMemoryService.js'
 import { GraphHierarchyService } from '@/application/services/GraphHierarchyService.js'
 import { InformationArchitectureService } from '@/application/services/InformationArchitectureService.js'
+import { KeyIssuanceService } from '@/application/services/KeyIssuanceService.js'
 import type { NodeAttributeSchemaGate } from '@/application/services/NodeAttributeSchemaGate.js'
+import { SequenceLedgerService } from '@/application/services/SequenceLedgerService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
+import { WorkflowFrameworkService } from '@/application/services/WorkflowFrameworkService.js'
 import type { CreateAttributeUseCase } from '@/application/use-cases/attributes/CreateAttribute.js'
 import type { CreateDocUseCase } from '@/application/use-cases/docs/CreateDoc.js'
 import type { CreateNodeUseCase } from '@/application/use-cases/nodes/CreateNode.js'
@@ -65,6 +68,9 @@ export interface GraphDbRuntimeSurface {
   embedNodesUseCase?: EmbedNodesUseCase
   iaService: InformationArchitectureService
   aiMemoryService: AiMemoryService
+  sequenceLedgerService: SequenceLedgerService
+  keyIssuanceService: KeyIssuanceService
+  workflowFrameworkService: WorkflowFrameworkService
   apiRouter: BunApiRouter
   mcpServer: McpHttpServer
   tableMcpMiddleware: ReturnType<typeof createTableMcpMiddleware>
@@ -242,6 +248,14 @@ export async function createGraphDbRuntimeSurface(
   }
   const iaService = new InformationArchitectureService(iaDeps)
   const aiMemoryService = new AiMemoryService(iaDeps)
+  const sequenceLedgerService = new SequenceLedgerService(iaDeps)
+  const keyIssuanceService = new KeyIssuanceService(iaDeps)
+  const workflowFrameworkService = new WorkflowFrameworkService(
+    iaDeps,
+    sequenceLedgerService,
+    undefined,
+    keyIssuanceService,
+  )
 
   const apiRouter = createBunApiRouter({
     logger,
@@ -259,6 +273,9 @@ export async function createGraphDbRuntimeSurface(
     options.inProcessFetch,
     aiMemoryService,
     iaService,
+    sequenceLedgerService,
+    workflowFrameworkService,
+    keyIssuanceService,
   )
   await mcpServer.initialize()
 
@@ -302,6 +319,9 @@ export async function createGraphDbRuntimeSurface(
     embedNodesUseCase,
     iaService,
     aiMemoryService,
+    sequenceLedgerService,
+    keyIssuanceService,
+    workflowFrameworkService,
     apiRouter,
     mcpServer,
     tableMcpMiddleware,

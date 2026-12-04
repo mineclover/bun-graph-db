@@ -6,6 +6,7 @@ import {
 	createFriendlyEmptyState,
 	createUiIcon,
 	createViewGuideBanner,
+	decodeHtmlEntities,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	DiagramRendererKind,
@@ -25,20 +26,35 @@ function sanitizeSvgElement(rawSvg: string): SVGElement | null {
 	if (rootEl?.tagName.toLowerCase() !== "svg") return null;
 
 	const cleanElement = (el: Element): void => {
+		const elTag = el.tagName.toLowerCase();
 		for (const attr of [...el.attributes]) {
 			const name = attr.name.toLowerCase();
 			const val = attr.value.trim().toLowerCase();
-			if (
-				name.startsWith("on") ||
-				((name === "href" || name === "xlink:href") &&
-					val.startsWith("javascript:"))
-			) {
+			if (name.startsWith("on")) {
 				el.removeAttribute(attr.name);
+				continue;
+			}
+			if (name === "href" || name === "xlink:href") {
+				if (
+					val.startsWith("javascript:") ||
+					val.startsWith("data:") ||
+					(elTag === "use" &&
+						(val.startsWith("http:") || val.startsWith("https:") || val.startsWith("//")))
+				) {
+					el.removeAttribute(attr.name);
+				}
 			}
 		}
 		for (const child of [...el.children]) {
 			const tag = child.tagName.toLowerCase();
-			if (tag === "script" || tag === "foreignobject") {
+			if (
+				tag === "script" ||
+				tag === "foreignobject" ||
+				tag === "animate" ||
+				tag === "set" ||
+				tag === "animatetransform" ||
+				tag === "animatemotion"
+			) {
 				child.remove();
 			} else {
 				cleanElement(child);
@@ -58,16 +74,63 @@ function sanitizeSvgElement(rawSvg: string): SVGElement | null {
  * @doc [[SchemaFkGraphologySpec#REQ-GRAPH-001]]
  * @responsibility Built-in SVG, Graphology Interactive 카드, GraphiForge SVG 3중 렌더러 그래프/ERD 뷰
  */
+function extractSvgIntrinsicWidth(svgEl: SVGElement): number {
+	const viewBox = svgEl.getAttribute?.("viewBox");
+	if (viewBox) {
+		const parts = viewBox.trim().split(/[\s,]+/);
+		if (parts.length === 4) {
+			const w = Number(parts[2]);
+			if (Number.isFinite(w) && w > 0) return w;
+		}
+	}
+	const rawWidth = svgEl.getAttribute?.("width") ?? "";
+	const match = rawWidth.match(/^([0-9.]+)/);
+	if (match?.[1]) {
+		const val = Number(match[1]);
+		if (Number.isFinite(val) && val > 0) {
+			return rawWidth.includes("pt") ? Math.round(val * 1.333) : val;
+		}
+	}
+	return 960;
+}
+
 export function createGraphViewPlugin(): IVisualizationPlugin {
 	let root: HTMLElement | null = null;
 	let emit: (intent: ViewIntent) => void = () => {};
 	let zoom = 1;
+	let graphiForgeFitMode: "fit" | "actual" = "fit";
 	let selectedTypes: Set<string> | null = null;
 	let selectedGraphologyKey: string | null = null;
+	let lastTableIdentifier: string | null = null;
+	let lastDiagramMode: DiagramViewMode | null = null;
+	let activeDragCleanup: (() => void) | null = null;
+	let lightboxDialog: HTMLDialogElement | null = null;
 	const dragOffsets = new Map<string, { dx: number; dy: number }>();
 
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
+		activeDragCleanup?.();
+		activeDragCleanup = null;
+
+		const nextTableIdentifier = slice.table?.identifier ?? null;
+		const nextDiagramMode = slice.diagram?.mode ?? "graph";
+		if (
+			(lastTableIdentifier !== null &&
+				lastTableIdentifier !== nextTableIdentifier) ||
+			(lastDiagramMode !== null && lastDiagramMode !== nextDiagramMode)
+		) {
+			dragOffsets.clear();
+			selectedGraphologyKey = null;
+		}
+		lastTableIdentifier = nextTableIdentifier;
+		lastDiagramMode = nextDiagramMode;
+		if (slice.graphRelationTypes) {
+			selectedTypes =
+				slice.graphRelationTypes.length > 0
+					? new Set(slice.graphRelationTypes)
+					: null;
+		}
+
 		root.replaceChildren();
 
 		const graph = slice.graph;
@@ -75,28 +138,31 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 		const activeMode = diagram?.mode ?? "graph";
 		const activeRenderer = diagram?.renderer ?? "builtin";
 		const hasGraphNodes = Boolean(graph && graph.nodes.length > 0);
+		const isUserMode = (slice.uiAudience ?? "developer") === "user";
 
-		root.append(
-			createViewGuideBanner({
-				icon: "graph",
-				title: "관계 지도 — 표와 데이터가 어떻게 연결되어 있는지 한눈에 보세요",
-				description:
-					activeMode === "erd"
-						? "전체 표(테이블)들이 외래 키(FK)와 관계선으로 어떻게 이어져 있는지 보여줍니다. 카드를 드래그해 배치하고, 클릭하면 연결된 표가 강조됩니다."
-						: `'${slice.table?.identifier ?? "선택한 표"}' 안의 데이터들이 서로 어떻게 연결되어 있는지 보여줍니다. 노드를 누르면 자세한 내용을 볼 수 있어요.`,
-				actionLabel:
-					activeMode === "erd" ? "현재 표 연결만 보기" : "전체 표 연결 지도 보기",
-				onAction: () => {
-					emit({
-						type: "configure-diagram",
-						mode: activeMode === "erd" ? "graph" : "erd",
-						renderer: activeMode === "erd" ? activeRenderer : "graphology",
-					});
-				},
-			}),
-		);
+		if (!isUserMode || (!hasGraphNodes && activeMode !== "erd")) {
+			root.append(
+				createViewGuideBanner({
+					icon: "graph",
+					title: "관계 지도 — 표와 데이터가 어떻게 연결되어 있는지 한눈에 보세요",
+					description:
+						activeMode === "erd"
+							? "전체 표(테이블)들이 외래 키(FK)와 관계선으로 어떻게 이어져 있는지 보여줍니다. 카드를 드래그해 배치하고, 클릭하면 연결된 표가 강조됩니다."
+							: `'${slice.table?.identifier ?? "선택한 표"}' 안의 데이터들이 서로 어떻게 연결되어 있는지 보여줍니다. 노드를 누르면 자세한 내용을 볼 수 있어요.`,
+					actionLabel:
+						activeMode === "erd" ? "현재 표 연결만 보기" : "전체 표 연결 지도 보기",
+					onAction: () => {
+						emit({
+							type: "configure-diagram",
+							mode: activeMode === "erd" ? "graph" : "erd",
+							renderer: activeMode === "erd" ? activeRenderer : "graphology",
+						});
+					},
+				}),
+			);
+		}
 
-		if (!hasGraphNodes && activeMode !== "erd") {
+		if (!hasGraphNodes && activeMode !== "erd" && activeRenderer !== "graphiforge") {
 			root.append(
 				createFriendlyEmptyState({
 					title: "아직 연결된 데이터가 없습니다",
@@ -183,8 +249,8 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 		rendererSelect.setAttribute("aria-label", "Diagram renderer");
 		for (const opt of [
 			{ value: "builtin", label: "기본 그래프 (Built-in)" },
-			{ value: "graphology", label: "움직이는 카드 지도 (Graphology)" },
-			{ value: "graphiforge", label: "발표용 깔끔한 도표 (GraphiForge)" },
+			{ value: "graphology", label: "카드 지도 (Graphology)" },
+			{ value: "graphiforge", label: "도표 미리보기 (GraphiForge)" },
 		]) {
 			const el = document.createElement("option");
 			el.value = opt.value;
@@ -209,28 +275,36 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 			emit({ type: "export-diagram-graphology" });
 		});
 
-		diagramControls.append(modeSelect, rendererSelect, exportGraphologyBtn);
-
-		// Progressive disclosure: show GraphiForge styling controls only when GraphiForge renderer is active
-		if (activeRenderer === "graphiforge") {
-			const themeSelect = document.createElement("select");
-			themeSelect.className = "graph-select";
-			themeSelect.setAttribute("aria-label", "Diagram theme");
-			const themes = diagram?.capabilities.themes ?? GRAPHIFORGE_THEME_PRESETS;
-			for (const preset of themes) {
-				const el = document.createElement("option");
-				el.value = preset.id;
-				el.textContent = preset.name;
-				el.selected = (diagram?.theme ?? "cloud-light") === preset.id;
-				themeSelect.append(el);
-			}
-			themeSelect.addEventListener("change", () => {
-				emit({
-					type: "configure-diagram",
-					renderer: "graphiforge",
-					theme: themeSelect.value,
-				});
+		const themeSelect = document.createElement("select");
+		themeSelect.className = "graph-select";
+		themeSelect.setAttribute("aria-label", "Diagram theme");
+		const themes = diagram?.capabilities.themes ?? GRAPHIFORGE_THEME_PRESETS;
+		for (const preset of themes) {
+			const el = document.createElement("option");
+			el.value = preset.id;
+			el.textContent = preset.name;
+			el.selected = (diagram?.theme ?? "cloud-light") === preset.id;
+			themeSelect.append(el);
+		}
+		themeSelect.addEventListener("change", () => {
+			emit({
+				type: "configure-diagram",
+				renderer: "graphiforge",
+				theme: themeSelect.value,
 			});
+		});
+
+		if (isUserMode) {
+			diagramControls.append(modeSelect, rendererSelect);
+			if (activeRenderer === "graphiforge") {
+				diagramControls.append(themeSelect);
+			}
+		} else {
+			diagramControls.append(modeSelect, rendererSelect, exportGraphologyBtn);
+		}
+
+		// Progressive disclosure: show advanced GraphiForge styling controls in developer mode
+		if (!isUserMode && activeRenderer === "graphiforge") {
 
 			const routingSelect = document.createElement("select");
 			routingSelect.className = "graph-select";
@@ -337,7 +411,7 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 		}
 		root.append(toolbar);
 
-		if (diagram) {
+		if (!isUserMode && diagram) {
 			const statusBar = document.createElement("div");
 			statusBar.className = `graph-diagram-status${diagram.error ? " is-error" : ""}`;
 			if (diagram.loading) {
@@ -744,7 +818,9 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 					lbl.setAttribute("x", "0");
 					lbl.setAttribute("y", String(r + 14));
 					lbl.setAttribute("text-anchor", "middle");
-					const rawLabel = String(node.attributes.label ?? node.key);
+					const rawLabel = decodeHtmlEntities(
+						String(node.attributes.label ?? node.key),
+					);
 					lbl.textContent =
 						rawLabel.length > 22 ? `${rawLabel.slice(0, 19)}...` : rawLabel;
 					nodeG.append(circle, lbl);
@@ -776,9 +852,18 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 						nodeG.setAttribute("transform", `translate(${nx}, ${ny})`);
 						redrawEdges();
 					};
+					const cleanupDrag = (): void => {
+						if (typeof window !== "undefined") {
+							window.removeEventListener("pointermove", onMove);
+							window.removeEventListener("pointerup", onUp);
+							window.removeEventListener("pointercancel", onCancel);
+						}
+						if (activeDragCleanup === cleanupDrag) {
+							activeDragCleanup = null;
+						}
+					};
 					const onUp = (): void => {
-						window.removeEventListener("pointermove", onMove);
-						window.removeEventListener("pointerup", onUp);
+						cleanupDrag();
 						if (!dragged) {
 							selectedGraphologyKey =
 								selectedGraphologyKey === node.key ? null : node.key;
@@ -789,8 +874,16 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 							}
 						}
 					};
-					window.addEventListener("pointermove", onMove);
-					window.addEventListener("pointerup", onUp);
+					const onCancel = (): void => {
+						cleanupDrag();
+					};
+					activeDragCleanup?.();
+					activeDragCleanup = cleanupDrag;
+					if (typeof window !== "undefined") {
+						window.addEventListener("pointermove", onMove);
+						window.addEventListener("pointerup", onUp);
+						window.addEventListener("pointercancel", onCancel);
+					}
 				});
 
 				nodesGroup.append(nodeG);
@@ -800,24 +893,263 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 			wrap.append(svg);
 			root.append(wrap);
 			renderedSpecial = true;
-		} else if (diagram?.renderer === "graphiforge" && diagram.svg) {
-			const sanitizedSvg = sanitizeSvgElement(diagram.svg);
-			if (sanitizedSvg) {
-				const styledWrap = document.createElement("div");
-				styledWrap.className = "graph-canvas-wrap graph-rendered-svg";
-				if (zoom !== 1) {
-					sanitizedSvg.style.transform = `scale(${zoom})`;
-					sanitizedSvg.style.transformOrigin = "top center";
-				}
-				styledWrap.append(sanitizedSvg);
-				root.append(styledWrap);
+		} else if (diagram?.renderer === "graphiforge") {
+			if (diagram.loading && !diagram.svg) {
+				const stateCard = document.createElement("div");
+				stateCard.className = "graphiforge-state-card";
+				const titleEl = document.createElement("strong");
+				titleEl.textContent = "GraphiForge 도표를 생성하는 중입니다...";
+				const subEl = document.createElement("span");
+				subEl.className = "muted";
+				subEl.textContent = `모드: ${diagram.mode.toUpperCase()} · 테마: ${diagram.theme} · 라우팅: ${diagram.routing}`;
+				stateCard.append(titleEl, subEl);
+				root.append(stateCard);
 				renderedSpecial = true;
-			} else {
-				const parseErr = document.createElement("div");
-				parseErr.className = "graph-diagram-status is-error";
-				parseErr.textContent =
-					"Received invalid or unsafe SVG markup from diagram renderer; falling back to built-in view.";
-				root.append(parseErr);
+			} else if (!diagram.svg && (diagram.error || !diagram.capabilities.available)) {
+				const errCard = document.createElement("div");
+				errCard.className = "graphiforge-state-card is-error";
+				const titleEl = document.createElement("strong");
+				titleEl.textContent = "GraphiForge 도표를 생성할 수 없습니다";
+				const descEl = document.createElement("span");
+				descEl.textContent =
+					diagram.error ||
+					diagram.capabilities.reason ||
+					"GraphiForge 렌더러를 사용할 수 없습니다.";
+				const actions = document.createElement("div");
+				actions.className = "chip-list";
+				const retryBtn = document.createElement("button");
+				retryBtn.type = "button";
+				retryBtn.className = "primary";
+				retryBtn.textContent = "다시 시도";
+				retryBtn.addEventListener("click", () => {
+					emit({ type: "configure-diagram", renderer: "graphiforge" });
+				});
+				const fallbackBtn = document.createElement("button");
+				fallbackBtn.type = "button";
+				fallbackBtn.textContent = "카드 지도(Graphology)로 보기";
+				fallbackBtn.addEventListener("click", () => {
+					emit({ type: "configure-diagram", renderer: "graphology" });
+				});
+				actions.append(retryBtn, fallbackBtn);
+				errCard.append(titleEl, descEl, actions);
+				root.append(errCard);
+				renderedSpecial = true;
+			} else if (diagram.svg) {
+				const viewer = document.createElement("div");
+				viewer.className = "graphiforge-viewer";
+
+				const bar = document.createElement("div");
+				bar.className = "graphiforge-viewer__bar";
+
+				const meta = document.createElement("div");
+				meta.className = "graphiforge-viewer__meta";
+				const gfBadge = document.createElement("span");
+				gfBadge.className = "badge badge--accent";
+				gfBadge.textContent = "GraphiForge SVG";
+				const themeBadge = document.createElement("span");
+				themeBadge.className = "badge";
+				themeBadge.textContent = diagram.renderedTheme ?? diagram.theme;
+				const modeBadge = document.createElement("span");
+				modeBadge.className = "badge";
+				modeBadge.textContent = (diagram.renderedMode ?? diagram.mode).toUpperCase();
+				meta.append(gfBadge, themeBadge, modeBadge);
+				if (diagram.elapsedMs !== undefined) {
+					const timingBadge = document.createElement("span");
+					timingBadge.className = "badge badge--muted mono";
+					timingBadge.textContent = `${diagram.elapsedMs}ms`;
+					meta.append(timingBadge);
+				}
+				if (diagram.loading) {
+					const loadingBadge = document.createElement("span");
+					loadingBadge.className = "badge badge--warn";
+					loadingBadge.textContent = "갱신 중...";
+					meta.append(loadingBadge);
+				}
+
+				const actions = document.createElement("div");
+				actions.className = "graphiforge-viewer__actions";
+				const zoomReadout = document.createElement("span");
+				zoomReadout.className = "badge badge--muted mono";
+				zoomReadout.textContent = `${Math.round(zoom * 100)}%`;
+
+				const fitBtn = document.createElement("button");
+				fitBtn.type = "button";
+				fitBtn.textContent =
+					graphiForgeFitMode === "fit" ? "100% 원본 크기" : "화면에 맞추기";
+				fitBtn.addEventListener("click", () => {
+					graphiForgeFitMode =
+						graphiForgeFitMode === "fit" ? "actual" : "fit";
+					render(slice);
+				});
+
+				const openLightboxBtn = document.createElement("button");
+				openLightboxBtn.type = "button";
+				openLightboxBtn.className = "primary";
+				openLightboxBtn.textContent = "크게 보기";
+
+				const openTabBtn = document.createElement("button");
+				openTabBtn.type = "button";
+				openTabBtn.textContent = "새 탭 열기";
+				openTabBtn.addEventListener("click", () => {
+					if (
+						typeof URL === "undefined" ||
+						typeof URL.createObjectURL !== "function" ||
+						!diagram.svg
+					) {
+						return;
+					}
+					const blob = new Blob([diagram.svg], {
+						type: "image/svg+xml;charset=utf-8",
+					});
+					const blobUrl = URL.createObjectURL(blob);
+					if (typeof window !== "undefined" && typeof window.open === "function") {
+						window.open(blobUrl, "_blank", "noopener,noreferrer");
+					}
+					setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+				});
+
+				const saveSvgBtn = document.createElement("button");
+				saveSvgBtn.type = "button";
+				saveSvgBtn.append(
+					createUiIcon("download") as unknown as Node,
+					"SVG 저장",
+				);
+				saveSvgBtn.addEventListener("click", () => {
+					emit({ type: "export-diagram-svg" });
+				});
+
+				const rerenderBtn = document.createElement("button");
+				rerenderBtn.type = "button";
+				rerenderBtn.textContent = "다시 생성";
+				rerenderBtn.addEventListener("click", () => {
+					emit({ type: "configure-diagram", renderer: "graphiforge" });
+				});
+
+				actions.append(
+					zoomReadout,
+					fitBtn,
+					openLightboxBtn,
+					openTabBtn,
+					saveSvgBtn,
+					rerenderBtn,
+				);
+				bar.append(meta, actions);
+				viewer.append(bar);
+
+				const stage = document.createElement("div");
+				stage.className = `graph-canvas-wrap graphiforge-viewer__stage ${
+					graphiForgeFitMode === "fit" ? "is-fit" : "is-actual"
+				}`;
+
+				const sanitizedSvg = sanitizeSvgElement(diagram.svg);
+				if (sanitizedSvg) {
+					const intrinsicW = extractSvgIntrinsicWidth(sanitizedSvg);
+					sanitizedSvg.style.inlineSize =
+						graphiForgeFitMode === "fit"
+							? `${Math.round(zoom * 100)}%`
+							: `${Math.round(intrinsicW * zoom)}px`;
+					stage.append(sanitizedSvg);
+
+					openLightboxBtn.addEventListener("click", () => {
+						lightboxDialog?.remove?.();
+						const dlg = document.createElement(
+							"dialog",
+						) as HTMLDialogElement;
+						dlg.className = "platform-dialog graphiforge-lightbox";
+						const dlgHead = document.createElement("div");
+						dlgHead.className = "inspector-header";
+						const dlgTitle = document.createElement("h2");
+						dlgTitle.textContent = `GraphiForge 도표 (${(diagram.renderedMode ?? diagram.mode).toUpperCase()} · ${diagram.renderedTheme ?? diagram.theme})`;
+						const dlgBtns = document.createElement("div");
+						dlgBtns.className = "chip-list";
+						const dlgSave = document.createElement("button");
+						dlgSave.type = "button";
+						dlgSave.textContent = "SVG 저장";
+						dlgSave.addEventListener("click", () =>
+							emit({ type: "export-diagram-svg" }),
+						);
+						const dlgClose = document.createElement("button");
+						dlgClose.type = "button";
+						dlgClose.className = "primary";
+						dlgClose.textContent = "닫기";
+						const closeDlg = (): void => {
+							if (typeof dlg.close === "function") dlg.close();
+							else dlg.removeAttribute("open");
+							dlg.remove?.();
+							if (lightboxDialog === dlg) lightboxDialog = null;
+						};
+						dlgClose.addEventListener("click", closeDlg);
+						dlgBtns.append(dlgSave, dlgClose);
+						dlgHead.append(dlgTitle, dlgBtns);
+
+						const dlgStage = document.createElement("div");
+						dlgStage.className = "graphiforge-lightbox__stage";
+						const clonedSvg = sanitizeSvgElement(diagram.svg ?? "");
+						if (clonedSvg) {
+							clonedSvg.style.inlineSize = "100%";
+							dlgStage.append(clonedSvg);
+						}
+						dlg.append(dlgHead, dlgStage);
+						root?.append(dlg);
+						lightboxDialog = dlg;
+						if (typeof dlg.showModal === "function") {
+							dlg.showModal();
+						} else {
+							dlg.setAttribute("open", "true");
+						}
+					});
+
+					stage.addEventListener("mousedown", (startEv) => {
+						const startX = startEv.clientX;
+						const startY = startEv.clientY;
+						const startLeft = stage.scrollLeft;
+						const startTop = stage.scrollTop;
+						stage.classList.add("is-dragging");
+						const onMove = (mv: MouseEvent): void => {
+							stage.scrollLeft = startLeft - (mv.clientX - startX);
+							stage.scrollTop = startTop - (mv.clientY - startY);
+						};
+						const cleanup = (): void => {
+							stage.classList.remove("is-dragging");
+							if (typeof window !== "undefined") {
+								window.removeEventListener("mousemove", onMove);
+								window.removeEventListener("mouseup", cleanup);
+							}
+							if (activeDragCleanup === cleanup) {
+								activeDragCleanup = null;
+							}
+						};
+						activeDragCleanup?.();
+						activeDragCleanup = cleanup;
+						if (typeof window !== "undefined") {
+							window.addEventListener("mousemove", onMove);
+							window.addEventListener("mouseup", cleanup);
+						}
+					});
+				} else {
+					const fallbackMsg = document.createElement("p");
+					fallbackMsg.className = "muted";
+					fallbackMsg.textContent =
+						"SVG 미리보기를 표시할 수 있는 브라우저 파서가 준비되지 않았습니다 ('SVG 저장'으로 다운로드 가능).";
+					stage.append(fallbackMsg);
+				}
+
+				viewer.append(stage);
+
+				if (!isUserMode && diagram.dot) {
+					const dotDetails = document.createElement("details");
+					dotDetails.className = "dev-drawer";
+					const dotSummary = document.createElement("summary");
+					dotSummary.textContent = "GraphiForge 입력 DOT 소스 보기";
+					const dotPre = document.createElement("pre");
+					dotPre.className = "raw-json";
+					dotPre.textContent = diagram.dot;
+					dotDetails.append(dotSummary, dotPre);
+					viewer.append(dotDetails);
+				}
+
+				root.append(viewer);
+				renderedSpecial = true;
 			}
 		}
 
@@ -919,15 +1251,15 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 				label.setAttribute("x", String(pt.x));
 				label.setAttribute("y", String(pt.y + r + 14));
 				label.setAttribute("text-anchor", "middle");
+				const cleanLabel = decodeHtmlEntities(node.label);
 				const shortLabel =
-					node.label.length > 22 ? `${node.label.slice(0, 19)}...` : node.label;
+					cleanLabel.length > 22 ? `${cleanLabel.slice(0, 19)}...` : cleanLabel;
 				label.textContent = shortLabel;
 
 				const tooltip = document.createElementNS(SVG_NS, "title");
-				tooltip.textContent = `${node.label} (#${node.id}) · PR ${node.pageRank.toFixed(3)} · SCC #${node.sccClusterId} · degree ${node.degree}`;
+				tooltip.textContent = `${cleanLabel} (#${node.id}) · PR ${node.pageRank.toFixed(3)} · SCC #${node.sccClusterId} · degree ${node.degree}`;
 
 				const triggerSelect = (): void => {
-					emit({ type: "focus-graph-node", nodeId: node.id });
 					emit({ type: "open-detail", nodeId: node.id });
 				};
 				g.addEventListener("click", triggerSelect);
@@ -996,9 +1328,16 @@ export function createGraphViewPlugin(): IVisualizationPlugin {
 			render(slice);
 		},
 		destroy() {
+			activeDragCleanup?.();
+			activeDragCleanup = null;
+			lightboxDialog?.remove?.();
+			lightboxDialog = null;
 			zoom = 1;
+			graphiForgeFitMode = "fit";
 			selectedTypes = null;
 			selectedGraphologyKey = null;
+			lastTableIdentifier = null;
+			lastDiagramMode = null;
 			dragOffsets.clear();
 			root?.replaceChildren();
 			root = null;

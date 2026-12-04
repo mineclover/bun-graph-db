@@ -1,6 +1,7 @@
 import { CreateAttributeTypeUseCase } from '@/application/use-cases/attribute-types/CreateAttributeType.js'
 import { CreateAttributeUseCase } from '@/application/use-cases/attributes/CreateAttribute.js'
 import { ActivateDocUseCase } from '@/application/use-cases/docs/ActivateDoc.js'
+import { EavGovernanceGuard } from '@/application/services/EavGovernanceGuard.js'
 import { ForeignKeyIntegrityService } from '@/application/services/ForeignKeyIntegrityService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
 import { CreateDocUseCase } from '@/application/use-cases/docs/CreateDoc.js'
@@ -409,6 +410,13 @@ export function registerUseCaseModule(container: DIContainer): void {
         nodeRelationRepository,
         relationTypeRepository,
       })
+      const governanceGuard = new EavGovernanceGuard({
+        tableRepository,
+        attributeRepository,
+        nodeRepository,
+        nodeAttributeRepository,
+        nodeRelationRepository,
+      })
       return new UpdateNodeUseCase(
         nodeRepository,
         nodeAttributeRepository,
@@ -418,6 +426,7 @@ export function registerUseCaseModule(container: DIContainer): void {
         projectionService,
         nodeMutationRepository,
         foreignKeyService,
+        governanceGuard,
       )
     },
     [
@@ -452,12 +461,26 @@ export function registerUseCaseModule(container: DIContainer): void {
         c,
         RepositoryTokens.TABLE_REPOSITORY,
       )
+      const attributeRepository = await resolveAs<
+        ConstructorParameters<typeof EavGovernanceGuard>[0]['attributeRepository']
+      >(c, RepositoryTokens.ATTRIBUTE_REPOSITORY)
+      const nodeAttributeRepository = await resolveAs<
+        ConstructorParameters<typeof EavGovernanceGuard>[0]['nodeAttributeRepository']
+      >(c, RepositoryTokens.NODE_ATTRIBUTE_REPOSITORY)
+      const governanceGuard = new EavGovernanceGuard({
+        tableRepository,
+        attributeRepository,
+        nodeRepository,
+        nodeAttributeRepository,
+        nodeRelationRepository,
+      })
       return new CreateRelationUseCase(
         nodeRelationRepository,
         relationTypeRepository,
         nodeRepository,
         tableRepository,
         simpleLogger,
+        governanceGuard,
       )
     },
     [
@@ -465,6 +488,8 @@ export function registerUseCaseModule(container: DIContainer): void {
       RepositoryTokens.RELATION_TYPE_REPOSITORY,
       RepositoryTokens.NODE_REPOSITORY,
       RepositoryTokens.TABLE_REPOSITORY,
+      RepositoryTokens.ATTRIBUTE_REPOSITORY,
+      RepositoryTokens.NODE_ATTRIBUTE_REPOSITORY,
     ],
   )
 

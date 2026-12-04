@@ -1,5 +1,9 @@
 import { validateOpenApiProjection } from "@oa-sdk/openapi-projection-contract";
 import {
+	directMcpResponse,
+	executeMcpServiceTool,
+} from "./aspects/McpToolExecutionAspect.js";
+import {
 	getPresetBlueprint,
 	type PresetBlueprintName,
 } from "../../application/blueprints/PresetBlueprints.js";
@@ -24,6 +28,40 @@ import type {
 	McpToolRegistry,
 } from "../../application/services/McpToolRegistry.ts";
 import type { RestApiClient } from "../../application/services/RestApiClient.js";
+import type { SequenceLedgerService } from "../../application/services/SequenceLedgerService.js";
+import type {
+	AttachToSlotInput,
+	CommitSnapshotInput,
+	CreateArtifactInput,
+	CreateArtifactRevisionInput,
+	CreateWorkspaceInput,
+	DefineArtifactTypeInput,
+	InsertSlotInput,
+	MoveSlotInput,
+	RestoreSnapshotToWorkspaceInput,
+} from "../../application/services/SequenceLedgerTypes.js";
+import type { KeyIssuanceService } from "../../application/services/KeyIssuanceService.js";
+import type {
+	AllocateKeyInput,
+	CommitKeyReservationInput,
+	ListKeyIssuancesFilter,
+	RegisterKeyRuleInput,
+	ReserveKeyInput,
+	VerifyKeyInput,
+	VoidKeyInput,
+} from "../../application/services/KeyIssuanceTypes.js";
+import type { WorkflowFrameworkService } from "../../application/services/WorkflowFrameworkService.js";
+import type {
+	AddPlanItemInput,
+	CreateReferenceMasterInput,
+	CreateUpstreamPlanInput,
+	MaterializePlanItemInput,
+	ReorderPlanItemInput,
+} from "../../application/services/WorkflowFrameworkTypes.js";
+import type {
+	TriageDeliverableInput,
+	WorkflowArchetypeSpecInput,
+} from "../../domain/services/WorkflowArchetypeGrammar.js";
 import { toRootMcpToolOpenApiProjectionResult } from "../../core/schema/RootMcpToolOpenApiProjection.js";
 import type { ColumnConfig } from "../../domain/value-objects/ColumnConfig.js";
 import type { GraphQLOperationExecutor } from "../../models/GraphQLOperation.ts";
@@ -145,6 +183,9 @@ export interface McpRootToolHost {
 	readonly restApiClient: RestApiClient;
 	readonly aiMemoryService?: AiMemoryService;
 	readonly iaService?: InformationArchitectureService;
+	readonly sequenceLedgerService?: SequenceLedgerService;
+	readonly workflowFrameworkService?: WorkflowFrameworkService;
+	readonly keyIssuanceService?: KeyIssuanceService;
 	createErrorMcpResponse(
 		id: string | number | undefined | null,
 		code: number,
@@ -247,6 +288,45 @@ export async function handleRootCustomTool(
 			case "diagram-export-dot":
 			case "diagram-export-graphology":
 				return await handleIaTool(host, id, toolName, args);
+
+			case "sequence-ensure-schema":
+			case "sequence-define-type":
+			case "sequence-create-artifact":
+			case "sequence-seal-artifact":
+			case "sequence-create-revision":
+			case "sequence-create-workspace":
+			case "sequence-insert-slot":
+			case "sequence-move-slot":
+			case "sequence-attach-slot":
+			case "sequence-resolve-timeline":
+			case "sequence-commit-snapshot":
+			case "sequence-diff-boundaries":
+			case "sequence-restore-snapshot":
+				return await handleSequenceLedgerTool(host, id, toolName, args);
+
+			case "workflow-triage-deliverable":
+			case "workflow-apply-template":
+			case "workflow-validate-design":
+			case "workflow-register-spec":
+			case "workflow-create-master":
+			case "workflow-approve-master":
+			case "workflow-create-plan":
+			case "workflow-add-plan-item":
+			case "workflow-reorder-plan-item":
+			case "workflow-materialize-item":
+			case "workflow-import-tsp":
+			case "workflow-export-tsp":
+				return await handleWorkflowFrameworkTool(host, id, toolName, args);
+
+			case "key-register-rule":
+			case "key-list-rules":
+			case "key-allocate":
+			case "key-reserve":
+			case "key-commit":
+			case "key-void":
+			case "key-verify":
+			case "key-ledger":
+				return await handleKeyIssuanceTool(host, id, toolName, args);
 
 			default:
 				return host.createErrorMcpResponse(
@@ -737,6 +817,255 @@ async function callRestBackedCustomTool(
 	};
 }
 
+async function handleWorkflowFrameworkTool(
+	host: McpRootToolHost,
+	id: string | number | undefined,
+	toolName:
+		| "workflow-triage-deliverable"
+		| "workflow-apply-template"
+		| "workflow-validate-design"
+		| "workflow-register-spec"
+		| "workflow-create-master"
+		| "workflow-approve-master"
+		| "workflow-create-plan"
+		| "workflow-add-plan-item"
+		| "workflow-reorder-plan-item"
+		| "workflow-materialize-item"
+		| "workflow-import-tsp"
+		| "workflow-export-tsp",
+	args: McpCustomToolArgs,
+): Promise<McpToolResponse> {
+	return executeMcpServiceTool({
+		id,
+		toolName,
+		serviceName: "WorkflowFrameworkService",
+		service: host.workflowFrameworkService,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (svc) => {
+			switch (toolName) {
+				case "workflow-triage-deliverable":
+					return svc.triageDeliverable(
+						args as unknown as TriageDeliverableInput,
+					);
+				case "workflow-apply-template":
+					return await svc.applyDomainTemplate(
+						String(args.profile ?? "video-production") as
+							| "video-production"
+							| "erp-procurement",
+					);
+				case "workflow-validate-design":
+					return await svc.validateWorkflowDesign(
+						typeof args.domainProfile === "string"
+							? args.domainProfile
+							: undefined,
+					);
+				case "workflow-register-spec":
+					return await svc.registerArchetypeSpec(
+						args as unknown as WorkflowArchetypeSpecInput,
+					);
+				case "workflow-create-master":
+					return await svc.createReferenceMaster(
+						args as unknown as CreateReferenceMasterInput,
+					);
+				case "workflow-approve-master":
+					return await svc.approveReferenceMaster(
+						String(args.masterIdOrCode ?? ""),
+					);
+				case "workflow-create-plan":
+					return await svc.createUpstreamPlan(
+						args as unknown as CreateUpstreamPlanInput,
+					);
+				case "workflow-add-plan-item":
+					return await svc.addPlanItem(args as unknown as AddPlanItemInput);
+				case "workflow-reorder-plan-item":
+					return await svc.reorderPlanItem(
+						args as unknown as ReorderPlanItemInput,
+					);
+				case "workflow-materialize-item":
+					return await svc.materializePlanItem(
+						args as unknown as MaterializePlanItemInput,
+					);
+				case "workflow-import-tsp":
+					return await svc.importTypeSpec(String(args.tspSource ?? ""), {
+						dryRun:
+							typeof args.dryRun === "boolean" ? args.dryRun : undefined,
+						overwriteExisting:
+							typeof args.overwriteExisting === "boolean"
+								? args.overwriteExisting
+								: undefined,
+						applyBlueprint:
+							typeof args.applyBlueprint === "boolean"
+								? args.applyBlueprint
+								: undefined,
+						validateDesign:
+							typeof args.validateDesign === "boolean"
+								? args.validateDesign
+								: undefined,
+					});
+				case "workflow-export-tsp":
+					return await svc.exportTypeSpec({
+						namespace:
+							typeof args.namespace === "string"
+								? args.namespace
+								: undefined,
+						domainProfile:
+							typeof args.domainProfile === "string"
+								? args.domainProfile
+								: undefined,
+						includeEavTables:
+							typeof args.includeEavTables === "boolean"
+								? args.includeEavTables
+								: undefined,
+						includeSystemTables:
+							typeof args.includeSystemTables === "boolean"
+								? args.includeSystemTables
+								: undefined,
+						tableIdentifiers: Array.isArray(args.tableIdentifiers)
+							? args.tableIdentifiers.map((v) => String(v))
+							: undefined,
+						headerDoc:
+							typeof args.headerDoc === "string"
+								? args.headerDoc
+								: undefined,
+					});
+			}
+		},
+	});
+}
+
+async function handleKeyIssuanceTool(
+	host: McpRootToolHost,
+	id: string | number | undefined,
+	toolName:
+		| "key-register-rule"
+		| "key-list-rules"
+		| "key-allocate"
+		| "key-reserve"
+		| "key-commit"
+		| "key-void"
+		| "key-verify"
+		| "key-ledger",
+	args: McpCustomToolArgs,
+): Promise<McpToolResponse> {
+	return executeMcpServiceTool({
+		id,
+		toolName,
+		serviceName: "KeyIssuanceService",
+		service: host.keyIssuanceService,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (svc) => {
+			switch (toolName) {
+				case "key-register-rule":
+					return await svc.registerRule(
+						args as unknown as RegisterKeyRuleInput,
+					);
+				case "key-list-rules":
+					return await svc.listRules({
+						...(typeof args.archetype === "string"
+							? { archetype: args.archetype as RegisterKeyRuleInput["archetype"] }
+							: {}),
+						...(typeof args.targetTable === "string"
+							? { targetTable: args.targetTable }
+							: {}),
+					});
+				case "key-allocate":
+					return await svc.allocateKey(args as unknown as AllocateKeyInput);
+				case "key-reserve":
+					return await svc.reserveKey(args as unknown as ReserveKeyInput);
+				case "key-commit":
+					return await svc.commitReservation(
+						args as unknown as CommitKeyReservationInput,
+					);
+				case "key-void":
+					return await svc.voidKey(args as unknown as VoidKeyInput);
+				case "key-verify":
+					return await svc.verifyKey(args as unknown as VerifyKeyInput);
+				case "key-ledger":
+					return await svc.listIssuances(
+						args as unknown as ListKeyIssuancesFilter,
+					);
+			}
+		},
+	});
+}
+
+async function handleSequenceLedgerTool(
+	host: McpRootToolHost,
+	id: string | number | undefined,
+	toolName:
+		| "sequence-ensure-schema"
+		| "sequence-define-type"
+		| "sequence-create-artifact"
+		| "sequence-seal-artifact"
+		| "sequence-create-revision"
+		| "sequence-create-workspace"
+		| "sequence-insert-slot"
+		| "sequence-move-slot"
+		| "sequence-attach-slot"
+		| "sequence-resolve-timeline"
+		| "sequence-commit-snapshot"
+		| "sequence-diff-boundaries"
+		| "sequence-restore-snapshot",
+	args: McpCustomToolArgs,
+): Promise<McpToolResponse> {
+	return executeMcpServiceTool({
+		id,
+		toolName,
+		serviceName: "SequenceLedgerService",
+		service: host.sequenceLedgerService,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (svc) => {
+			switch (toolName) {
+				case "sequence-ensure-schema":
+					return await svc.ensureSchema();
+				case "sequence-define-type":
+					return await svc.defineArtifactType(
+						args as unknown as DefineArtifactTypeInput,
+					);
+				case "sequence-create-artifact":
+					return await svc.createArtifact(
+						args as unknown as CreateArtifactInput,
+					);
+				case "sequence-seal-artifact":
+					return await svc.sealArtifact(String(args.artifactId ?? ""));
+				case "sequence-create-revision":
+					return await svc.createArtifactRevision(
+						String(args.lineageId ?? ""),
+						args as unknown as CreateArtifactRevisionInput,
+					);
+				case "sequence-create-workspace":
+					return await svc.createWorkspace(
+						args as unknown as CreateWorkspaceInput,
+					);
+				case "sequence-insert-slot":
+					return await svc.insertSlot(args as unknown as InsertSlotInput);
+				case "sequence-move-slot":
+					return await svc.moveSlot(args as unknown as MoveSlotInput);
+				case "sequence-attach-slot":
+					return await svc.attachToSlot(args as unknown as AttachToSlotInput);
+				case "sequence-resolve-timeline":
+					return await svc.resolveTimeline(
+						String(args.workspaceIdOrCode ?? ""),
+						typeof args.trackCode === "string" ? args.trackCode : undefined,
+					);
+				case "sequence-commit-snapshot":
+					return await svc.commitSnapshot(
+						args as unknown as CommitSnapshotInput,
+					);
+				case "sequence-diff-boundaries":
+					return await svc.diffSnapshotBoundaries(
+						String(args.fromSnapshotIdOrNo ?? ""),
+						String(args.toSnapshotIdOrNo ?? ""),
+					);
+				case "sequence-restore-snapshot":
+					return await svc.restoreSnapshotToWorkspace(
+						args as unknown as RestoreSnapshotToWorkspaceInput,
+					);
+			}
+		},
+	});
+}
+
 async function handleAiMemoryTool(
 	host: McpRootToolHost,
 	id: string | number | undefined,
@@ -748,54 +1077,33 @@ async function handleAiMemoryTool(
 		| "memory-context-window",
 	args: McpCustomToolArgs,
 ): Promise<McpToolResponse> {
-	if (!host.aiMemoryService) {
-		return {
-			jsonrpc: "2.0",
-			id,
-			result: {
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							success: false,
-							error:
-								"AiMemoryService is not configured on this MCP server instance",
-						}),
-					},
-				],
-				isError: true,
-			},
-		};
-	}
-
-	const payload =
-		toolName === "memory-stats"
-			? await host.aiMemoryService.getStats(typeof args.namespace === "string" ? args.namespace : undefined)
-			: toolName === "memory-remember"
-			? await host.aiMemoryService.remember(args as unknown as RememberInput)
-			: toolName === "memory-recall"
-				? await host.aiMemoryService.recall(args as unknown as RecallInput)
-				: toolName === "memory-consolidate"
-					? await host.aiMemoryService.consolidate(
-							args as unknown as ConsolidateInput,
-						)
-					: await host.aiMemoryService.getContextWindow(
-							args as unknown as ContextWindowInput,
-						);
-
-	return {
-		jsonrpc: "2.0",
+	return executeMcpServiceTool({
 		id,
-		result: {
-			content: [
-				{
-					type: "text",
-					text: JSON.stringify(payload, null, 2),
-				},
-			],
-			isError: false,
+		toolName,
+		serviceName: "AiMemoryService",
+		service: host.aiMemoryService,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (aiMemory) => {
+			switch (toolName) {
+				case "memory-stats":
+					return await aiMemory.getStats(
+						typeof args.namespace === "string" ? args.namespace : undefined,
+					);
+				case "memory-remember":
+					return await aiMemory.remember(args as unknown as RememberInput);
+				case "memory-recall":
+					return await aiMemory.recall(args as unknown as RecallInput);
+				case "memory-consolidate":
+					return await aiMemory.consolidate(
+						args as unknown as ConsolidateInput,
+					);
+				case "memory-context-window":
+					return await aiMemory.getContextWindow(
+						args as unknown as ContextWindowInput,
+					);
+			}
 		},
-	};
+	});
 }
 
 async function handleIaTool(
@@ -814,151 +1122,126 @@ async function handleIaTool(
 		| "diagram-export-graphology",
 	args: McpCustomToolArgs,
 ): Promise<McpToolResponse> {
-	if (!host.iaService) {
-		return {
-			jsonrpc: "2.0",
-			id,
-			result: {
-				content: [
-					{
-						type: "text",
-						text: JSON.stringify({
-							success: false,
-							error:
-								"InformationArchitectureService is not configured on this MCP server instance",
-						}),
-					},
-				],
-				isError: true,
-			},
-		};
-	}
-
-	let payload: unknown;
-	switch (toolName) {
-		case "ia-apply-blueprint": {
-			const raw = args as {
-				preset?: PresetBlueprintName;
-				blueprint?: InformationArchitectureBlueprint;
-				updateExistingNodes?: boolean;
-				updateExistingColumns?: boolean;
-				embedNodes?: boolean;
-				embeddingMode?: "auto" | "columns-only" | "all" | "none";
-				validateHierarchies?: boolean;
-			};
-			const blueprint =
-				raw.blueprint ??
-				(raw.preset ? getPresetBlueprint(raw.preset) : undefined);
-			if (!blueprint) {
-				return host.createErrorMcpResponse(
-					id,
-					-32602,
-					"Invalid params",
-					"Either preset or blueprint must be provided to ia-apply-blueprint",
-				);
-			}
-			payload = await host.iaService.applyBlueprint(blueprint, {
-				updateExistingNodes: raw.updateExistingNodes,
-				updateExistingColumns: raw.updateExistingColumns,
-				embedNodes: raw.embedNodes,
-				embeddingMode: raw.embeddingMode,
-				validateHierarchies: raw.validateHierarchies,
-			});
-			break;
-		}
-		case "ia-query-structured": {
-			const raw = args as unknown as IaStructuredQuery & {
-				autoFacets?: boolean;
-			};
-			const { autoFacets, ...rest } = raw;
-			payload = await host.iaService.queryStructured({
-				...rest,
-				...(autoFacets && !rest.facets ? { facets: "auto" as const } : {}),
-			});
-			break;
-		}
-		case "ia-get-outline":
-			payload = await host.iaService.getOutline(
-				args as unknown as IaOutlineOptions,
-			);
-			break;
-		case "ia-query-path":
-			payload = await host.iaService.queryPath(
-				args as unknown as IaPathQueryInput,
-			);
-			break;
-		case "ia-assemble-context": {
-			const raw = args as unknown as IaContextPackInput & {
-				autoFacets?: boolean;
-			};
-			const { autoFacets, ...rest } = raw;
-			payload = await host.iaService.assembleContextPack({
-				...rest,
-				...(autoFacets && !rest.facets ? { facets: "auto" as const } : {}),
-			});
-			break;
-		}
-		case "ia-audit":
-			payload = await host.iaService.auditArchitecture(
-				args as unknown as ArchitectureAuditOptions,
-			);
-			break;
-		case "ia-get-columns": {
-			const raw = args as { tableIdentifier: string };
-			payload = await host.iaService.getTableColumns(raw.tableIdentifier);
-			break;
-		}
-		case "ia-configure-column": {
-			const raw = args as {
-				tableIdentifier: string;
-				attributeIdentifier: string;
-				options: ColumnConfig;
-			};
-			payload = await host.iaService.configureColumn(
-				raw.tableIdentifier,
-				raw.attributeIdentifier,
-				raw.options,
-			);
-			break;
-		}
-		case "diagram-export-dot": {
-			const raw = args as {
-				mode?: "graph" | "erd";
-				tableIdentifier?: string;
-				focusNodeId?: string;
-				relationTypes?: string[];
-				rankdir?: "LR" | "TB";
-				title?: string;
-			};
-			payload = await host.iaService.exportDiagramDot(raw);
-			break;
-		}
-		case "diagram-export-graphology": {
-			const raw = args as {
-				mode?: "schema" | "graph";
-				tableIdentifier?: string;
-				focusNodeId?: string;
-				relationTypes?: string[];
-				name?: string;
-			};
-			payload = await host.iaService.exportGraphology(raw);
-			break;
-		}
-	}
-
-	return {
-		jsonrpc: "2.0",
+	return executeMcpServiceTool({
 		id,
-		result: {
-			content: [
-				{
-					type: "text",
-					text: JSON.stringify(payload, null, 2),
-				},
-			],
-			isError: false,
+		toolName,
+		serviceName: "InformationArchitectureService",
+		service: host.iaService,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (iaService) => {
+			switch (toolName) {
+				case "ia-apply-blueprint": {
+					const raw = args as {
+						preset?: PresetBlueprintName;
+						blueprint?: InformationArchitectureBlueprint;
+						updateExistingNodes?: boolean;
+						updateExistingColumns?: boolean;
+						embedNodes?: boolean;
+						embeddingMode?: "auto" | "columns-only" | "all" | "none";
+						validateHierarchies?: boolean;
+					};
+					if (raw.preset === "sequence-ledger" && host.sequenceLedgerService) {
+						return await host.sequenceLedgerService.ensureSchema();
+					}
+					if (
+						raw.preset === "workflow-framework" &&
+						host.workflowFrameworkService
+					) {
+						return await host.workflowFrameworkService.ensureSchema();
+					}
+					const blueprint =
+						raw.blueprint ??
+						(raw.preset ? getPresetBlueprint(raw.preset) : undefined);
+					if (!blueprint) {
+						return directMcpResponse(
+							host.createErrorMcpResponse(
+								id,
+								-32602,
+								"Invalid params",
+								"Either preset or blueprint must be provided to ia-apply-blueprint",
+							),
+						);
+					}
+					return await iaService.applyBlueprint(blueprint, {
+						updateExistingNodes: raw.updateExistingNodes,
+						updateExistingColumns: raw.updateExistingColumns,
+						embedNodes: raw.embedNodes,
+						embeddingMode: raw.embeddingMode,
+						validateHierarchies: raw.validateHierarchies,
+					});
+				}
+				case "ia-query-structured": {
+					const raw = args as unknown as IaStructuredQuery & {
+						autoFacets?: boolean;
+					};
+					const { autoFacets, ...rest } = raw;
+					return await iaService.queryStructured({
+						...rest,
+						...(autoFacets && !rest.facets
+							? { facets: "auto" as const }
+							: {}),
+					});
+				}
+				case "ia-get-outline":
+					return await iaService.getOutline(args as unknown as IaOutlineOptions);
+				case "ia-query-path":
+					return await iaService.queryPath(args as unknown as IaPathQueryInput);
+				case "ia-assemble-context": {
+					const raw = args as unknown as IaContextPackInput & {
+						autoFacets?: boolean;
+					};
+					const { autoFacets, ...rest } = raw;
+					return await iaService.assembleContextPack({
+						...rest,
+						...(autoFacets && !rest.facets
+							? { facets: "auto" as const }
+							: {}),
+					});
+				}
+				case "ia-audit":
+					return await iaService.auditArchitecture(
+						args as unknown as ArchitectureAuditOptions,
+					);
+				case "ia-get-columns": {
+					const raw = args as { tableIdentifier: string };
+					return await iaService.getTableColumns(raw.tableIdentifier);
+				}
+				case "ia-configure-column": {
+					const raw = args as {
+						tableIdentifier: string;
+						attributeIdentifier: string;
+						options: ColumnConfig;
+					};
+					return await iaService.configureColumn(
+						raw.tableIdentifier,
+						raw.attributeIdentifier,
+						raw.options,
+					);
+				}
+				case "diagram-export-dot": {
+					const raw = args as {
+						mode?: "graph" | "erd";
+						tableIdentifier?: string;
+						focusNodeId?: string;
+						relationTypes?: string[];
+						rankdir?: "LR" | "TB";
+						title?: string;
+					};
+					return await iaService.exportDiagramDot(raw);
+				}
+				case "diagram-export-graphology": {
+					const raw = args as {
+						mode?: "schema" | "graph";
+						tableIdentifier?: string;
+						focusNodeId?: string;
+						relationTypes?: string[];
+						name?: string;
+					};
+					return await iaService.exportGraphology(raw);
+				}
+			}
 		},
-	};
+	});
 }
 
 async function handleBulkImportTemplates(

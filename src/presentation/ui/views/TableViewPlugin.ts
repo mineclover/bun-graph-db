@@ -3,6 +3,7 @@ import type { FieldEditorRegistry } from "@/presentation/ui/authoring/FieldEdito
 import {
 	createFriendlyEmptyState,
 	createViewGuideBanner,
+	decodeHtmlEntities,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
@@ -13,7 +14,12 @@ import type {
 
 function cellDisplayText(val: unknown): string {
 	if (val === null || val === undefined) return "—";
-	if (Array.isArray(val)) return val.join(", ");
+	if (typeof val === "string") return decodeHtmlEntities(val);
+	if (Array.isArray(val)) {
+		return val
+			.map((v) => (typeof v === "string" ? decodeHtmlEntities(v) : String(v)))
+			.join(", ");
+	}
 	if (typeof val === "object") return JSON.stringify(val);
 	return String(val);
 }
@@ -33,6 +39,8 @@ function getComparableValue(row: PlatformRow, key: string): string | number {
 	return cellDisplayText(raw);
 }
 
+let tableIdSeq = 0;
+
 export function createTableViewPlugin(
 	editors: FieldEditorRegistry,
 ): IVisualizationPlugin {
@@ -40,33 +48,38 @@ export function createTableViewPlugin(
 	let emit: (intent: ViewIntent) => void = () => {};
 	let editingKey: { nodeId: string; colKey: string } | null = null;
 	let latestSlice: ViewDataSlice | null = null;
+	let showAllColumns = false;
+	const tableDomId = `bgdb-data-table-${++tableIdSeq}`;
 
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
 		root.replaceChildren();
+		const isUserMode = (slice.uiAudience ?? "developer") === "user";
 
-		const tableSummaryPrefix = slice.table?.description?.trim()
-			? `표 설명: ${slice.table.description.trim()} · `
-			: "";
-		root.append(
-			createViewGuideBanner({
-				icon: "table",
-				title: slice.table
-					? `표 보기 — ${slice.table.identifier}`
-					: "표 보기 — 엑셀처럼 데이터를 한눈에 보고 바로 고칠 수 있어요",
-				description: `${tableSummaryPrefix}표 안의 칸을 클릭하면 바로 수정되고, 'Inspect'를 누르면 연결된 다른 데이터도 추가할 수 있습니다.`,
-				...(slice.table
-					? {
-							actionLabel: "표/컬럼 설명 편집",
-							onAction: () =>
-								emit({
-									type: "open-table-docs",
-									tableIdentifier: slice.table?.identifier,
-								}),
-						}
-					: {}),
-			}),
-		);
+		if (!isUserMode) {
+			const tableSummaryPrefix = slice.table?.description?.trim()
+				? `표 설명: ${decodeHtmlEntities(slice.table.description.trim())} · `
+				: "";
+			root.append(
+				createViewGuideBanner({
+					icon: "table",
+					title: slice.table
+						? `표 보기 — ${slice.table.identifier}`
+						: "표 보기 — 엑셀처럼 데이터를 한눈에 보고 바로 고칠 수 있어요",
+					description: `${tableSummaryPrefix}표 안의 칸을 클릭하면 바로 수정되고, 'Inspect'를 누르면 연결된 다른 데이터도 추가할 수 있습니다.`,
+					...(slice.table
+						? {
+								actionLabel: "표/컬럼 설명 편집",
+								onAction: () =>
+									emit({
+										type: "open-table-docs",
+										tableIdentifier: slice.table?.identifier,
+									}),
+							}
+						: {}),
+				}),
+			);
+		}
 
 		// Facet chip bar
 		const facetEntries = Object.entries(slice.facets ?? {}).filter(
@@ -119,6 +132,13 @@ export function createTableViewPlugin(
 					description: slice.table
 						? "위쪽 '+ New' 버튼이나 '간편 입력' 탭을 누르면 빈칸을 채워 첫 데이터를 쉽게 추가할 수 있어요."
 						: "왼쪽 '내 표 목록'에서 보고 싶은 표를 클릭하거나 '+ Table'로 새 표를 만들어 보세요.",
+					...(slice.table
+						? {
+								actionLabel: "+ 새 항목 추가",
+								onAction: () =>
+									emit({ type: "select-view", viewId: "query" }),
+							}
+						: {}),
 				}),
 			);
 			return;
@@ -127,6 +147,23 @@ export function createTableViewPlugin(
 		const visibleCols: TableColumnSummary[] = slice.columns.filter(
 			(col) => !col.config.hidden,
 		);
+		const displayedCols = showAllColumns ? visibleCols : visibleCols.slice(0, 8);
+		if (visibleCols.length > 8) {
+			const colToggleRow = document.createElement("div");
+			colToggleRow.className = "board-controls";
+			const colToggleBtn = document.createElement("button");
+			colToggleBtn.type = "button";
+			colToggleBtn.className = "ghost";
+			colToggleBtn.textContent = showAllColumns
+				? "기본 8개 컬럼만 보기"
+				: `모든 컬럼 보기 (+${visibleCols.length - 8})`;
+			colToggleBtn.addEventListener("click", () => {
+				showAllColumns = !showAllColumns;
+				if (latestSlice) render(latestSlice);
+			});
+			colToggleRow.append(colToggleBtn);
+			root.append(colToggleRow);
+		}
 		const tableCols: Array<{
 			key: string;
 			label: string;
@@ -134,10 +171,22 @@ export function createTableViewPlugin(
 			sortable: boolean;
 			editable: boolean;
 		}> = [
-			{ key: "id", label: "ID", sortable: true, editable: false },
-			{ key: "title", label: "Title", sortable: true, editable: false },
-			{ key: "content", label: "Content", sortable: true, editable: false },
-			...visibleCols.slice(0, 8).map((col) => ({
+			...(isUserMode
+				? []
+				: [{ key: "id", label: "ID", sortable: true, editable: false }]),
+			{
+				key: "title",
+				label: isUserMode ? "제목" : "Title",
+				sortable: true,
+				editable: false,
+			},
+			{
+				key: "content",
+				label: isUserMode ? "내용" : "Content",
+				sortable: true,
+				editable: false,
+			},
+			...displayedCols.map((col) => ({
 				key: col.identifier,
 				label: col.name || col.identifier,
 				col,
@@ -171,7 +220,7 @@ export function createTableViewPlugin(
 
 		const table = document.createElement("table");
 		table.className = "data-table";
-		table.id = "data-table";
+		table.id = tableDomId;
 
 		const thead = document.createElement("thead");
 		const headTr = document.createElement("tr");
@@ -187,7 +236,7 @@ export function createTableViewPlugin(
 				const btn = document.createElement("button");
 				btn.type = "button";
 				btn.className = "table-sort-btn";
-				btn.setAttribute("commandfor", "data-table");
+				btn.setAttribute("commandfor", tableDomId);
 				btn.setAttribute("command", "--sort");
 				btn.dataset.sortKey = def.key;
 				const indicator = isSorted
@@ -207,7 +256,7 @@ export function createTableViewPlugin(
 			} else {
 				th.textContent = def.label;
 			}
-			if (def.col?.description?.trim()) {
+			if (!isUserMode && def.col?.description?.trim()) {
 				const colHint = document.createElement("div");
 				colHint.className = "table-col-hint";
 				colHint.textContent = def.col.description.trim();
@@ -217,7 +266,7 @@ export function createTableViewPlugin(
 		}
 		const actionTh = document.createElement("th");
 		actionTh.scope = "col";
-		actionTh.textContent = "Actions";
+		actionTh.textContent = isUserMode ? "작업" : "Actions";
 		headTr.append(actionTh);
 		thead.append(headTr);
 		table.append(thead);
@@ -244,20 +293,24 @@ export function createTableViewPlugin(
 					);
 					td.append(idBtn);
 				} else if (def.key === "title") {
+					const decodedTitle = row.title ? decodeHtmlEntities(row.title) : "";
 					const titleBtn = document.createElement("button");
 					titleBtn.type = "button";
-					titleBtn.className = "ghost";
+					titleBtn.className = "ghost table-title-btn";
 					titleBtn.style.textAlign = "start";
-					titleBtn.textContent = row.title || "—";
+					titleBtn.textContent = decodedTitle || "—";
 					titleBtn.addEventListener("click", () =>
 						emit({ type: "open-detail", nodeId: row.id }),
 					);
 					td.append(titleBtn);
 				} else if (def.key === "content") {
-					td.textContent =
-						row.content.length > 96
-							? `${row.content.slice(0, 93)}...`
-							: row.content;
+					const decodedContent = decodeHtmlEntities(row.content);
+					if (decodedContent.length > 96) {
+						td.textContent = `${decodedContent.slice(0, 93)}...`;
+						td.title = decodedContent;
+					} else {
+						td.textContent = decodedContent;
+					}
 				} else if (def.col) {
 					const colSpec = def.col;
 					const attrVal = row.attributes?.[def.key];
@@ -266,11 +319,23 @@ export function createTableViewPlugin(
 						editingKey?.colKey === def.key;
 
 					if (isEditing) {
+						td.dataset.editingCell = "true";
 						let draftVal: unknown = attrVal;
 						const editor = editors.resolve(colSpec);
+						const fkTarget = colSpec.config.reference?.targetTable;
+						const refCandidates =
+							fkTarget && slice.referenceCandidatesByTable?.[fkTarget]
+								? slice.referenceCandidatesByTable[fkTarget]
+								: colSpec.config.role === "reference"
+									? slice.rows.map((r) => ({
+											id: r.id,
+											label: `${r.title || r.content.slice(0, 28) || `#${r.id}`} (#${r.id})`,
+										}))
+									: undefined;
 						const widget = editor.renderEditor({
 							column: colSpec,
 							value: attrVal,
+							referenceCandidates: refCandidates,
 							onChange(next) {
 								draftVal = next;
 							},
@@ -296,10 +361,10 @@ export function createTableViewPlugin(
 						td.addEventListener("click", () => {
 							editingKey = { nodeId: row.id, colKey: def.key };
 							if (latestSlice) render(latestSlice);
-							const input = td.querySelector<HTMLElement>(
-								"input, select, textarea",
+							const input = root?.querySelector?.<HTMLElement>(
+								'td[data-editing-cell="true"] input, td[data-editing-cell="true"] select, td[data-editing-cell="true"] textarea',
 							);
-							input?.focus();
+							input?.focus?.();
 						});
 					}
 				}
@@ -307,13 +372,13 @@ export function createTableViewPlugin(
 			}
 
 			const actionTd = document.createElement("td");
-			actionTd.dataset.label = "Actions";
+			actionTd.dataset.label = isUserMode ? "작업" : "Actions";
 			const actions = document.createElement("div");
 			actions.className = "cell-actions";
 
 			const inspectBtn = document.createElement("button");
 			inspectBtn.type = "button";
-			inspectBtn.textContent = "Inspect";
+			inspectBtn.textContent = isUserMode ? "상세" : "Inspect";
 			inspectBtn.addEventListener("click", () =>
 				emit({ type: "open-detail", nodeId: row.id }),
 			);
@@ -321,7 +386,7 @@ export function createTableViewPlugin(
 			const delBtn = document.createElement("button");
 			delBtn.type = "button";
 			delBtn.className = "danger";
-			delBtn.textContent = "Delete";
+			delBtn.textContent = isUserMode ? "삭제" : "Delete";
 			delBtn.addEventListener("click", () =>
 				emit({ type: "delete-row", nodeId: row.id }),
 			);
@@ -353,6 +418,7 @@ export function createTableViewPlugin(
 		destroy() {
 			editingKey = null;
 			latestSlice = null;
+			showAllColumns = false;
 			root?.replaceChildren();
 			root = null;
 		},

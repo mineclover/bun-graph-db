@@ -2,11 +2,13 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-30"
+lastVerified: "2026-12-04"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/presentation/ui/index.ts
   - src/presentation/ui/contracts.ts
+  - src/presentation/ui/aspects/FormValidationAspect.ts
+  - src/presentation/ui/aspects/WorkspaceAudienceAspect.ts
   - src/presentation/ui/clients/sharedHelpers.ts
   - src/presentation/ui/clients/LocalHeadlessClient.ts
   - src/presentation/ui/clients/RemoteHttpClient.ts
@@ -25,6 +27,7 @@ sources:
   - src/presentation/ui/components/QuickCaptureDialog.ts
   - src/presentation/ui/components/SchemaBuilderDialog.ts
   - src/presentation/ui/GraphPlatformWorkspace.ts
+  - src/presentation/ui/workspace/workspaceHelpers.ts
   - src/presentation/ui/GraphMemoryWorkspaceElement.ts
   - src/presentation/ui/studio-entry.ts
   - src/presentation/ui/styles/tokens.css
@@ -35,6 +38,7 @@ sources:
   - src/application/services/GraphologyExporter.ts
   - src/infrastructure/diagrams/GraphiForgeBridge.ts
   - src/presentation/http/routes/DiagramRoutes.ts
+  - src/presentation/http/routes/KeyIssuanceRoutes.ts
   - src/presentation/studio/StudioHtml.ts
   - src/presentation/http/observability/OpsRoutes.ts
 tests:
@@ -42,6 +46,9 @@ tests:
   - tests/unit/observability-studio-and-security-ops.test.ts
   - tests/unit/graphiforge-diagram-bridge.test.ts
   - tests/unit/schema-fk-graphology-composer.test.ts
+  - tests/unit/studio-form-validation-ui.test.ts
+  - tests/unit/studio-audience-and-readability-ui.test.ts
+  - tests/unit/key-issuance-and-governance.test.ts
 ---
 
 # 플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)
@@ -72,12 +79,14 @@ pnpm run build
 node dist/cli/index.js serve --database-path ./data/graph-memory.sqlite --port 4141
 ```
 
-브라우저에서 `http://localhost:4141/studio`를 열면 [StudioHtml.ts](../../src/presentation/studio/StudioHtml.ts)가 아래 3개 엔드포인트를 조합해 즉시 `<graph-memory-workspace mode="remote-http">`를 실행합니다.
+브라우저에서 `http://localhost:4141/studio`(기본 개발자 뷰), `http://localhost:4141/studio/user`(일반 사용자용 UI), `http://localhost:4141/studio/dev`(개발자용 UI)를 열면 [StudioHtml.ts](../../src/presentation/studio/StudioHtml.ts)가 아래 엔드포인트를 조합해 즉시 `<graph-memory-workspace mode="remote-http">`를 실행합니다.
 
-- `GET /studio`: `<graph-memory-workspace mode="remote-http">` HTML 셸
+- `GET /studio`, `GET /studio/user`, `GET /studio/dev`: `WorkspaceAudienceAspect` 기반 사용자/개발자 모드 분기 HTML 셸
 - `GET /studio.css`: 공용 CSS 레이어 (`tokens.css` + `primitives.css` + `views.css`)
 - `GET /studio.js`: 브라우저 전용 번들 (`src/presentation/ui/studio-entry.ts`)
 - 인증이 켜진 프로덕션 환경에서는 상단 바 `Token` 버튼(팝오버)에서 Bearer 토큰을 `sessionStorage`로 적용할 수 있습니다.
+- **사용자/개발자 분리 및 가독성 개선**: [WorkspaceAudienceAspect.ts](../../src/presentation/ui/aspects/WorkspaceAudienceAspect.ts)가 일반 사용자 화면(`/studio/user`)에서 기술 제어와 저수준 DOT 설정을 숨기고, 밀도 전환(보통/넓게)·지브라 줄무늬·좌측 테이블 그룹화/필터를 제공합니다.
+- **안전한 HTML 엔티티 표시**: 백엔드 저장 시 XSS 이스케이프를 유지하면서 Studio UI 수화/뷰 렌더링 계층에서 `decodeHtmlEntities`([sharedHelpers.ts](../../src/presentation/ui/clients/sharedHelpers.ts))로 `&gt;`·`&lt;`·`&amp;` 등을 `.textContent`/`.value` 안전하게 복원합니다.
 
 ### B. 브라우저 WASM 오프라인 임베드 (`mode="local-headless"`)
 
@@ -166,7 +175,8 @@ const handle = mountGraphPlatformWorkspace(
 
 - **인라인 편집 & 전체 Undo / Redo**: 테이블 뷰 셀 인라인 수정, Quick Capture 행 생성(`create-row`), 행 삭제(`delete-row` Undo 시 연쇄 삭제된 `node_relations`를 새 노드 ID로 재매핑 복원 및 Redo 시 최신 ID 삭제), 계층 재정렬(`reparent`), 관계 추가/삭제(`create-relation`, `delete-relation`)가 모두 `AuthoringCommandStack`에 기록되며 비동기 실패 시에도 히스토리 스택을 손실 없이 보존합니다.
 - **Right Inspector Drawer**: 행 ID/제목/Inspect 클릭 시 슬라이드오버(또는 우측 도킹)로 열리며, 제목·Markdown 본문·스키마 속성·**Relation Composer**(연결 목록, 삭제, 대상 노드 + 관계 타입 추가)·Breadcrumb·Raw Node JSON을 제공합니다.
-- **Quick Capture (`+ New` / `Cmd+K`)**: 모달 `<dialog>`에서 **New Row**(동적 스키마 폼 + `reference` FK 드롭다운 + `validateRowDraft` 오류 표시), **Quick AI Memory**(`kind`, `topicPath`, `importance`), **Apply Preset**(`knowledge`, `product-spec`, `decision-log`)을 전환 실행할 수 있습니다.
+- **AOP 폼 검증 하이라이트 (`FormValidationAspect`)**: [FormValidationAspect.ts](../../src/presentation/ui/aspects/FormValidationAspect.ts)가 `QuickCaptureDialog`, `SchemaBuilderDialog`, `RightInspectorDrawer`의 입력 오류 필드 포커스·붉은 보더 하이라이트·인라인 메시지/요약 배너를 일관되게 처리합니다.
+- **Quick Capture (`+ New` / `Cmd+K`)**: 모달 `<dialog>`에서 **New Row**(동적 스키마 폼 + `reference` FK 드롭다운 + `key_rules` 바인딩 컬럼용 **`자동 채번`** 버튼 + `validateRowDraft` 오류 표시), **Quick AI Memory**(`kind`, `topicPath`, `importance`), **Apply Preset**(`knowledge`, `product-spec`, `decision-log`, `sequence-ledger`, `workflow-framework`)을 전환 실행할 수 있습니다.
 - **Schema & Foreign Key Builder (`+ Table` / `+ Col / FK`)**: [`SchemaBuilderDialog`](../../src/presentation/ui/components/SchemaBuilderDialog.ts) 모달에서 코드/마이그레이션 작성 없이 새 테이블 스키마와 컬럼(`string`/`integer`/`number`/`boolean`/`date`/`json`, `enumValues`, `isRequired`, **`reference -> targetTable [N:1 | 1:1 | 1:N | N:M]` 선언적 외래 키**)을 즉시 생성하거나 기존 테이블에 추가할 수 있습니다.
 
 ---
@@ -181,7 +191,7 @@ const handle = mountGraphPlatformWorkspace(
 | **`docs`** | 항상 활성 | Self-Documentation 허브 — 테이블 설명 완성도, 한줄 소개, 컬럼/FK 사전, 5종 카테고리(`usage`/`guide`/`spec`/`example`/`general`) 버전 관리 설명서, 스키마 기반 자동 초안 & `.md` 핸드북 내보내기 |
 | **`outline`** | 계층 엣지 존재 또는 `topic`/`spec`/`domain` 테이블 | `ia_topics`/`parentOf` 트리 탐색, 드래그 앤 드롭 & `<select>` 안전 이동(`moveHierarchyNode`), 서브트리 스코프(`focus-subtree`) |
 | **`board`** | `enumValues` 또는 `status`/`category`/`priority` 칼럼 존재 (또는 `ai_memories`) | 그룹 기준 `<select>`(`set-group-by` 인텐트 동기화), 드래그 앤 드롭 + 카드 `<select>` 상태 이동(`inline-update`) |
-| **`graph`** | 노드/관계 존재 시 (`erd` 모드 시 테이블 존재 시) | Built-in SVG(PageRank/Tarjan SCC) + **Graphology Interactive**(테이블/노드 드래그, 줌, 체인 하이라이트, `.graphology` 내보내기) + **GraphiForge Styled SVG**(`Graph`/`Schema ERD`, 15종 테마, 9종 라우팅, Line Jump) |
+| **`graph`** | 노드/관계 존재 시 (`erd` 모드 시 테이블 존재 시) | Built-in SVG(PageRank/Tarjan SCC) + **Graphology Interactive**(테이블/노드 드래그, 줌, 체인 하이라이트, `.graphology` 내보내기) + **GraphiForge 결과 뷰어(`.graphiforge-viewer`)**(로딩/오류 카드, `화면 맞춤`/`100%` 전환, 드래그 패닝, `크게 보기` 라이트박스, 새 탭/SVG 저장, 개발자용 DOT 소스 드로어) |
 | **`timeline`** | `ai_memories` 또는 회상 결과 존재 시 | AI Memory 통계(`memory-stats` MCP 도구 기반 원격 정합), 5-신호 점수 분해 `<progress>` 바(`Combined`/`Lexical`/`Vector`/`Recency`/`Salience·Graph`), `Consolidate` 통합 버튼 |
 | **`query`** | 테이블 선택 시 항상 활성 | 테이블 스키마 기반 자동 완성 GraphQL 템플릿(`CreateNodeInput`/`NodesFilter`), FK 대상 드롭다운 자동 입력, Variables JSON 동기화 및 즉시 실행(`Run GraphQL`) |
 | **`audit`** | 항상 활성 | 프리셋 적용, IA·FK 무결성(`BROKEN_FOREIGN_KEY*`)/적합성/고아 노드 테이블, 이슈 배지, 원격 모드 시 `/health`·`/metrics`·`/api/audit-log` 점검 |

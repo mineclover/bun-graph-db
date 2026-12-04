@@ -39,6 +39,7 @@ import {
 	validateRowDraft,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
+	AllocatedKeySummary,
 	AutoQueryTemplateSummary,
 	ChangeScope,
 	CreateRowCommand,
@@ -48,6 +49,7 @@ import type {
 	GraphQLRunResult,
 	GraphSubgraph,
 	IGraphPlatformClient,
+	KeyRuleSummary,
 	MoveHierarchyCommand,
 	PlatformDocCategory,
 	PlatformRelation,
@@ -844,6 +846,40 @@ export function createLocalHeadlessClient(
 		async deleteTableDoc(docId: string): Promise<void> {
 			await db.repositories.docs.delete(docId as DocId);
 			notify("schema");
+		},
+
+		async listKeyRules(
+			filter?: { targetTable?: string },
+		): Promise<KeyRuleSummary[]> {
+			const rules = await db.keyIssuance.listRules(
+				filter?.targetTable ? { targetTable: filter.targetTable } : undefined,
+			);
+			return rules.map((r) => ({
+				ruleCode: r.ruleCode,
+				archetype: r.archetype,
+				prefix: r.prefix,
+				scope: r.scope,
+				idPattern: r.idPattern,
+				targetTable: r.targetTable ?? null,
+				targetColumn: r.targetColumn ?? null,
+				description: r.description,
+			}));
+		},
+
+		async allocateKey(input: {
+			ruleCode: string;
+			domainKey?: string;
+			idempotencyKey?: string;
+			targetTable?: string;
+			targetColumn?: string;
+		}): Promise<AllocatedKeySummary> {
+			const res = await db.keyIssuance.allocateKey(input);
+			return {
+				issuedKey: res.record.issuedKey,
+				ruleCode: res.record.ruleCode,
+				sequenceNo: res.record.sequenceNo,
+				idempotentReplay: res.idempotentReplay,
+			};
 		},
 
 		subscribe(listener) {

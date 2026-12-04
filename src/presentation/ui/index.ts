@@ -26,6 +26,27 @@ export {
 } from "@/application/services/GraphologyExporter.js";
 export { EMBEDDED_STUDIO_CSS as PLATFORM_UI_CSS } from "@/generated/embedded-assets.js";
 export {
+	createFormValidationAspect,
+	type FormFieldRegistration,
+	type FormFieldValidationOutcome,
+	type FormSubmitAroundOptions,
+	type FormValidationAspect,
+	type ServerErrorFieldRule,
+} from "@/presentation/ui/aspects/FormValidationAspect.js";
+export {
+	classifyTablesForAudience,
+	getWorkspaceAudiencePolicy,
+	humanizeTableLabel,
+	isSystemOrGovernanceTable,
+	isViewAllowedInAudience,
+	resolveInitialAudience,
+	resolveInitialDensity,
+	SYSTEM_LEDGER_TABLE_IDENTIFIERS,
+	type WorkspaceAudiencePolicy,
+	writeStoredAudience,
+	writeStoredDensity,
+} from "@/presentation/ui/aspects/WorkspaceAudienceAspect.js";
+export {
 	AuthoringCommandStack,
 	type AuthoringHistoryState,
 } from "@/presentation/ui/authoring/AuthoringController.js";
@@ -42,13 +63,23 @@ export {
 	type RemoteHttpClientOptions,
 } from "@/presentation/ui/clients/RemoteHttpClient.js";
 export {
+	applyFieldValidationState,
 	buildFallbackColumnProfile,
 	buildTableHandbookMarkdown,
 	computeGraphAnalytics,
+	decodeHtmlEntities,
+	decodeOptionalHtmlEntities,
+	focusFirstInvalidControl,
+	type IdentifierValidationResult,
+	localizeDomainErrorMessage,
+	suggestColumnIdentifier,
+	suggestTableIdentifier,
 	synthesizeSchemaTemplates,
 	synthesizeTableDocDraft,
 	UI_VIEWS_TABLE_IDENTIFIER,
+	validateColumnIdentifier,
 	validateRowDraft,
+	validateTableIdentifier,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 export {
 	mountSchemaBuilderDialog,
@@ -90,6 +121,8 @@ export type {
 	SavedViewConfig,
 	SaveTableDocCommand,
 	SchemaColumnDraft,
+	UiAudienceMode,
+	UiDensityMode,
 	UpdateRowCommand,
 	ViewDataSlice,
 	ViewIntent,

@@ -22,10 +22,24 @@ import type {
 	IaOutlineNode,
 	IaOutlineResult,
 } from "@/application/services/InformationArchitectureTypes.js";
+import {
+	classifyTablesForAudience,
+	getWorkspaceAudiencePolicy,
+	humanizeTableLabel,
+	isViewAllowedInAudience,
+	resolveInitialAudience,
+	resolveInitialDensity,
+	writeStoredAudience,
+	writeStoredDensity,
+} from "@/presentation/ui/aspects/WorkspaceAudienceAspect.js";
 import { AuthoringCommandStack } from "@/presentation/ui/authoring/AuthoringController.js";
 import { createDefaultFieldEditorRegistry } from "@/presentation/ui/authoring/FieldEditorRegistry.js";
 import {
 	buildTableHandbookMarkdown,
+	createUiIcon,
+	decodeHtmlEntities,
+	decodeOptionalHtmlEntities,
+	type UiIconName,
 	UI_VIEWS_TABLE_IDENTIFIER,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import { mountQuickCaptureDialog } from "@/presentation/ui/components/QuickCaptureDialog.js";
@@ -46,15 +60,23 @@ import type {
 	PlatformTableDoc,
 	PlatformTableSummary,
 	SavedViewConfig,
+	UiAudienceMode,
+	UiDensityMode,
 	ViewDataSlice,
 	ViewIntent,
 	ViewPluginId,
 } from "@/presentation/ui/contracts.js";
 import { createDefaultViewRegistry } from "@/presentation/ui/views/ViewRegistry.js";
 import {
-	createUiIcon,
-	type UiIconName,
-} from "@/presentation/ui/clients/sharedHelpers.js";
+	buildFilterQueryFromFacets,
+	confirmDestructiveAction,
+	downloadTextFile,
+	installRovingFocusFallback,
+	nextWorkspaceInstancePrefix,
+	readQuickstartVisible,
+	resolveInitialTheme,
+	writeQuickstartVisible,
+} from "@/presentation/ui/workspace/workspaceHelpers.js";
 
 export interface MountGraphPlatformWorkspaceOptions {
 	title?: string;
@@ -62,92 +84,17 @@ export interface MountGraphPlatformWorkspaceOptions {
 	initialTable?: string;
 	initialView?: ViewPluginId;
 	initialSnapshotKey?: string;
+	initialAudience?: UiAudienceMode;
+	initialDensity?: UiDensityMode;
 }
 
 export interface GraphPlatformWorkspaceHandle {
 	refresh(): Promise<void>;
 	selectTable(tableIdentifier: string): Promise<void>;
 	selectView(viewId: ViewPluginId): void;
+	setAudience(audience: UiAudienceMode): void;
+	setDensity(density: UiDensityMode): void;
 	destroy(): void;
-}
-
-function installRovingFocusFallback(
-	container: HTMLElement,
-	selector: string,
-	orientation: "horizontal" | "vertical" = "horizontal",
-): void {
-	if (typeof HTMLElement !== "undefined" && "focusGroup" in HTMLElement.prototype) {
-		return;
-	}
-	const getItems = (): HTMLElement[] =>
-		Array.from(container.querySelectorAll<HTMLElement>(selector)).filter(
-			(el) => !el.hidden,
-		);
-	const syncIndices = (): void => {
-		const items = getItems();
-		const active =
-			items.find((el) => el.getAttribute("aria-selected") === "true") ??
-			items[0];
-		for (const item of items) {
-			item.tabIndex = item === active ? 0 : -1;
-		}
-	};
-	syncIndices();
-	container.addEventListener("focusin", (event) => {
-		const target = event.target as HTMLElement | null;
-		const items = getItems();
-		if (target && items.includes(target)) {
-			for (const item of items) item.tabIndex = item === target ? 0 : -1;
-		}
-	});
-	container.addEventListener("keydown", (event) => {
-		const items = getItems();
-		if (items.length === 0) return;
-		const currentIdx = items.indexOf(document.activeElement as HTMLElement);
-		if (currentIdx < 0) return;
-		const nextKey = orientation === "horizontal" ? "ArrowRight" : "ArrowDown";
-		const prevKey = orientation === "horizontal" ? "ArrowLeft" : "ArrowUp";
-		let targetIdx = -1;
-		if (event.key === nextKey) targetIdx = (currentIdx + 1) % items.length;
-		else if (event.key === prevKey)
-			targetIdx = (currentIdx - 1 + items.length) % items.length;
-		else if (event.key === "Home") targetIdx = 0;
-		else if (event.key === "End") targetIdx = items.length - 1;
-		if (targetIdx >= 0) {
-			event.preventDefault();
-			const target = items[targetIdx];
-			if (target) {
-				target.tabIndex = 0;
-				target.focus();
-			}
-		}
-	});
-}
-
-function buildFilterQueryFromFacets(facets: Record<string, string>): string | undefined {
-	const entries = Object.entries(facets).filter(([, v]) => v.length > 0);
-	if (entries.length === 0) return undefined;
-	return entries.map(([k, v]) => `${k}:"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`).join(" AND ");
-}
-
-function downloadTextFile(filename: string, content: string, mimeType: string): boolean {
-	if (typeof document === "undefined" || typeof URL === "undefined") {
-		return false;
-	}
-	if (typeof URL.createObjectURL !== "function") {
-		return false;
-	}
-	const blob = new Blob([content], { type: mimeType });
-	const url = URL.createObjectURL(blob);
-	const anchor = document.createElement("a");
-	anchor.href = url;
-	anchor.download = filename;
-	anchor.style.display = "none";
-	document.body.append(anchor);
-	anchor.click();
-	anchor.remove();
-	setTimeout(() => URL.revokeObjectURL(url), 1000);
-	return true;
 }
 
 /**
@@ -155,6 +102,39 @@ function downloadTextFile(filename: string, content: string, mimeType: string): 
  * @responsibility 8대 시각화 플러그인과 단방향 ViewDataSlice/ViewIntent 루프를 조율하는 플랫폼 워크스페이스 셸
  * @invariants 비동기 refresh() 경합 시 refreshSeq 시퀀스 가드로 오래된 응답을 폐기한다
  */
+function decodeRowAttributes(
+	raw: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+	if (!raw) return {};
+	const out: Record<string, unknown> = {};
+	for (const [k, v] of Object.entries(raw)) {
+		if (typeof v === "string") {
+			out[k] = decodeHtmlEntities(v);
+		} else if (Array.isArray(v)) {
+			out[k] = v.map((item) =>
+				typeof item === "string" ? decodeHtmlEntities(item) : item,
+			);
+		} else {
+			out[k] = v;
+		}
+	}
+	return out;
+}
+
+function decodeOutlineTree(outline: IaOutlineResult | undefined): IaOutlineResult | undefined {
+	if (!outline) return undefined;
+	const walk = (node: IaOutlineNode): IaOutlineNode => ({
+		...node,
+		title: decodeOptionalHtmlEntities(node.title) ?? null,
+		content: decodeHtmlEntities(node.content),
+		children: node.children.map(walk),
+	});
+	return {
+		...outline,
+		roots: outline.roots.map(walk),
+	};
+}
+
 export function mountGraphPlatformWorkspace(
 	root: HTMLElement,
 	client: IGraphPlatformClient,
@@ -163,6 +143,7 @@ export function mountGraphPlatformWorkspace(
 	const editors = createDefaultFieldEditorRegistry();
 	const plugins: IVisualizationPlugin[] = createDefaultViewRegistry(editors, client);
 	const commandStack = new AuthoringCommandStack();
+	const instancePrefix = nextWorkspaceInstancePrefix();
 
 	let activeTableIdentifier: string | null = options.initialTable ?? null;
 	let activeViewId: ViewPluginId = options.initialView ?? "table";
@@ -177,8 +158,20 @@ export function mountGraphPlatformWorkspace(
 	let graphRelationTypes: string[] = [];
 	let groupByColumn: string | null = null;
 	let refreshSeq = 0;
+	let internalMutationDepth = 0;
+	let externalRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 	let railCollapsed = false;
+	let railSearchQuery = "";
 	let mountedPlugin: IVisualizationPlugin | null = null;
+
+	const withInternalMutation = async <T>(fn: () => Promise<T>): Promise<T> => {
+		internalMutationDepth += 1;
+		try {
+			return await fn();
+		} finally {
+			internalMutationDepth -= 1;
+		}
+	};
 
 	// Last fetched slice cache
 	let tables: PlatformTableSummary[] = [];
@@ -216,6 +209,7 @@ export function mountGraphPlatformWorkspace(
 	let diagramSvg: string | undefined;
 	let diagramDot: string | undefined;
 	let diagramGraphology: SerializedGraphologyGraph | undefined;
+	let currentSchemaGraphology: SerializedGraphologyGraph | undefined;
 	let currentAutoTemplates: AutoQueryTemplateSummary[] = [];
 	let currentTableDocs: PlatformTableDoc[] = [];
 	let currentRefCandidatesByTable: Record<
@@ -244,28 +238,23 @@ export function mountGraphPlatformWorkspace(
 		sortDirection: "ascending",
 		searchQuery: "",
 		groupByColumn: null,
+		graphRelationTypes: [],
 	};
 
 	root.replaceChildren();
 	const shell = document.createElement("div");
 	shell.className = "workspace-shell";
 
-	let uiTheme: "light" | "dark" = "light";
-	try {
-		if (
-			typeof localStorage !== "undefined" &&
-			localStorage.getItem("bun_graph_db_theme") === "dark"
-		) {
-			uiTheme = "dark";
-		}
-	} catch {
-		// ignore sandbox storage restrictions
-	}
+	let uiTheme: "light" | "dark" = resolveInitialTheme();
+	let uiAudience: UiAudienceMode = resolveInitialAudience(options.initialAudience);
+	let uiDensity: UiDensityMode = resolveInitialDensity(options.initialDensity);
 	shell.dataset.theme = uiTheme;
+	shell.dataset.audience = uiAudience;
+	shell.dataset.density = uiDensity;
 	if (typeof document !== "undefined" && document.documentElement) {
 		document.documentElement.dataset.theme = uiTheme;
 	}
-	let showQuickstart = true;
+	let showQuickstart = readQuickstartVisible();
 
 	// 1. Top Command Bar
 	const header = document.createElement("header");
@@ -298,14 +287,17 @@ export function mountGraphPlatformWorkspace(
 	tablist.setAttribute("focusgroup", "tablist nomemory");
 	tablist.setAttribute("aria-label", "Visualization views");
 	const tabButtons = new Map<ViewPluginId, HTMLButtonElement>();
+	const tabLabelSpans = new Map<ViewPluginId, HTMLSpanElement>();
 	for (const plugin of plugins) {
 		const tab = document.createElement("button");
 		tab.type = "button";
 		tab.className = "view-tab";
 		tab.dataset.viewId = plugin.id;
+		const labelSpan = document.createElement("span");
+		labelSpan.textContent = plugin.label;
 		tab.append(
 			createUiIcon(plugin.id as UiIconName) as unknown as Node,
-			plugin.label,
+			labelSpan,
 		);
 		tab.setAttribute("aria-selected", plugin.id === activeViewId ? "true" : "false");
 		if (plugin.id === activeViewId) tab.setAttribute("focusgroupstart", "");
@@ -313,9 +305,10 @@ export function mountGraphPlatformWorkspace(
 			selectView(plugin.id);
 		});
 		tabButtons.set(plugin.id, tab);
+		tabLabelSpans.set(plugin.id, labelSpan);
 		tablist.append(tab);
 	}
-	installRovingFocusFallback(tablist, ".view-tab", "horizontal");
+	const tabFocusHandle = installRovingFocusFallback(tablist, ".view-tab", "horizontal");
 	topCenter.append(tablist);
 
 	const topRight = document.createElement("div");
@@ -352,7 +345,27 @@ export function mountGraphPlatformWorkspace(
 	saveViewBtn.textContent = "Save View";
 	authorGroup.append(newBtn, saveViewBtn);
 
-	actionToolbar.append(undoGroup, sep1, authorGroup);
+	const audienceSwitch = document.createElement("div");
+	audienceSwitch.className = "audience-switch";
+	audienceSwitch.setAttribute("role", "group");
+	audienceSwitch.setAttribute("aria-label", "화면 모드 전환");
+	const userModeBtn = document.createElement("button");
+	userModeBtn.type = "button";
+	userModeBtn.className = "audience-switch__btn";
+	userModeBtn.dataset.audience = "user";
+	userModeBtn.textContent = "일반";
+	const devModeBtn = document.createElement("button");
+	devModeBtn.type = "button";
+	devModeBtn.className = "audience-switch__btn";
+	devModeBtn.dataset.audience = "developer";
+	devModeBtn.textContent = "개발자";
+	audienceSwitch.append(userModeBtn, devModeBtn);
+
+	let snapSepRef: HTMLSpanElement | null = null;
+	let snapGroupRef: HTMLDivElement | null = null;
+	let authBtnRef: HTMLButtonElement | null = null;
+
+	actionToolbar.append(audienceSwitch, undoGroup, sep1, authorGroup);
 
 	if (client.saveSnapshot) {
 		const sep2 = document.createElement("span");
@@ -387,18 +400,22 @@ export function mountGraphPlatformWorkspace(
 			}
 		});
 		snapGroup.append(saveSnapBtn, restoreSnapBtn);
+		snapSepRef = sep2;
+		snapGroupRef = snapGroup;
 		actionToolbar.append(sep2, snapGroup);
 	}
 
 	if (client.setAuthToken) {
+		const authPopoverId = `${instancePrefix}auth-popover`;
 		const authBtn = document.createElement("button");
 		authBtn.type = "button";
-		authBtn.setAttribute("popovertarget", "platform-auth-popover");
+		authBtn.setAttribute("popovertarget", authPopoverId);
 		authBtn.textContent = "Token";
+		authBtnRef = authBtn;
 		actionToolbar.append(authBtn);
 
 		const authPop = document.createElement("div");
-		authPop.id = "platform-auth-popover";
+		authPop.id = authPopoverId;
 		authPop.setAttribute("popover", "auto");
 		authPop.className = "platform-popover";
 		const authForm = document.createElement("form");
@@ -466,17 +483,38 @@ export function mountGraphPlatformWorkspace(
 	helpToggleBtn.type = "button";
 	helpToggleBtn.className = "ghost";
 	helpToggleBtn.append(createUiIcon("help") as unknown as Node, "사용법");
-	helpToggleBtn.setAttribute("aria-pressed", "true");
+	helpToggleBtn.setAttribute("aria-pressed", String(showQuickstart));
 	helpToggleBtn.addEventListener("click", () => {
 		showQuickstart = !showQuickstart;
 		quickstartEl.hidden = !showQuickstart;
 		helpToggleBtn.setAttribute("aria-pressed", String(showQuickstart));
+		writeQuickstartVisible(showQuickstart);
 	});
+
+	const densityBtn = document.createElement("button");
+	densityBtn.type = "button";
+	densityBtn.className = "ghost";
+	densityBtn.dataset.densityToggle = "true";
+	const syncDensityBtn = (): void => {
+		densityBtn.textContent =
+			uiDensity === "comfortable" ? "편안하게" : "촘촘하게";
+		densityBtn.setAttribute(
+			"aria-pressed",
+			uiDensity === "compact" ? "true" : "false",
+		);
+		densityBtn.setAttribute(
+			"aria-label",
+			uiDensity === "comfortable"
+				? "Switch to compact table density"
+				: "Switch to comfortable table density",
+		);
+	};
+	syncDensityBtn();
 
 	const refreshBtn = document.createElement("button");
 	refreshBtn.type = "button";
 	refreshBtn.append(createUiIcon("refresh") as unknown as Node, "새로고침");
-	actionToolbar.append(themeBtn, helpToggleBtn, refreshBtn);
+	actionToolbar.append(densityBtn, themeBtn, helpToggleBtn, refreshBtn);
 	installRovingFocusFallback(actionToolbar, "button", "horizontal");
 
 	topRight.append(actionToolbar);
@@ -498,22 +536,41 @@ export function mountGraphPlatformWorkspace(
 	stageToolbar.className = "stage-toolbar";
 	const searchForm = document.createElement("form");
 	searchForm.className = "chip-list";
+	const searchWrap = document.createElement("div");
+	searchWrap.className = "search-input-wrap";
 	const searchInput = document.createElement("input");
 	searchInput.type = "search";
-	searchInput.placeholder = "Search rows, titles, attributes (Cmd+K for Quick Capture)...";
+	searchInput.placeholder = "제목, 내용, 속성 검색... (/ 포커스 · ⌘K 빠른 추가)";
 	searchInput.setAttribute("aria-label", "Search active table");
-	searchInput.style.minInlineSize = "240px";
+	const searchClearBtn = document.createElement("button");
+	searchClearBtn.type = "button";
+	searchClearBtn.className = "ghost search-clear-btn";
+	searchClearBtn.setAttribute("aria-label", "Clear search query");
+	searchClearBtn.textContent = "×";
+	searchClearBtn.hidden = true;
+	searchInput.addEventListener("input", () => {
+		searchClearBtn.hidden = searchInput.value.length === 0;
+	});
+	searchClearBtn.addEventListener("click", async () => {
+		searchInput.value = "";
+		searchQuery = "";
+		searchClearBtn.hidden = true;
+		await refresh();
+		setStatus("Cleared search query.");
+	});
+	searchWrap.append(searchInput, searchClearBtn);
 	const searchBtn = document.createElement("button");
 	searchBtn.type = "submit";
-	searchBtn.textContent = "Search";
+	searchBtn.textContent = "검색";
 	const kpiStrip = document.createElement("div");
 	kpiStrip.className = "kpi-strip";
-	searchForm.append(searchInput, searchBtn);
+	searchForm.append(searchWrap, searchBtn);
 	stageToolbar.append(searchForm, kpiStrip);
 
 	const quickstartEl = document.createElement("div");
 	quickstartEl.className = "quickstart-strip";
 	quickstartEl.setAttribute("aria-label", "3단계 빠른 시작 가이드");
+	quickstartEl.hidden = !showQuickstart;
 	const makeQuickStep = (
 		num: string,
 		title: string,
@@ -547,6 +604,7 @@ export function mountGraphPlatformWorkspace(
 		showQuickstart = false;
 		quickstartEl.hidden = true;
 		helpToggleBtn.setAttribute("aria-pressed", "false");
+		writeQuickstartVisible(false);
 	});
 	quickstartEl.append(
 		makeQuickStep(
@@ -667,8 +725,91 @@ export function mountGraphPlatformWorkspace(
 		(errMsg) => setStatus(errMsg, true),
 	);
 
+	const renderTableNavItems = (listHost: HTMLElement): void => {
+		listHost.replaceChildren();
+		const q = railSearchQuery.trim().toLowerCase();
+		const filteredTables = q
+			? tables.filter(
+					(t) =>
+						t.identifier.toLowerCase().includes(q) ||
+						humanizeTableLabel(t.identifier).toLowerCase().includes(q),
+				)
+			: tables;
+		const { userTables, systemTables } = classifyTablesForAudience(
+			filteredTables,
+			activeTableIdentifier,
+		);
+
+		const makeTableNavLi = (
+			t: PlatformTableSummary,
+			useHumanLabel: boolean,
+		): HTMLLIElement => {
+			const li = document.createElement("li");
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = `nav-item-btn${t.identifier === activeTableIdentifier ? " is-active" : ""}`;
+			btn.title = t.description?.trim()
+				? `${t.identifier} — ${t.description.trim()}`
+				: t.identifier;
+			const nameSpan = document.createElement("span");
+			nameSpan.textContent = useHumanLabel
+				? humanizeTableLabel(t.identifier)
+				: t.identifier;
+			const countBadge = document.createElement("span");
+			countBadge.className = "badge";
+			countBadge.textContent = String(t.nodeCount);
+			btn.append(nameSpan, countBadge);
+			btn.addEventListener("click", () => {
+				void selectTable(t.identifier);
+			});
+			li.append(btn);
+			return li;
+		};
+
+		const useHumanLabels = uiAudience === "user";
+		if (userTables.length > 0) {
+			const userList = document.createElement("ul");
+			userList.className = "nav-list";
+			for (const t of userTables) {
+				userList.append(makeTableNavLi(t, useHumanLabels));
+			}
+			listHost.append(userList);
+		} else if (systemTables.length === 0) {
+			const emptyMsg = document.createElement("p");
+			emptyMsg.className = "muted";
+			emptyMsg.style.fontSize = "0.78rem";
+			emptyMsg.textContent = q
+				? "일치하는 표가 없습니다."
+				: "표가 없습니다. '+ Table'로 새 표를 만들어 보세요.";
+			listHost.append(emptyMsg);
+		}
+
+		if (systemTables.length > 0) {
+			const sysDetails = document.createElement("details");
+			sysDetails.className = "rail-system-group";
+			const hasActiveSystem = systemTables.some(
+				(t) => t.identifier === activeTableIdentifier,
+			);
+			sysDetails.open =
+				uiAudience === "developer" ||
+				userTables.length === 0 ||
+				hasActiveSystem ||
+				q.length > 0;
+			const sysSummary = document.createElement("summary");
+			sysSummary.textContent = `시스템 · 워크플로우 표 (${systemTables.length})`;
+			const sysList = document.createElement("ul");
+			sysList.className = "nav-list";
+			for (const t of systemTables) {
+				sysList.append(makeTableNavLi(t, useHumanLabels));
+			}
+			sysDetails.append(sysSummary, sysList);
+			listHost.append(sysDetails);
+		}
+	};
+
 	const renderLeftRail = (): void => {
 		leftRail.replaceChildren();
+		const policy = getWorkspaceAudiencePolicy(uiAudience);
 
 		// Tables section
 		const tableSec = document.createElement("section");
@@ -678,7 +819,8 @@ export function mountGraphPlatformWorkspace(
 		const tableTitle = document.createElement("h2");
 		tableTitle.className = "rail-section-title";
 		tableTitle.style.margin = "0";
-		tableTitle.textContent = "내 표 목록 (Tables)";
+		tableTitle.textContent =
+			uiAudience === "user" ? "내 표 목록" : "내 표 목록 (Tables)";
 		const addTableBtn = document.createElement("button");
 		addTableBtn.type = "button";
 		addTableBtn.className = "ghost";
@@ -687,32 +829,25 @@ export function mountGraphPlatformWorkspace(
 			schemaBuilder.open(currentSlice, "table");
 		});
 		tableHeaderRow.append(tableTitle, addTableBtn);
-		const tableList = document.createElement("ul");
-		tableList.className = "nav-list";
+		tableSec.append(tableHeaderRow);
 
-		const visibleTables = tables.filter(
-			(t) =>
-				t.identifier !== UI_VIEWS_TABLE_IDENTIFIER ||
-				activeTableIdentifier === UI_VIEWS_TABLE_IDENTIFIER,
-		);
-		for (const t of visibleTables) {
-			const li = document.createElement("li");
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = `nav-item-btn${t.identifier === activeTableIdentifier ? " is-active" : ""}`;
-			const nameSpan = document.createElement("span");
-			nameSpan.textContent = t.identifier;
-			const countBadge = document.createElement("span");
-			countBadge.className = "badge";
-			countBadge.textContent = String(t.nodeCount);
-			btn.append(nameSpan, countBadge);
-			btn.addEventListener("click", () => {
-				void selectTable(t.identifier);
+		const listHost = document.createElement("div");
+		if (tables.length >= 4) {
+			const railFilter = document.createElement("input");
+			railFilter.type = "search";
+			railFilter.className = "rail-search-input field-input";
+			railFilter.placeholder = "표 찾기...";
+			railFilter.setAttribute("aria-label", "표 목록 필터");
+			railFilter.value = railSearchQuery;
+			railFilter.addEventListener("input", () => {
+				railSearchQuery = railFilter.value;
+				renderTableNavItems(listHost);
 			});
-			li.append(btn);
-			tableList.append(li);
+			tableSec.append(railFilter);
 		}
-		tableSec.append(tableHeaderRow, tableList);
+
+		renderTableNavItems(listHost);
+		tableSec.append(listHost);
 		leftRail.append(tableSec);
 
 		// Topic Tree section
@@ -787,7 +922,14 @@ export function mountGraphPlatformWorkspace(
 				delBtn.textContent = "×";
 				delBtn.setAttribute("aria-label", `Delete saved view ${sv.name}`);
 				delBtn.addEventListener("click", async () => {
-					await client.deleteSavedView(sv.id);
+					if (
+						!confirmDestructiveAction(
+							`저장한 화면 '${sv.name}'을(를) 영구 삭제할까요?`,
+						)
+					) {
+						return;
+					}
+					await withInternalMutation(() => client.deleteSavedView(sv.id));
 					await refresh();
 					setStatus(`Deleted saved view '${sv.name}'.`);
 				});
@@ -798,86 +940,114 @@ export function mountGraphPlatformWorkspace(
 		viewSec.append(viewTitle, viewList);
 		leftRail.append(viewSec);
 
-		// Presets section
-		const presetSec = document.createElement("section");
-		const presetTitle = document.createElement("h2");
-		presetTitle.className = "rail-section-title";
-		presetTitle.textContent = "샘플 표 묶음 깔기";
-		const presetList = document.createElement("div");
-		presetList.className = "chip-list";
-		for (const preset of [
-			"knowledge",
-			"product-spec",
-			"decision-log",
-		] as PresetBlueprintName[]) {
-			const btn = document.createElement("button");
-			btn.type = "button";
-			btn.className = "facet-chip";
-			btn.textContent = preset;
-			btn.addEventListener("click", () => {
-				void handleIntent({ type: "apply-preset", preset });
-			});
-			presetList.append(btn);
+		// Presets section (Developer mode only)
+		if (policy.showDevControls) {
+			const presetSec = document.createElement("section");
+			const presetTitle = document.createElement("h2");
+			presetTitle.className = "rail-section-title";
+			presetTitle.textContent = "샘플 표 묶음 깔기";
+			const presetList = document.createElement("div");
+			presetList.className = "chip-list";
+			for (const preset of [
+				"knowledge",
+				"product-spec",
+				"decision-log",
+			] as PresetBlueprintName[]) {
+				const btn = document.createElement("button");
+				btn.type = "button";
+				btn.className = "facet-chip";
+				btn.textContent = preset;
+				btn.addEventListener("click", () => {
+					void handleIntent({ type: "apply-preset", preset });
+				});
+				presetList.append(btn);
+			}
+			presetSec.append(presetTitle, presetList);
+			leftRail.append(presetSec);
 		}
-		presetSec.append(presetTitle, presetList);
-		leftRail.append(presetSec);
 	};
 
 	const renderKpis = (): void => {
+		const policy = getWorkspaceAudiencePolicy(uiAudience);
 		kpiStrip.replaceChildren();
 		const addPill = (label: string, val: string): void => {
 			const span = document.createElement("span");
 			span.className = "kpi-pill";
-			span.textContent = `${label}: ${val}`;
+			span.textContent = label ? `${label}: ${val}` : val;
 			kpiStrip.append(span);
 		};
-		addPill("Tables", String(tables.length));
-		addPill("Table", currentSlice.table?.identifier ?? "none");
-		addPill("Rows", String(currentSlice.rows.length));
-		addPill("Cols", String(currentSlice.columns.length));
-		if (currentSlice.activeSubtreeRootId) {
-			addPill("Subtree", `#${currentSlice.activeSubtreeRootId}`);
+		if (uiAudience === "user") {
+			addPill("", `총 ${currentSlice.rows.length}건`);
+			if (currentSlice.activeSubtreeRootId) {
+				addPill("폴더", `#${currentSlice.activeSubtreeRootId}`);
+			}
+		} else {
+			addPill("Tables", String(tables.length));
+			addPill("Table", currentSlice.table?.identifier ?? "none");
+			addPill("Rows", String(currentSlice.rows.length));
+			addPill("Cols", String(currentSlice.columns.length));
+			if (currentSlice.activeSubtreeRootId) {
+				addPill("Subtree", `#${currentSlice.activeSubtreeRootId}`);
+			}
 		}
 
 		tableContextStrip.replaceChildren();
 		if (currentSlice.table) {
+			const activeTbl = currentSlice.table;
 			const ctxMain = document.createElement("div");
 			ctxMain.className = "table-context-strip__main";
 			const tblBadge = document.createElement("span");
 			tblBadge.className = "badge badge--accent";
-			tblBadge.textContent = currentSlice.table.identifier;
+			tblBadge.textContent =
+				uiAudience === "user"
+					? humanizeTableLabel(activeTbl.identifier)
+					: activeTbl.identifier;
+			tblBadge.title = activeTbl.identifier;
 			const descSpan = document.createElement("span");
-			descSpan.className = currentSlice.table.description?.trim()
+			descSpan.className = activeTbl.description?.trim()
 				? "table-context-strip__desc"
 				: "table-context-strip__desc is-missing";
 			descSpan.textContent =
-				currentSlice.table.description?.trim() ||
-				"이 표의 설명이 아직 없습니다. '설명서'에서 한줄 소개를 추가해 보세요.";
+				activeTbl.description?.trim() ||
+				(uiAudience === "user"
+					? "이 표에 대한 한줄 설명을 추가하면 구성원이 쉽게 이해할 수 있어요."
+					: "이 표의 설명이 아직 없습니다. '설명서'에서 한줄 소개를 추가해 보세요.");
 			ctxMain.append(tblBadge, descSpan);
 
 			const ctxMeta = document.createElement("div");
 			ctxMeta.className = "table-context-strip__meta";
-			const explainedCount = currentSlice.columns.filter((c) =>
-				Boolean(c.description?.trim()),
-			).length;
-			const colInfo = document.createElement("span");
-			colInfo.className = "kpi-pill";
-			colInfo.textContent = `설명된 컬럼 ${explainedCount}/${currentSlice.columns.length}`;
-			const activeDocCount = new Set(
-				(currentSlice.tableDocs ?? [])
-					.filter((d) => d.isActive)
-					.map((d) => d.category),
-			).size;
-			const docInfo = document.createElement("span");
-			docInfo.className = "kpi-pill";
-			docInfo.textContent = `문서 ${activeDocCount}종`;
+			if (policy.showDevControls) {
+				const explainedCount = currentSlice.columns.filter((c) =>
+					Boolean(c.description?.trim()),
+				).length;
+				const colInfo = document.createElement("span");
+				colInfo.className = "kpi-pill";
+				colInfo.textContent = `설명된 컬럼 ${explainedCount}/${currentSlice.columns.length}`;
+				const activeDocCount = new Set(
+					(currentSlice.tableDocs ?? [])
+						.filter((d) => d.isActive)
+						.map((d) => d.category),
+				).size;
+				const docInfo = document.createElement("span");
+				docInfo.className = "kpi-pill";
+				docInfo.textContent = `문서 ${activeDocCount}종`;
+				ctxMeta.append(colInfo, docInfo);
+			}
+			const quickAddBtn = document.createElement("button");
+			quickAddBtn.type = "button";
+			quickAddBtn.textContent = "+ 항목 추가";
+			quickAddBtn.addEventListener("click", () => {
+				quickCapture.open(currentSlice, "row");
+			});
 			const openDocsBtn = document.createElement("button");
 			openDocsBtn.type = "button";
-			openDocsBtn.textContent = "설명서 관리";
+			openDocsBtn.className = "ghost";
+			openDocsBtn.textContent =
+				uiAudience === "user" ? "설명서" : "설명서 관리";
 			openDocsBtn.addEventListener("click", () => {
 				selectView("docs");
 			});
-			ctxMeta.append(colInfo, docInfo, openDocsBtn);
+			ctxMeta.append(quickAddBtn, openDocsBtn);
 			tableContextStrip.append(ctxMain, ctxMeta);
 			tableContextStrip.hidden = false;
 		} else {
@@ -902,20 +1072,47 @@ export function mountGraphPlatformWorkspace(
 		);
 	};
 
+	const syncAudienceShellChrome = (): void => {
+		const policy = getWorkspaceAudiencePolicy(uiAudience);
+		shell.dataset.audience = uiAudience;
+		shell.dataset.density = uiDensity;
+		userModeBtn.setAttribute(
+			"aria-pressed",
+			uiAudience === "user" ? "true" : "false",
+		);
+		devModeBtn.setAttribute(
+			"aria-pressed",
+			uiAudience === "developer" ? "true" : "false",
+		);
+		verBadge.hidden = !policy.showDevBadges;
+		modeBadge.hidden = !policy.showDevBadges;
+		rawDetails.hidden = !policy.showDevControls;
+		saveViewBtn.hidden = !policy.showDevControls;
+		if (snapSepRef) snapSepRef.hidden = !policy.showDevControls;
+		if (snapGroupRef) snapGroupRef.hidden = !policy.showDevControls;
+		if (authBtnRef) authBtnRef.hidden = !policy.showDevControls;
+		currentSlice = { ...currentSlice, uiAudience, uiDensity };
+	};
+
 	const updateViewTabs = (): void => {
+		const policy = getWorkspaceAudiencePolicy(uiAudience);
 		for (const plugin of plugins) {
 			const btn = tabButtons.get(plugin.id);
 			if (!btn) continue;
-			const supported = plugin.supports(
-				currentSlice.table,
-				currentSlice.columns,
-				currentSlice,
-			);
+			const labelSpan = tabLabelSpans.get(plugin.id);
+			if (labelSpan) {
+				labelSpan.textContent = policy.viewLabels[plugin.id] ?? plugin.label;
+			}
+			const allowed = isViewAllowedInAudience(plugin.id, uiAudience);
+			const supported =
+				allowed &&
+				plugin.supports(currentSlice.table, currentSlice.columns, currentSlice);
 			btn.hidden = !supported;
 			const isSelected = plugin.id === activeViewId;
 			btn.setAttribute("aria-selected", isSelected ? "true" : "false");
 			btn.toggleAttribute("focusgroupstart", isSelected);
 		}
+		tabFocusHandle.sync();
 	};
 
 	const renderActivePlugin = (): void => {
@@ -924,6 +1121,7 @@ export function mountGraphPlatformWorkspace(
 			plugins.find(
 				(p) =>
 					p.id === activeViewId &&
+					isViewAllowedInAudience(p.id, uiAudience) &&
 					p.supports(currentSlice.table, currentSlice.columns, currentSlice),
 			) ?? plugins[0];
 		if (!targetPlugin) return;
@@ -948,11 +1146,40 @@ export function mountGraphPlatformWorkspace(
 		inspector.render(selectedRow, currentSlice);
 	};
 
+	const computeErdInputs = async (
+		schemaTables: readonly PlatformTableSummary[],
+		activeTable: PlatformTableSummary | null,
+		activeCols: readonly import("@/domain/value-objects/ColumnConfig.js").TableColumnSummary[],
+	): Promise<ErdSchemaTableInput[]> => {
+		return await Promise.all(
+			schemaTables.map(async (t) => ({
+				id: t.id,
+				identifier: t.identifier,
+				description: t.description,
+				nodeCount: t.nodeCount,
+				columns:
+					t.id === activeTable?.id
+						? [...activeCols]
+						: await client
+								.getTableColumns(t.identifier)
+								.then((p) => p?.columns ?? [])
+								.catch(() => []),
+			})),
+		);
+	};
+
 	const refresh = async (): Promise<void> => {
+		if (externalRefreshTimer) {
+			clearTimeout(externalRefreshTimer);
+			externalRefreshTimer = null;
+		}
 		const seq = ++refreshSeq;
 		const fetchedTables = await client.inspectArchitecture();
 		if (seq !== refreshSeq) return;
-		tables = fetchedTables;
+		tables = fetchedTables.map((t) => ({
+			...t,
+			description: decodeOptionalHtmlEntities(t.description) ?? null,
+		}));
 		if (
 			!activeTableIdentifier ||
 			!tables.some((t) => t.identifier === activeTableIdentifier)
@@ -989,7 +1216,9 @@ export function mountGraphPlatformWorkspace(
 				: Promise.resolve(null),
 			client.listRelations(activeTable?.identifier).catch(() => []),
 			client.listRelationTypes().catch(() => []),
-			client.auditArchitecture().catch(() => undefined),
+			activeViewId === "audit"
+				? client.auditArchitecture().catch(() => undefined)
+				: Promise.resolve(currentAudit),
 			client.listSavedViews().catch(() => []),
 			tables.some((t) => t.identifier === "ia_topics")
 				? client
@@ -1006,17 +1235,17 @@ export function mountGraphPlatformWorkspace(
 		currentRelationTypes = relationTypes;
 		currentAudit = audit;
 		savedViews = views;
-		currentTopicOutline = topicOutline;
+		currentTopicOutline = decodeOutlineTree(topicOutline);
 		currentTableDocs = tableDocs;
 
 		const rows: PlatformRow[] = (queryRes?.hits ?? []).map((hit) => ({
 			id: hit.node.id,
 			tableId: hit.node.tableId,
 			tableIdentifier: queryRes?.tableIdentifier ?? activeTable?.identifier ?? "",
-			title: hit.node.title ?? null,
-			content: hit.node.content,
-			description: hit.node.description ?? null,
-			attributes: hit.node.attributes ?? {},
+			title: decodeOptionalHtmlEntities(hit.node.title ?? null) ?? null,
+			content: decodeHtmlEntities(hit.node.content),
+			description: decodeOptionalHtmlEntities(hit.node.description ?? null) ?? null,
+			attributes: decodeRowAttributes(hit.node.attributes),
 			createdAt: hit.node.createdAt,
 			updatedAt: hit.node.updatedAt,
 			score: hit.combinedScore,
@@ -1029,16 +1258,18 @@ export function mountGraphPlatformWorkspace(
 			(activeViewId === "outline" ||
 				(activeTable.treeValidation?.totalEdges ?? 0) > 0)
 		) {
-			currentOutline = await client
-				.getOutline({ tableIdentifier: activeTable.identifier, maxDepth: 6 })
-				.catch(() => undefined);
+			currentOutline = decodeOutlineTree(
+				await client
+					.getOutline({ tableIdentifier: activeTable.identifier, maxDepth: 6 })
+					.catch(() => undefined),
+			);
 		} else {
 			currentOutline = undefined;
 		}
 		if (seq !== refreshSeq) return;
 
-		if (activeTable) {
-			currentGraph = await client
+		if (activeTable && activeViewId === "graph") {
+			const rawGraph = await client
 				.getDependencyGraph({
 					tableIdentifier: activeTable.identifier,
 					focusNodeId: focusGraphNodeId ?? selectedNodeId ?? undefined,
@@ -1046,7 +1277,16 @@ export function mountGraphPlatformWorkspace(
 						graphRelationTypes.length > 0 ? graphRelationTypes : undefined,
 				})
 				.catch(() => undefined);
-		} else {
+			currentGraph = rawGraph
+				? {
+						...rawGraph,
+						nodes: rawGraph.nodes.map((n) => ({
+							...n,
+							label: decodeHtmlEntities(n.label),
+						})),
+					}
+				: undefined;
+		} else if (!activeTable) {
 			currentGraph = undefined;
 		}
 		if (seq !== refreshSeq) return;
@@ -1065,7 +1305,13 @@ export function mountGraphPlatformWorkspace(
 					.catch(() => ({ hits: [], total: 0 })),
 				client.getMemoryStats().catch(() => undefined),
 			]);
-			currentMemoryHits = recallRes.hits;
+			currentMemoryHits = recallRes.hits.map((h) => ({
+				...h,
+				memory: {
+					...h.memory,
+					content: decodeHtmlEntities(h.memory.content),
+				},
+			}));
 			currentMemoryStats = memStats;
 		} else {
 			currentMemoryHits = [];
@@ -1086,17 +1332,21 @@ export function mountGraphPlatformWorkspace(
 		if (seq !== refreshSeq) return;
 
 		if (!diagramCapabilitiesLoaded && activeViewId === "graph") {
-			diagramCapabilitiesLoaded = true;
 			if (client.getDiagramCapabilities) {
-				diagramCapabilities = await client
-					.getDiagramCapabilities()
-					.catch((err) => ({
+				try {
+					diagramCapabilities = await client.getDiagramCapabilities();
+					diagramCapabilitiesLoaded = true;
+				} catch (err) {
+					diagramCapabilities = {
 						available: false,
 						dotAvailable: false,
 						themes: GRAPHIFORGE_THEME_PRESETS,
 						routingModes: GRAPHIFORGE_ROUTING_MODES,
 						reason: err instanceof Error ? err.message : String(err),
-					}));
+					};
+				}
+			} else {
+				diagramCapabilitiesLoaded = true;
 			}
 			if (seq !== refreshSeq) return;
 		}
@@ -1137,7 +1387,7 @@ export function mountGraphPlatformWorkspace(
 						.catch(() => null);
 					const list = (fkRes?.hits ?? []).map((h) => ({
 						id: h.node.id,
-						label: `${h.node.title || h.node.content.slice(0, 28) || `#${h.node.id}`} (#${h.node.id})`,
+						label: `${decodeHtmlEntities(h.node.title || h.node.content.slice(0, 28) || `#${h.node.id}`)} (#${h.node.id})`,
 					}));
 					return [targetIdent, list] as const;
 				}),
@@ -1157,25 +1407,58 @@ export function mountGraphPlatformWorkspace(
 			currentAutoTemplates = [];
 		}
 
-		if (activeViewId === "graph") {
-			const schemaTables = tables.filter(
-				(t) => t.identifier !== UI_VIEWS_TABLE_IDENTIFIER,
-			);
-			if (diagramMode === "erd" && schemaTables.length > 0) {
-				const erdInputs: ErdSchemaTableInput[] = await Promise.all(
-					schemaTables.map(async (t) => ({
-						id: t.id,
-						identifier: t.identifier,
-						description: t.description,
-						nodeCount: t.nodeCount,
-						columns:
-							t.id === activeTable?.id
-								? (columnProfile?.columns ?? [])
-								: await client
-										.getTableColumns(t.identifier)
-										.then((p) => p?.columns ?? [])
-										.catch(() => []),
-					})),
+		const needsSchemaGraphology =
+			activeViewId === "docs" ||
+			(activeViewId === "graph" && diagramMode === "erd");
+		const schemaTables = tables.filter(
+			(t) => t.identifier !== UI_VIEWS_TABLE_IDENTIFIER,
+		);
+		if (needsSchemaGraphology && schemaTables.length > 0) {
+			let fetchedServerGraphology = false;
+			if (client.getGraphologyGraph) {
+				try {
+					currentSchemaGraphology = await client.getGraphologyGraph({
+						mode: "schema",
+					});
+					fetchedServerGraphology = true;
+				} catch {
+					fetchedServerGraphology = false;
+				}
+				if (seq !== refreshSeq) return;
+			}
+			if (!fetchedServerGraphology) {
+				const erdInputs = await computeErdInputs(
+					schemaTables,
+					activeTable,
+					columnProfile?.columns ?? [],
+				);
+				if (seq !== refreshSeq) return;
+				const nodeTableById = new Map(
+					rows.map((r) => [r.id, r.tableIdentifier]),
+				);
+				const erdRelations = buildSchemaErdRelations(
+					erdInputs,
+					currentRelations,
+					nodeTableById,
+				);
+				currentSchemaGraphology = exportSchemaToGraphology(
+					erdInputs,
+					erdRelations,
+				);
+				if (activeViewId === "graph" && diagramMode === "erd") {
+					diagramDot = exportSchemaToErdDot(erdInputs, erdRelations, {
+						rankdir: diagramRankdir,
+					});
+				}
+			} else if (
+				activeViewId === "graph" &&
+				diagramMode === "erd" &&
+				diagramRenderer === "builtin"
+			) {
+				const erdInputs = await computeErdInputs(
+					schemaTables,
+					activeTable,
+					columnProfile?.columns ?? [],
 				);
 				if (seq !== refreshSeq) return;
 				const nodeTableById = new Map(
@@ -1189,14 +1472,12 @@ export function mountGraphPlatformWorkspace(
 				diagramDot = exportSchemaToErdDot(erdInputs, erdRelations, {
 					rankdir: diagramRankdir,
 				});
-				if (client.getGraphologyGraph) {
-					diagramGraphology = await client
-						.getGraphologyGraph({ mode: "schema" })
-						.catch(() => exportSchemaToGraphology(erdInputs, erdRelations));
-					if (seq !== refreshSeq) return;
-				} else {
-					diagramGraphology = exportSchemaToGraphology(erdInputs, erdRelations);
-				}
+			}
+		}
+
+		if (activeViewId === "graph") {
+			if (diagramMode === "erd" && schemaTables.length > 0) {
+				diagramGraphology = currentSchemaGraphology;
 			} else if (activeTable) {
 				const subgraph =
 					currentGraph ??
@@ -1252,8 +1533,13 @@ export function mountGraphPlatformWorkspace(
 			sortDirection,
 			searchQuery,
 			groupByColumn,
+			graphRelationTypes: [...graphRelationTypes],
+			schemaGraphology: currentSchemaGraphology,
+			uiAudience,
+			uiDensity,
 		};
 
+		syncAudienceShellChrome();
 		renderLeftRail();
 		renderKpis();
 		renderActivePlugin();
@@ -1321,8 +1607,11 @@ export function mountGraphPlatformWorkspace(
 	};
 
 	const selectView = (viewId: ViewPluginId): void => {
-		activeViewId = viewId;
+		activeViewId = isViewAllowedInAudience(viewId, uiAudience)
+			? viewId
+			: "table";
 		if (
+			viewId === "docs" ||
 			viewId === "outline" ||
 			viewId === "graph" ||
 			viewId === "timeline" ||
@@ -1335,13 +1624,53 @@ export function mountGraphPlatformWorkspace(
 		}
 	};
 
+	const setAudience = (nextAudience: UiAudienceMode): void => {
+		if (uiAudience === nextAudience) {
+			syncAudienceShellChrome();
+			return;
+		}
+		uiAudience = nextAudience;
+		writeStoredAudience(uiAudience);
+		if (!isViewAllowedInAudience(activeViewId, uiAudience)) {
+			activeViewId = "table";
+		}
+		syncAudienceShellChrome();
+		renderLeftRail();
+		renderKpis();
+		renderActivePlugin();
+		setStatus(
+			uiAudience === "user"
+				? "일반 사용자 화면 모드로 전환했습니다."
+				: "개발자 화면 모드로 전환했습니다.",
+		);
+	};
+
+	const setDensity = (nextDensity: UiDensityMode): void => {
+		uiDensity = nextDensity;
+		writeStoredDensity(uiDensity);
+		syncDensityBtn();
+		syncAudienceShellChrome();
+		renderActivePlugin();
+	};
+
+	userModeBtn.addEventListener("click", () => setAudience("user"));
+	devModeBtn.addEventListener("click", () => setAudience("developer"));
+	densityBtn.addEventListener("click", () =>
+		setDensity(uiDensity === "comfortable" ? "compact" : "comfortable"),
+	);
+	syncAudienceShellChrome();
+
 	const handleIntent = async (intent: ViewIntent): Promise<void> => {
 		try {
-			switch (intent.type) {
-				case "select":
-					selectedNodeId = intent.nodeIds[0] ?? null;
-					renderActivePlugin();
-					break;
+			await withInternalMutation(async () => {
+				switch (intent.type) {
+					case "select":
+						selectedNodeId = intent.nodeIds[0] ?? null;
+						renderActivePlugin();
+						break;
+					case "select-view":
+						selectView(intent.viewId);
+						break;
 				case "open-detail":
 					selectedNodeId = intent.nodeId;
 					focusGraphNodeId = intent.nodeId;
@@ -1523,7 +1852,10 @@ export function mountGraphPlatformWorkspace(
 					if (intent.routing) diagramRouting = intent.routing;
 					if (intent.lineJump !== undefined) diagramLineJump = intent.lineJump;
 					if (intent.rankdir) diagramRankdir = intent.rankdir;
-					if (intent.mode === "erd" && activeViewId !== "graph") {
+					if (
+						(intent.mode === "erd" || intent.renderer === "graphiforge") &&
+						activeViewId !== "graph"
+					) {
 						activeViewId = "graph";
 					}
 					diagramError = undefined;
@@ -1533,7 +1865,31 @@ export function mountGraphPlatformWorkspace(
 					);
 					break;
 				case "export-diagram-dot": {
-					const dotText = diagramDot ?? currentSlice.diagram?.dot;
+					let dotText = diagramDot ?? currentSlice.diagram?.dot;
+					if (!dotText && diagramMode === "erd") {
+						const schemaTables = tables.filter(
+							(t) => t.identifier !== UI_VIEWS_TABLE_IDENTIFIER,
+						);
+						if (schemaTables.length > 0) {
+							const erdInputs = await computeErdInputs(
+								schemaTables,
+								currentSlice.table,
+								currentSlice.columns,
+							);
+							const nodeTableById = new Map(
+								currentSlice.rows.map((r) => [r.id, r.tableIdentifier]),
+							);
+							const erdRelations = buildSchemaErdRelations(
+								erdInputs,
+								currentRelations,
+								nodeTableById,
+							);
+							dotText = exportSchemaToErdDot(erdInputs, erdRelations, {
+								rankdir: diagramRankdir,
+							});
+							diagramDot = dotText;
+						}
+					}
 					if (!dotText) {
 						setStatus("No DOT diagram output available to export.", true);
 						break;
@@ -1700,6 +2056,13 @@ export function mountGraphPlatformWorkspace(
 						setStatus("현재 클라이언트는 문서 삭제를 지원하지 않습니다.", true);
 						break;
 					}
+					if (
+						!confirmDestructiveAction(
+							"이 설명서 버전을 영구 삭제할까요?",
+						)
+					) {
+						break;
+					}
 					await client.deleteTableDoc(intent.docId);
 					await refresh();
 					setStatus("설명서 버전을 삭제했습니다.");
@@ -1784,7 +2147,8 @@ export function mountGraphPlatformWorkspace(
 				case "refresh":
 					await refresh();
 					break;
-			}
+				}
+			});
 		} catch (error) {
 			setStatus(error instanceof Error ? error.message : String(error), true);
 		}
@@ -1807,7 +2171,7 @@ export function mountGraphPlatformWorkspace(
 
 	undoBtn.addEventListener("click", async () => {
 		try {
-			const label = await commandStack.undo();
+			const label = await withInternalMutation(() => commandStack.undo());
 			if (label) {
 				await refresh();
 				setStatus(`Undid: ${label}`);
@@ -1818,7 +2182,7 @@ export function mountGraphPlatformWorkspace(
 	});
 	redoBtn.addEventListener("click", async () => {
 		try {
-			const label = await commandStack.redo();
+			const label = await withInternalMutation(() => commandStack.redo());
 			if (label) {
 				await refresh();
 				setStatus(`Redid: ${label}`);
@@ -1833,20 +2197,23 @@ export function mountGraphPlatformWorkspace(
 		if (!currentSlice.table) return;
 		const name = `${currentSlice.table.identifier} (${activeViewId})`;
 		try {
-			await client.saveView({
-				id: `tmp-${Date.now()}`,
-				name,
-				tableIdentifier: currentSlice.table.identifier,
-				viewType: activeViewId,
-				sortColumn: sortColumn ?? undefined,
-				sortDirection,
-				filterQuery: filterQueryOverride ?? buildFilterQueryFromFacets(activeFacets),
-				activeFacets: { ...activeFacets },
-				activeSubtreeRootId,
-				groupByColumn: groupByColumn ?? undefined,
-				graphRelationTypes: [...graphRelationTypes],
-				searchQuery: searchQuery || undefined,
-			});
+			await withInternalMutation(() =>
+				client.saveView({
+					id: `tmp-${Date.now()}`,
+					name,
+					tableIdentifier: currentSlice.table?.identifier ?? "",
+					viewType: activeViewId,
+					sortColumn: sortColumn ?? undefined,
+					sortDirection,
+					filterQuery:
+						filterQueryOverride ?? buildFilterQueryFromFacets(activeFacets),
+					activeFacets: { ...activeFacets },
+					activeSubtreeRootId,
+					groupByColumn: groupByColumn ?? undefined,
+					graphRelationTypes: [...graphRelationTypes],
+					searchQuery: searchQuery || undefined,
+				}),
+			);
 			await refresh();
 			setStatus(`Saved view '${name}'.`);
 		} catch (err) {
@@ -1866,6 +2233,7 @@ export function mountGraphPlatformWorkspace(
 	searchForm.addEventListener("submit", async (event) => {
 		event.preventDefault();
 		searchQuery = searchInput.value;
+		searchClearBtn.hidden = searchQuery.length === 0;
 		await refresh();
 		setStatus(
 			searchQuery.trim()
@@ -1877,7 +2245,26 @@ export function mountGraphPlatformWorkspace(
 	const onWindowKeydown = (event: KeyboardEvent): void => {
 		if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
 			event.preventDefault();
-			quickCapture.open(currentSlice, "memory");
+			quickCapture.open(currentSlice, activeTableIdentifier ? "row" : "memory");
+			return;
+		}
+		const target = event.target as HTMLElement | null;
+		const tag = target?.tagName?.toUpperCase();
+		const isTypingTarget =
+			tag === "INPUT" ||
+			tag === "TEXTAREA" ||
+			tag === "SELECT" ||
+			Boolean(target?.isContentEditable);
+		if (event.key === "/" && !isTypingTarget) {
+			event.preventDefault();
+			searchInput.focus();
+			return;
+		}
+		if (event.key === "Escape" && selectedNodeId !== null && !isTypingTarget) {
+			selectedNodeId = null;
+			bodyGrid.classList.remove("has-inspector");
+			inspector.render(null, currentSlice);
+			renderActivePlugin();
 		}
 	};
 	if (typeof window !== "undefined") {
@@ -1885,7 +2272,14 @@ export function mountGraphPlatformWorkspace(
 	}
 
 	const unsubClient = client.subscribe(() => {
-		// External mutations keep workspace reactive when desired
+		if (internalMutationDepth > 0) return;
+		if (externalRefreshTimer) clearTimeout(externalRefreshTimer);
+		externalRefreshTimer = setTimeout(() => {
+			externalRefreshTimer = null;
+			void refresh().catch((err) => {
+				setStatus(err instanceof Error ? err.message : String(err), true);
+			});
+		}, 80);
 	});
 
 	void refresh()
@@ -1900,7 +2294,13 @@ export function mountGraphPlatformWorkspace(
 		refresh,
 		selectTable,
 		selectView,
+		setAudience,
+		setDensity,
 		destroy() {
+			if (externalRefreshTimer) {
+				clearTimeout(externalRefreshTimer);
+				externalRefreshTimer = null;
+			}
 			unsubHistory();
 			unsubClient();
 			if (typeof window !== "undefined") {

@@ -1,4 +1,5 @@
 import type { TableColumnSummary } from "@/domain/value-objects/ColumnConfig.js";
+import { decodeHtmlEntities } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	FieldEditorContext,
 	FieldEditorSpec,
@@ -26,7 +27,12 @@ function attachImeSafeCommit(
 
 function formatCellValue(value: unknown): string {
 	if (value === null || value === undefined) return "—";
-	if (Array.isArray(value)) return value.join(", ");
+	if (typeof value === "string") return decodeHtmlEntities(value);
+	if (Array.isArray(value)) {
+		return value
+			.map((v) => (typeof v === "string" ? decodeHtmlEntities(v) : String(v)))
+			.join(", ");
+	}
 	if (typeof value === "object") return JSON.stringify(value);
 	return String(value);
 }
@@ -119,7 +125,9 @@ const numberMetricSpec: FieldEditorSpec = {
 		input.step = "any";
 		input.className = "field-input cell-numeric";
 		input.value =
-			ctx.value !== null && ctx.value !== undefined ? String(ctx.value) : "";
+			ctx.value !== null && ctx.value !== undefined
+				? decodeHtmlEntities(String(ctx.value))
+				: "";
 		if (ctx.error) input.setAttribute("aria-invalid", "true");
 		input.addEventListener("input", () => {
 			const trimmed = input.value.trim();
@@ -139,9 +147,9 @@ const tagChipsSpec: FieldEditorSpec = {
 		const wrap = document.createElement("div");
 		wrap.className = "chip-list";
 		const list = Array.isArray(value)
-			? value.map(String)
+			? value.map((v) => decodeHtmlEntities(String(v)))
 			: typeof value === "string" && value.trim()
-				? value
+				? decodeHtmlEntities(value)
 						.split(",")
 						.map((s) => s.trim())
 						.filter(Boolean)
@@ -164,8 +172,8 @@ const tagChipsSpec: FieldEditorSpec = {
 		input.className = "field-input";
 		input.placeholder = "comma-separated tags";
 		input.value = Array.isArray(ctx.value)
-			? ctx.value.map(String).join(", ")
-			: String(ctx.value ?? "");
+			? ctx.value.map((v) => decodeHtmlEntities(String(v))).join(", ")
+			: decodeHtmlEntities(String(ctx.value ?? ""));
 		if (ctx.error) input.setAttribute("aria-invalid", "true");
 		input.addEventListener("input", () => {
 			const items = input.value
@@ -232,7 +240,7 @@ const referencePickerSpec: FieldEditorSpec = {
 			for (const cand of ctx.referenceCandidates) {
 				const opt = document.createElement("option");
 				opt.value = cand.id;
-				opt.textContent = cand.label;
+				opt.textContent = decodeHtmlEntities(cand.label);
 				if (String(ctx.value ?? "") === cand.id) opt.selected = true;
 				select.append(opt);
 			}
@@ -264,7 +272,9 @@ const defaultTextSpec: FieldEditorSpec = {
 		input.type = "text";
 		input.className = "field-input";
 		input.value =
-			ctx.value !== null && ctx.value !== undefined ? String(ctx.value) : "";
+			ctx.value !== null && ctx.value !== undefined
+				? decodeHtmlEntities(String(ctx.value))
+				: "";
 		if (ctx.error) input.setAttribute("aria-invalid", "true");
 		input.addEventListener("input", () => {
 			ctx.onChange(input.value);

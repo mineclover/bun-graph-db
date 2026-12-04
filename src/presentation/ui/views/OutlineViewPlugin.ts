@@ -2,6 +2,7 @@ import type { IaOutlineNode } from "@/application/services/InformationArchitectu
 import {
 	createFriendlyEmptyState,
 	createViewGuideBanner,
+	decodeHtmlEntities,
 } from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
@@ -17,7 +18,10 @@ function flattenNodes(
 		for (const item of list) {
 			flat.push({
 				id: item.id,
-				label: item.title || item.content.slice(0, 40) || `#${item.id}`,
+				label:
+					decodeHtmlEntities(item.title || "") ||
+					decodeHtmlEntities(item.content).slice(0, 40) ||
+					`#${item.id}`,
 				depth: item.depth,
 			});
 			visit(item.children);
@@ -71,7 +75,10 @@ export function createOutlineViewPlugin(): IVisualizationPlugin {
 		const titleBtn = document.createElement("button");
 		titleBtn.type = "button";
 		titleBtn.className = "ghost";
-		titleBtn.textContent = node.title || node.content.slice(0, 64) || `#${node.id}`;
+		titleBtn.textContent =
+			decodeHtmlEntities(node.title || "") ||
+			decodeHtmlEntities(node.content).slice(0, 64) ||
+			`#${node.id}`;
 		titleBtn.addEventListener("click", () =>
 			emit({ type: "open-detail", nodeId: node.id }),
 		);

@@ -1,5 +1,8 @@
 import type { TableColumnSummary } from "@/domain/value-objects/ColumnConfig.js";
-import { createViewGuideBanner } from "@/presentation/ui/clients/sharedHelpers.js";
+import {
+	createViewGuideBanner,
+	decodeHtmlEntities,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IVisualizationPlugin,
 	PlatformRow,
@@ -19,11 +22,14 @@ function findBoardColumns(
 	);
 }
 
+let boardIdSeq = 0;
+
 export function createBoardViewPlugin(): IVisualizationPlugin {
 	let root: HTMLElement | null = null;
 	let emit: (intent: ViewIntent) => void = () => {};
 	let activeGroupKey: string | null = null;
 	let draggingNodeId: string | null = null;
+	const groupSelectDomId = `bgdb-board-groupby-${++boardIdSeq}`;
 
 	const render = (slice: ViewDataSlice): void => {
 		if (!root) return;
@@ -61,11 +67,11 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 		const labelWrap = document.createElement("div");
 		labelWrap.className = "chip-list";
 		const lbl = document.createElement("label");
-		lbl.htmlFor = "board-groupby-select";
+		lbl.htmlFor = groupSelectDomId;
 		lbl.textContent = "Group by:";
 		lbl.className = "muted";
 		const groupSelect = document.createElement("select");
-		groupSelect.id = "board-groupby-select";
+		groupSelect.id = groupSelectDomId;
 		for (const c of boardCols) {
 			const opt = document.createElement("option");
 			opt.value = c.identifier;
@@ -167,8 +173,10 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 				cardBtn.className = "ghost";
 				cardBtn.style.justifyContent = "flex-start";
 				cardBtn.style.textAlign = "start";
+				const cardTitle = decodeHtmlEntities(row.title ?? "");
+				const cardBody = decodeHtmlEntities(row.content);
 				cardBtn.textContent =
-					row.title || row.content.slice(0, 60) || `#${row.id}`;
+					cardTitle || cardBody.slice(0, 60) || `#${row.id}`;
 				cardBtn.addEventListener("click", () =>
 					emit({ type: "open-detail", nodeId: row.id }),
 				);
@@ -178,9 +186,9 @@ export function createBoardViewPlugin(): IVisualizationPlugin {
 				excerpt.style.margin = "0";
 				excerpt.style.fontSize = "0.78rem";
 				excerpt.textContent =
-					row.content.length > 90
-						? `${row.content.slice(0, 87)}...`
-						: row.content;
+					cardBody.length > 90
+						? `${cardBody.slice(0, 87)}...`
+						: cardBody;
 
 				const moveSelect = document.createElement("select");
 				moveSelect.setAttribute(

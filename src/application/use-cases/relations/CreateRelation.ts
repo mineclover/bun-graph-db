@@ -1,4 +1,5 @@
 import type { ILogger } from '@/application/ports/ILogger.js'
+import type { EavGovernanceGuard } from '@/application/services/EavGovernanceGuard.js'
 import type { NodeId, RelationTypeId, TableId } from '@/core/types/CommonTypes.js'
 import { NodeRelation } from '@/domain/entities/NodeRelation.js'
 import type { INodeRelationRepository } from '@/domain/repositories/INodeRelationRepository.js'
@@ -44,6 +45,7 @@ export class CreateRelationUseCase {
     private readonly nodeRepository: INodeRepository,
     private readonly tableRepository: ITableRepository,
     private readonly logger: ILogger,
+    private readonly governanceGuard?: EavGovernanceGuard,
   ) {}
 
   async execute(input: CreateRelationInput): Promise<CreateRelationOutput> {
@@ -74,6 +76,12 @@ export class CreateRelationUseCase {
     // Determine external IDs and validate nodes
     const { sourceNodeId, sourceExternalId, targetNodeId, targetExternalId } =
       await this.resolveNodesAndExternalIds(input)
+
+    await this.governanceGuard?.assertRelationAllowed(
+      sourceNodeId,
+      targetNodeId,
+      relationType.getIdentifier(),
+    )
 
     // Check for existing relation (prevent duplicates)
     let existingRelation = false

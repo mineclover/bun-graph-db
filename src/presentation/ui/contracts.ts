@@ -46,6 +46,9 @@ export type ChangeScope =
 
 export type PlatformMode = "local-headless" | "remote-http" | "cloudflare-do";
 
+export type UiAudienceMode = "user" | "developer";
+export type UiDensityMode = "comfortable" | "compact";
+
 export type ViewPluginId =
 	| "table"
 	| "docs"
@@ -348,10 +351,15 @@ export interface ViewDataSlice {
 	sortDirection: "ascending" | "descending";
 	searchQuery: string;
 	groupByColumn?: string | null;
+	graphRelationTypes?: string[];
+	schemaGraphology?: SerializedGraphologyGraph;
+	uiAudience?: UiAudienceMode;
+	uiDensity?: UiDensityMode;
 }
 
 export type ViewIntent =
 	| { type: "select"; nodeIds: string[] }
+	| { type: "select-view"; viewId: ViewPluginId }
 	| { type: "open-detail"; nodeId: string }
 	| { type: "sort"; columnKey: string; direction: "ascending" | "descending" }
 	| { type: "filter-facet"; key: string; value: string | null }
@@ -466,6 +474,24 @@ export interface AuthoringCommand<T = unknown> {
 	undo(): Promise<void>;
 }
 
+export interface KeyRuleSummary {
+	ruleCode: string;
+	archetype: string;
+	prefix: string;
+	scope: string;
+	idPattern: string;
+	targetTable?: string | null;
+	targetColumn?: string | null;
+	description?: string;
+}
+
+export interface AllocatedKeySummary {
+	issuedKey: string;
+	ruleCode: string;
+	sequenceNo: number;
+	idempotentReplay: boolean;
+}
+
 export interface IGraphPlatformClient {
 	readonly mode: PlatformMode;
 	setAuthToken?(token: string): void;
@@ -562,6 +588,15 @@ export interface IGraphPlatformClient {
 	saveTableDoc?(command: SaveTableDocCommand): Promise<PlatformTableDoc>;
 	activateTableDoc?(docId: string): Promise<PlatformTableDoc>;
 	deleteTableDoc?(docId: string): Promise<void>;
+
+	listKeyRules?(filter?: { targetTable?: string }): Promise<KeyRuleSummary[]>;
+	allocateKey?(input: {
+		ruleCode: string;
+		domainKey?: string;
+		idempotencyKey?: string;
+		targetTable?: string;
+		targetColumn?: string;
+	}): Promise<AllocatedKeySummary>;
 
 	subscribe(
 		listener: (event: { scope: ChangeScope; tableId?: string }) => void,

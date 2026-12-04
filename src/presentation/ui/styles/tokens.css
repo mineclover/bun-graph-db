@@ -59,6 +59,12 @@
 	--err: var(--danger-light);
 	--scrollbar-track: var(--track-light);
 	--scrollbar-thumb: var(--thumb-light);
+	--zebra-light: #f8fafd;
+	--zebra-dark: #101729;
+	--row-hover-light: #eef4ff;
+	--row-hover-dark: #182340;
+	--zebra-bg: var(--zebra-light);
+	--row-hover-bg: var(--row-hover-light);
 
 	@media (prefers-color-scheme: dark) {
 		--bg: var(--bg-dark);
@@ -82,6 +88,8 @@
 		--err: var(--danger-dark);
 		--scrollbar-track: var(--track-dark);
 		--scrollbar-thumb: var(--thumb-dark);
+		--zebra-bg: var(--zebra-dark);
+		--row-hover-bg: var(--row-hover-dark);
 	}
 
 	@supports (color: light-dark(white, black)) {
@@ -106,6 +114,8 @@
 		--err: light-dark(var(--danger-light), var(--danger-dark));
 		--scrollbar-track: light-dark(var(--track-light), var(--track-dark));
 		--scrollbar-thumb: light-dark(var(--thumb-light), var(--thumb-dark));
+		--zebra-bg: light-dark(var(--zebra-light), var(--zebra-dark));
+		--row-hover-bg: light-dark(var(--row-hover-light), var(--row-hover-dark));
 	}
 
 	--radius-sm: 8px;
@@ -148,6 +158,8 @@
 	--err: var(--danger-light);
 	--scrollbar-track: var(--track-light);
 	--scrollbar-thumb: var(--thumb-light);
+	--zebra-bg: var(--zebra-light);
+	--row-hover-bg: var(--row-hover-light);
 }
 
 :root[data-theme="dark"],
@@ -175,4 +187,20 @@
 	--err: var(--danger-dark);
 	--scrollbar-track: var(--track-dark);
 	--scrollbar-thumb: var(--thumb-dark);
+	--zebra-bg: var(--zebra-dark);
+	--row-hover-bg: var(--row-hover-dark);
+}
+
+.workspace-shell {
+	--cell-pad-y: 0.7rem;
+	--cell-pad-x: 0.85rem;
+	--table-font-size: 0.875rem;
+	--body-line-height: 1.6;
+}
+
+.workspace-shell[data-density="compact"] {
+	--cell-pad-y: 0.36rem;
+	--cell-pad-x: 0.55rem;
+	--table-font-size: 0.8rem;
+	--body-line-height: 1.4;
 }

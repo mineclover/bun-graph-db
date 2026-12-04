@@ -1,6 +1,7 @@
 import type { UpdateNodeInput, UpdateNodeOutput } from '@/application/dtos/NodeDto.js'
 import { fromEntity as nodeFromEntity } from '@/application/dtos/NodeDto.js'
 import type { ILogger } from '@/application/ports/ILogger.js'
+import type { EavGovernanceGuard } from '@/application/services/EavGovernanceGuard.js'
 import type { ForeignKeyIntegrityService } from '@/application/services/ForeignKeyIntegrityService.js'
 import type { TableSchemaProjectionProvider } from '@/application/use-cases/nodes/CreateNode.js'
 import {
@@ -39,6 +40,7 @@ export class UpdateNodeUseCase {
     private readonly projectionProvider?: TableSchemaProjectionProvider,
     private readonly nodeMutationRepository?: INodeMutationRepository,
     private readonly foreignKeyService?: ForeignKeyIntegrityService,
+    private readonly governanceGuard?: EavGovernanceGuard,
   ) {}
 
   async execute(nodeId: string, input: UpdateNodeInput): Promise<UpdateNodeOutput> {
@@ -117,6 +119,12 @@ export class UpdateNodeUseCase {
       }
 
       await this.foreignKeyService?.validateForeignKeys(existingTableId as TableId, attributes)
+      await this.governanceGuard?.assertNodeUpdateAllowed(
+        existingTable.identifier,
+        existingNode,
+        updateFields,
+        attributes,
+      )
 
       const hasNodeFieldUpdates = Object.values(updateFields).some((value) => value !== undefined)
       const updatedNode = this.nodeMutationRepository
@@ -297,6 +305,10 @@ export class UpdateNodeUseCase {
   private coerceProjectedAttributeValue(value: unknown, schema: JsonSchema | undefined): unknown {
     if (typeof value !== 'string' || !schema) {
       return value
+    }
+
+    if (value === 'null' && Array.isArray(schema.type) && schema.type.includes('null')) {
+      return null
     }
 
     const type = this.firstJsonType(schema.type)

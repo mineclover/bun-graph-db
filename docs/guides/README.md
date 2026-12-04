@@ -57,11 +57,15 @@ Welcome to Bun Graph Database user documentation!
    - **운영자 및 배포 관리자를 위한 공식 가이드**
 
 8. **[플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)](./PLATFORM_UI_AND_WORKSPACE.md)**
-   - Web Studio 8대 뷰(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), Self-Documentation 허브(`설명서`), Query Composer(`간편 입력`), Graphology/ERD
+   - Web Studio User/Dev 분리(`/studio/user`, `/studio/dev`), 8대 뷰(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), GraphiForge 결과 뷰어, AOP 폼 검증·자동 채번
 9. **[실전 활용 정의 및 기능 성숙도 매트릭스](./USE_CASES_AND_CAPABILITIES.md)**
-   - 8대 실전 활용 시나리오, Tree/DAG 계층 모델링 및 SDL 리졸버 검증 현황
+   - 11대 실전 활용 시나리오, Tree/DAG 계층 모델링 및 SDL 리졸버 검증 현황
 10. **[Web Embedded · EmbeddingGemma-2 · IA · AI Memory 가이드](./EMBEDDED_WEB_AND_AI_MEMORY.md)**
    - 브라우저 WASM SQLite(`bun-graph-db/core`), IndexedDB 스냅샷, 5-신호 AI 메모리
+11. **[불변 채번 시퀀스 원장 · 4단계 워크플로우 · TypeSpec(`.tsp`) 양방향 가이드](./SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md)**
+   - Tier 0–3 시퀀스 원장(ASCII `LexoRank`), 5대 논리 원형 · 4단계 워크플로우, `.tsp` 양방향 스키마 빌드/역출력
+12. **[키 설계 가이드 & 키 발급 시스템 구성 가이드](./KEY_DESIGN_AND_ISSUANCE_GUIDE.md)**
+   - 4대 키 축 분리, 5대 원형별 채번 매트릭스, 단조 카운터·예약/확정/폐기·멱등성·`@keyRule`·Studio 자동 채번
 
 ### Additional Operations, Usage & Reference Notes
 - **[Usage Guide (English)](./USAGE_GUIDE.md)** & **[Backup & Restore Guide](./BACKUP_RESTORE_GUIDE.md)**

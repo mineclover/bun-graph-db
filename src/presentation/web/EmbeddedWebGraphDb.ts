@@ -1,6 +1,8 @@
 import type { AccessControl } from '@/application/security/AccessControl.js'
 import type { AiMemoryService } from '@/application/services/AiMemoryService.js'
 import type { InformationArchitectureService } from '@/application/services/InformationArchitectureService.js'
+import type { SequenceLedgerService } from '@/application/services/SequenceLedgerService.js'
+import type { WorkflowFrameworkService } from '@/application/services/WorkflowFrameworkService.js'
 import type { EmbedNodesUseCase } from '@/application/use-cases/nodes/EmbedNodes.js'
 import type { IEmbeddingProvider } from '@/domain/ports/IEmbeddingProvider.js'
 import type { ISnapshotStoragePort } from '@/domain/ports/ISnapshotStoragePort.js'
@@ -31,6 +33,8 @@ export interface EmbeddedWebGraphDb {
   readonly database: ISqliteDatabase
   readonly ia: InformationArchitectureService
   readonly aiMemory: AiMemoryService
+  readonly sequenceLedger: SequenceLedgerService
+  readonly workflowFramework: WorkflowFrameworkService
   readonly embedNodes?: EmbedNodesUseCase
   fetch: PortableGraphNode['fetch']
   executeGraphQL: PortableGraphNode['executeGraphQL']
@@ -64,6 +68,8 @@ export async function createEmbeddedWebGraphDb(
     database,
     ia: node.ia,
     aiMemory: node.aiMemory,
+    sequenceLedger: node.sequenceLedger,
+    workflowFramework: node.workflowFramework,
     embedNodes: node.embedNodes,
     fetch: node.fetch,
     executeGraphQL: node.executeGraphQL,

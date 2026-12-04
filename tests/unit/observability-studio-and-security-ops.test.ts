@@ -148,19 +148,52 @@ describe("Security Operations, Metrics Registry & Web Studio Inspector", () => {
 			);
 			expect(studioRes.status).toBe(200);
 			expect(studioRes.headers.get("Content-Type")).toContain("text/html");
+			expect(studioRes.headers.get("Content-Security-Policy")).toContain(
+				"default-src 'self'",
+			);
+			expect(studioRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
 			const html = await studioRes.text();
 			expect(html).toContain("Bun Graph DB Studio");
 			expect(html).toContain("/studio.css");
 			expect(html).toContain("/studio.js");
 			expect(html).toContain("<graph-memory-workspace");
 
+			const userStudioRes = await node.fetch(
+				new Request("http://localhost/studio/user"),
+			);
+			expect(userStudioRes.status).toBe(200);
+			const userHtml = await userStudioRes.text();
+			expect(userHtml).toContain('audience="user"');
+
+			const devStudioRes = await node.fetch(
+				new Request("http://localhost/studio/dev"),
+			);
+			expect(devStudioRes.status).toBe(200);
+			const devHtml = await devStudioRes.text();
+			expect(devHtml).toContain('audience="developer"');
+
+			const queryDevRes = await node.fetch(
+				new Request("http://localhost/studio?mode=dev"),
+			);
+			expect(queryDevRes.status).toBe(200);
+			expect(await queryDevRes.text()).toContain('audience="developer"');
+
 			const studioCssRes = await node.fetch(
 				new Request("http://localhost/studio.css"),
 			);
 			expect(studioCssRes.status).toBe(200);
 			expect(studioCssRes.headers.get("Content-Type")).toContain("text/css");
+			const cssEtag = studioCssRes.headers.get("ETag");
+			expect(cssEtag).toBeTruthy();
 			const studioCss = await studioCssRes.text();
 			expect(studioCss).toContain("--panel");
+
+			const studioCss304 = await node.fetch(
+				new Request("http://localhost/studio.css", {
+					headers: { "If-None-Match": cssEtag ?? "" },
+				}),
+			);
+			expect(studioCss304.status).toBe(304);
 
 			const studioJsRes = await node.fetch(
 				new Request("http://localhost/studio.js"),
@@ -169,8 +202,37 @@ describe("Security Operations, Metrics Registry & Web Studio Inspector", () => {
 			expect(studioJsRes.headers.get("Content-Type")).toContain(
 				"text/javascript",
 			);
+			const jsEtag = studioJsRes.headers.get("ETag");
+			expect(jsEtag).toBeTruthy();
 			const studioJs = await studioJsRes.text();
 			expect(studioJs).toContain("graph-memory-workspace");
+
+			const studioJs304 = await node.fetch(
+				new Request("http://localhost/studio.js", {
+					headers: { "If-None-Match": `W/${jsEtag ?? ""}` },
+				}),
+			);
+			expect(studioJs304.status).toBe(304);
+
+			// Reader can query portable read-only diagram endpoints
+			const themesRes = await node.fetch(
+				new Request("http://localhost/api/diagrams/themes", {
+					headers: { Authorization: "Bearer readerTok" },
+				}),
+			);
+			expect(themesRes.status).toBe(200);
+			const dotRes = await node.fetch(
+				new Request("http://localhost/api/diagrams/dot?mode=erd", {
+					headers: { Authorization: "Bearer readerTok" },
+				}),
+			);
+			expect(dotRes.status).toBe(200);
+			const graphologyRes = await node.fetch(
+				new Request("http://localhost/api/diagrams/graphology?mode=schema", {
+					headers: { Authorization: "Bearer readerTok" },
+				}),
+			);
+			expect(graphologyRes.status).toBe(200);
 
 			// Reader cannot access /metrics or /api/audit-log
 			const readerMetrics = await node.fetch(

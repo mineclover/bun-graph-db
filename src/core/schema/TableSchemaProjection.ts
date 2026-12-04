@@ -22,6 +22,8 @@ export type JsonSchema = {
   pattern?: string
   minimum?: number
   maximum?: number
+  exclusiveMinimum?: number
+  exclusiveMaximum?: number
 }
 
 export type TableProjectionInput = {
@@ -461,6 +463,10 @@ export function coerceValueForProjectedSchema(
     return value
   }
 
+  if (value === 'null' && Array.isArray(schema.type) && schema.type.includes('null')) {
+    return null
+  }
+
   const type = firstType(schema.type)
   if (!type || type === 'string') {
     return value
@@ -597,6 +603,15 @@ function attributeTypeToSchema(
   return schema
 }
 
+export function validateValueAgainstJsonSchema(
+  value: unknown,
+  schema: JsonSchema,
+  path = '#',
+): ProjectionValidationResult {
+  const errors = validateValue(value, schema, path, undefined)
+  return errors.length === 0 ? { valid: true, errors: [] } : { valid: false, errors }
+}
+
 function validateValue(
   value: unknown,
   schema: JsonSchema,
@@ -604,9 +619,14 @@ function validateValue(
   source: ProjectionSource | undefined,
 ): ProjectionValidationError[] {
   const errors: ProjectionValidationError[] = []
-  const type = firstType(schema.type)
+  const allowedTypes = Array.isArray(schema.type)
+    ? schema.type
+    : schema.type
+      ? [schema.type]
+      : []
 
-  if (type && !matchesJsonType(value, type)) {
+  if (allowedTypes.length > 0 && !allowedTypes.some(candidate => matchesJsonType(value, candidate))) {
+    const type = firstType(schema.type) ?? allowedTypes[0] ?? 'unknown'
     const isNumericOverflow =
       (type === 'number' || type === 'integer') &&
       typeof value === 'number' &&
@@ -615,17 +635,33 @@ function validateValue(
       ? 'overflow'
       : Array.isArray(value)
         ? 'array'
-        : typeof value
+        : value === null
+          ? 'null'
+          : typeof value
     errors.push({
       path,
       code: 'type',
       message: isNumericOverflow
         ? `Invalid ${type} value: number is too large (overflow)`
-        : `Invalid ${type} value (type mismatch: expected ${type})`,
-      expected: type,
+        : `Invalid ${type} value (type mismatch: expected ${allowedTypes.join(' | ')})`,
+      expected: allowedTypes.length === 1 ? type : allowedTypes,
       received,
       source,
     })
+    return errors
+  }
+
+  if (value === null && allowedTypes.includes('null')) {
+    if (schema.enum && !schema.enum.some(item => Object.is(item, value))) {
+      errors.push({
+        path,
+        code: 'enum',
+        message: 'Value must be one of the allowed enum values',
+        expected: schema.enum,
+        received: value,
+        source,
+      })
+    }
     return errors
   }
 
@@ -660,8 +696,14 @@ function validateValue(
     if (schema.minimum !== undefined && value < schema.minimum) {
       errors.push({ path, code: 'minimum', message: `Number is less than ${schema.minimum}`, expected: schema.minimum, received: value, source })
     }
+    if (schema.exclusiveMinimum !== undefined && value <= schema.exclusiveMinimum) {
+      errors.push({ path, code: 'exclusiveMinimum', message: `Number must be greater than ${schema.exclusiveMinimum}`, expected: schema.exclusiveMinimum, received: value, source })
+    }
     if (schema.maximum !== undefined && value > schema.maximum) {
       errors.push({ path, code: 'maximum', message: `Number is greater than ${schema.maximum}`, expected: schema.maximum, received: value, source })
+    }
+    if (schema.exclusiveMaximum !== undefined && value >= schema.exclusiveMaximum) {
+      errors.push({ path, code: 'exclusiveMaximum', message: `Number must be less than ${schema.exclusiveMaximum}`, expected: schema.exclusiveMaximum, received: value, source })
     }
   }
 
@@ -791,6 +833,8 @@ function validateFormat(value: string, format: string): string | undefined {
     }
     case 'date-time':
       return Number.isNaN(Date.parse(value)) ? 'String must be a valid date-time' : undefined
+    case 'uri':
+      return /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]+$/.test(value) ? undefined : 'String must be a valid URI'
     default:
       return undefined
   }

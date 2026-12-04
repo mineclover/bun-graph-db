@@ -1,5 +1,16 @@
 import { describe, expect, test, vi } from 'vitest'
+import {
+  composeAspectAdvices,
+  GovernanceExecutionAspect,
+} from '@/application/aspects/GovernanceExecutionAspect.js'
 import { TableSchemaLifecycleAspect } from '@/application/aspects/TableSchemaLifecycleAspect.js'
+import { createHeadlessGraphDb } from '@/core/HeadlessGraphDb.js'
+import {
+  directMcpResponse,
+  executeMcpServiceTool,
+  type McpToolExecutionTelemetry,
+} from '@/mcp/http-server/aspects/McpToolExecutionAspect.js'
+import { createFormValidationAspect } from '@/presentation/ui/aspects/FormValidationAspect.js'
 import {
   ADMIN_ONLY_GRAPHQL_ROOT_FIELDS,
   AccessControl,
@@ -502,5 +513,338 @@ describe('SSOT & AOP Architecture Consolidation', () => {
     )
     expect(tplInactive.getIsActive()).toBe(false)
     expect(tplActive.getIsActive()).toBe(true)
+  })
+
+  test('GovernanceExecutionAspect composes onion advices, captures errors/stats, and shares audit trail on HeadlessGraphDb', async () => {
+    const order: string[] = []
+    const streamed: Array<{ domain: string; operation: string; status: string }> = []
+    const aspect = new GovernanceExecutionAspect({
+      logger: noopLogger,
+      maxAuditEntries: 50,
+      onRecord: (entry) =>
+        streamed.push({
+          domain: entry.domain,
+          operation: entry.operation,
+          status: entry.status,
+        }),
+    })
+
+    aspect.use(async (_ctx, next) => {
+      order.push('outer:before')
+      const res = await next()
+      order.push('outer:after')
+      return res
+    })
+    aspect.use(async (_ctx, next) => {
+      order.push('inner:before')
+      const res = await next()
+      order.push('inner:after')
+      return res
+    })
+
+    const value = await aspect.execute(
+      'sequence',
+      'syntheticOp',
+      async () => {
+        order.push('target')
+        return 42
+      },
+      {
+        before: () => {
+          order.push('beforeHook')
+        },
+        metadata: { tag: 'unit' },
+      },
+    )
+
+    expect(value).toBe(42)
+    expect(order).toEqual([
+      'outer:before',
+      'inner:before',
+      'beforeHook',
+      'target',
+      'inner:after',
+      'outer:after',
+    ])
+
+    await expect(
+      aspect.execute('workflow', 'failingOp', async () => {
+        throw new ValidationException('bad payload', { code: 'TEST_ERR' })
+      }),
+    ).rejects.toThrow('bad payload')
+
+    const stats = aspect.getOperationStats()
+    expect(stats['sequence.syntheticOp']?.count).toBe(1)
+    expect(stats['sequence.syntheticOp']?.errors).toBe(0)
+    expect(stats['workflow.failingOp']?.count).toBe(1)
+    expect(stats['workflow.failingOp']?.errors).toBe(1)
+    expect(streamed.map((e) => `${e.domain}.${e.operation}:${e.status}`)).toEqual([
+      'sequence.syntheticOp:ok',
+      'workflow.failingOp:error',
+    ])
+
+    const directOrder: string[] = []
+    const directRes = await composeAspectAdvices(
+      [
+        async (_ctx, next) => {
+          directOrder.push('a:1')
+          const out = await next()
+          directOrder.push('a:2')
+          return out
+        },
+      ],
+      { domain: 'test', operation: 'op', startedAt: Date.now() },
+      async () => {
+        directOrder.push('terminal')
+        return 'ok'
+      },
+    )
+    expect(directRes).toBe('ok')
+    expect(directOrder).toEqual(['a:1', 'terminal', 'a:2'])
+
+    const headless = await createHeadlessGraphDb({
+      database: new Database(':memory:'),
+      logger: noopLogger,
+    })
+    try {
+      await headless.workflowFramework.applyDomainTemplate('video-production')
+      await headless.sequenceLedger.defineArtifactType({
+        typeCode: 'PROP_AOP',
+        category: 'PRIMARY',
+        isTemporal: false,
+        payloadSchema: {
+          type: 'object',
+          required: ['name'],
+          properties: { name: { type: 'string' } },
+        },
+      })
+      const trail = headless.governanceAspect.getAuditTrail()
+      const ops = trail.map((r) => `${r.domain}.${r.operation}:${r.status}`)
+      expect(ops).toContain('workflow.applyDomainTemplate:ok')
+      expect(ops).toContain('workflow.registerArchetypeSpec:ok')
+      expect(ops).toContain('sequence.defineArtifactType:ok')
+    } finally {
+      await headless.dispose()
+    }
+  })
+
+  test('McpToolExecutionAspect guards missing services, wraps results/errors, emits telemetry, and passes direct responses', async () => {
+    const events: McpToolExecutionTelemetry[] = []
+
+    const missingRes = await executeMcpServiceTool({
+      id: 1,
+      toolName: 'sequence-define-type',
+      serviceName: 'SequenceLedgerService',
+      service: undefined,
+      execute: () => ({ ok: true }),
+      onTelemetry: (e) => events.push(e),
+    })
+    expect((missingRes.result as { isError: boolean }).isError).toBe(true)
+    expect(events.at(-1)?.status).toBe('unavailable')
+
+    const okRes = await executeMcpServiceTool({
+      id: 2,
+      toolName: 'sequence-define-type',
+      serviceName: 'SequenceLedgerService',
+      service: { echo: (x: string) => ({ echoed: x }) },
+      execute: (svc) => svc.echo('hello'),
+      onTelemetry: (e) => events.push(e),
+    })
+    expect((okRes.result as { isError: boolean }).isError).toBe(false)
+    expect(
+      (okRes.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain('"echoed": "hello"')
+    expect(events.at(-1)?.status).toBe('ok')
+
+    const errRes = await executeMcpServiceTool({
+      id: 3,
+      toolName: 'workflow-materialize-item',
+      serviceName: 'WorkflowFrameworkService',
+      service: {},
+      execute: () => {
+        throw new ValidationException('pollution detected', {
+          code: 'ATOMIC_POSITION_POLLUTION',
+        })
+      },
+      onTelemetry: (e) => events.push(e),
+    })
+    expect((errRes.result as { isError: boolean }).isError).toBe(true)
+    expect(
+      (errRes.result as { content: Array<{ text: string }> }).content[0]?.text,
+    ).toContain('VALIDATION_ERROR')
+    expect(events.at(-1)?.status).toBe('error')
+    expect(events.at(-1)?.errorCode).toBe('VALIDATION_ERROR')
+
+    const directRes = await executeMcpServiceTool({
+      id: 4,
+      toolName: 'ia-apply-blueprint',
+      serviceName: 'InformationArchitectureService',
+      service: {},
+      execute: () =>
+        directMcpResponse({
+          jsonrpc: '2.0',
+          id: 4,
+          error: { code: -32602, message: 'Invalid params' },
+        }),
+      onTelemetry: (e) => events.push(e),
+    })
+    expect(directRes.error?.code).toBe(-32602)
+    expect(events.at(-1)?.status).toBe('error')
+  })
+
+  test('FormValidationAspect manages live field validation, 1-click suggestions, submit locking, and server error highlighting', async () => {
+    class MiniEl {
+      value = ''
+      textContent = ''
+      className = ''
+      disabled = false
+      hidden = false
+      noValidate = false
+      focused = false
+      attrs = new Map<string, string>()
+      children: MiniEl[] = []
+      listeners = new Map<string, Array<(ev: unknown) => void>>()
+      classList = {
+        add: (...cls: string[]) => {
+          const set = new Set(this.className.split(/\s+/).filter(Boolean))
+          for (const c of cls) set.add(c)
+          this.className = [...set].join(' ')
+        },
+        remove: (...cls: string[]) => {
+          const rm = new Set(cls)
+          this.className = this.className
+            .split(/\s+/)
+            .filter((c) => c && !rm.has(c))
+            .join(' ')
+        },
+        contains: (cls: string) => this.className.split(/\s+/).includes(cls),
+      }
+      setAttribute(name: string, val: string) {
+        this.attrs.set(name, val)
+      }
+      removeAttribute(name: string) {
+        this.attrs.delete(name)
+      }
+      getAttribute(name: string) {
+        return this.attrs.get(name) ?? null
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const arr = this.listeners.get(type) ?? []
+        arr.push(fn)
+        this.listeners.set(type, arr)
+      }
+      appendChild(child: MiniEl) {
+        this.children.push(child)
+        return child
+      }
+      append(...nodes: MiniEl[]) {
+        for (const n of nodes) this.children.push(n)
+      }
+      replaceChildren(...nodes: MiniEl[]) {
+        this.children.length = 0
+        for (const n of nodes) this.children.push(n)
+      }
+      focus() {
+        this.focused = true
+      }
+      dispatch(type: string) {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn({ preventDefault() {} })
+        }
+      }
+    }
+
+    const origDocument = (globalThis as { document?: unknown }).document
+    ;(globalThis as { document?: unknown }).document = {
+      createElement: () => new MiniEl(),
+    }
+
+    try {
+      const form = new MiniEl()
+      const banner = new MiniEl()
+      const input = new MiniEl()
+      const fieldWrapper = new MiniEl()
+      const errorEl = new MiniEl()
+      const suggestRow = new MiniEl()
+      const validBadge = new MiniEl()
+      const submitBtn = new MiniEl()
+
+      const aspect = createFormValidationAspect({
+        form: form as unknown as HTMLFormElement,
+        errorBanner: banner as unknown as HTMLElement,
+      })
+
+      aspect.registerField({
+        name: 'identifier',
+        control: input as unknown as HTMLElement,
+        wrapper: fieldWrapper as unknown as HTMLElement,
+        errorEl: errorEl as unknown as HTMLElement,
+        suggestRow: suggestRow as unknown as HTMLElement,
+        validBadge: validBadge as unknown as HTMLElement,
+        validate: (showEmpty) => {
+          const val = input.value.trim()
+          if (!val) {
+            return showEmpty
+              ? { valid: false, message: '식별자를 입력하세요.' }
+              : { valid: true }
+          }
+          if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(val)) {
+            return {
+              valid: false,
+              message:
+                'Table identifier must start with a letter and contain only alphanumeric characters, underscores, and hyphens',
+              suggestion: 'shot_items',
+            }
+          }
+          return { valid: true, validHint: '✓ 사용 가능' }
+        },
+        applySuggestion: (suggested) => {
+          input.value = suggested
+        },
+      })
+
+      input.value = '123 bad'
+      input.dispatch('input')
+      expect(input.getAttribute('aria-invalid')).toBe('true')
+      expect(fieldWrapper.classList.contains('is-invalid')).toBe(true)
+      expect(suggestRow.hidden).toBe(false)
+      expect(suggestRow.children.length).toBe(1)
+
+      // 1-click suggestion applies fix & clears invalid state
+      suggestRow.children[0]?.dispatch('click')
+      expect(input.value).toBe('shot_items')
+      expect(input.getAttribute('aria-invalid')).toBeNull()
+      expect(validBadge.hidden).toBe(false)
+
+      // Around-advice submit lock + server error mapping
+      let busyDuringRun = false
+      aspect.bindSubmit({
+        submitBtn: submitBtn as unknown as HTMLButtonElement,
+        serverErrorRules: [
+          {
+            match: /Table identifier|already exists/i,
+            fieldName: 'identifier',
+          },
+        ],
+        run: async () => {
+          busyDuringRun =
+            submitBtn.disabled && submitBtn.getAttribute('aria-busy') === 'true'
+          throw new Error("Table with identifier 'shot_items' already exists")
+        },
+      })
+
+      form.dispatch('submit')
+      await new Promise((r) => setTimeout(r, 10))
+      expect(busyDuringRun).toBe(true)
+      expect(submitBtn.disabled).toBe(false)
+      expect(input.getAttribute('aria-invalid')).toBe('true')
+      expect(banner.textContent).toContain('shot_items')
+    } finally {
+      if (origDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document
+      } else {
+        ;(globalThis as { document?: unknown }).document = origDocument
+      }
+    }
   })
 })

@@ -2,6 +2,14 @@ import type {
 	ColumnReferenceCardinality,
 	ColumnSemanticRole,
 } from "@/domain/value-objects/ColumnConfig.js";
+import {
+	createFormValidationAspect,
+	type FormValidationAspect,
+} from "@/presentation/ui/aspects/FormValidationAspect.js";
+import {
+	validateColumnIdentifier,
+	validateTableIdentifier,
+} from "@/presentation/ui/clients/sharedHelpers.js";
 import type {
 	IGraphPlatformClient,
 	SchemaColumnDraft,
@@ -14,29 +22,30 @@ export interface SchemaBuilderController {
 	destroy(): void;
 }
 
-	const DATA_TYPES: Array<{ value: string; label: string }> = [
-		{ value: "string", label: "글자 (string)" },
-		{ value: "integer", label: "정수 숫자 (integer)" },
-		{ value: "number", label: "소수 숫자 (number)" },
-		{ value: "boolean", label: "예/아니오 (boolean)" },
-		{ value: "date", label: "날짜 (date)" },
-		{ value: "json", label: "목록/JSON (json)" },
-	];
-	const ROLES: Array<{ value: string; label: string }> = [
-		{ value: "", label: "— 선택 안 함 —" },
-		{ value: "title", label: "제목 (title)" },
-		{ value: "status", label: "진행 상태 (status)" },
-		{ value: "category", label: "분류 (category)" },
-		{ value: "priority", label: "중요도 순위 (priority)" },
-		{ value: "metric", label: "수치 점수 (metric)" },
-		{ value: "tag", label: "태그 칩 (tag)" },
-		{ value: "date", label: "날짜 (date)" },
-		{ value: "reference", label: "다른 표 연결 (FK)" },
-		{ value: "owner", label: "담당자 (owner)" },
-		{ value: "slug", label: "짧은 영문 ID (slug)" },
-		{ value: "summary", label: "요약 (summary)" },
-		{ value: "body", label: "본문 설명 (body)" },
-	];
+const DATA_TYPES: Array<{ value: string; label: string }> = [
+	{ value: "string", label: "글자 (string)" },
+	{ value: "integer", label: "정수 숫자 (integer)" },
+	{ value: "number", label: "소수 숫자 (number)" },
+	{ value: "boolean", label: "예/아니오 (boolean)" },
+	{ value: "date", label: "날짜 (date)" },
+	{ value: "json", label: "목록/JSON (json)" },
+];
+
+const ROLES: Array<{ value: string; label: string }> = [
+	{ value: "", label: "— 선택 안 함 —" },
+	{ value: "title", label: "제목 (title)" },
+	{ value: "status", label: "진행 상태 (status)" },
+	{ value: "category", label: "분류 (category)" },
+	{ value: "priority", label: "중요도 순위 (priority)" },
+	{ value: "metric", label: "수치 점수 (metric)" },
+	{ value: "tag", label: "태그 칩 (tag)" },
+	{ value: "date", label: "날짜 (date)" },
+	{ value: "reference", label: "다른 표 연결 (FK)" },
+	{ value: "owner", label: "담당자 (owner)" },
+	{ value: "slug", label: "짧은 영문 ID (slug)" },
+	{ value: "summary", label: "요약 (summary)" },
+	{ value: "body", label: "본문 설명 (body)" },
+];
 
 /**
  * @doc [[StudioSelfDocSpec#REQ-DOC-003]]
@@ -53,18 +62,33 @@ export function mountSchemaBuilderDialog(
 	dialog.setAttribute("aria-label", "Schema & Foreign Key Builder");
 	host.append(dialog);
 
+	dialog.addEventListener("click", (event) => {
+		if (event.target === dialog) {
+			dialog.close?.();
+		}
+	});
+
 	let activeMode: "table" | "column" = "table";
 	let currentSlice: ViewDataSlice | null = null;
 	let columnDrafts: SchemaColumnDraft[] = [
-		{ identifier: "status", typeIdentifier: "string", role: "status", isRequired: true, enumValues: ["draft", "active"] },
+		{
+			identifier: "status",
+			typeIdentifier: "string",
+			role: "status",
+			isRequired: true,
+			enumValues: ["draft", "active"],
+		},
 	];
 
 	const renderColumnEditorRow = (
+		formAspect: FormValidationAspect,
 		draft: SchemaColumnDraft,
 		index: number,
 		targetTables: string[],
+		getExistingColumnIds: (selfIndex: number) => string[],
+		requireIdentifier: () => boolean,
 		onRemove?: () => void,
-	): HTMLElement => {
+	): { fieldKey: string; card: HTMLElement } => {
 		const card = document.createElement("div");
 		card.className = "schema-col-card";
 
@@ -112,11 +136,47 @@ export function mountSchemaBuilderDialog(
 		};
 
 		const idInput = document.createElement("input");
+		idInput.className = "field-input";
 		idInput.placeholder = "예: status 또는 component_id";
 		idInput.value = draft.identifier;
 		idInput.setAttribute("aria-label", `Column ${index + 1} identifier`);
 		idInput.addEventListener("input", () => {
 			draft.identifier = idInput.value.trim();
+		});
+
+		const idField = wrapField("칸 이름 (소문자·밑줄) *", idInput);
+		const idHint = document.createElement("small");
+		idHint.className = "field-hint";
+		idHint.textContent = "영문 소문자 시작 · 소문자/숫자/밑줄(_)만 허용";
+		const idErr = document.createElement("p");
+		idErr.className = "field-error";
+		const idSuggestRow = document.createElement("div");
+		idSuggestRow.className = "field-suggestion-row";
+		idSuggestRow.hidden = true;
+		idField.append(idHint, idErr, idSuggestRow);
+
+		const fieldKey = `column_${index}`;
+		formAspect.registerField({
+			name: fieldKey,
+			control: idInput,
+			wrapper: idField,
+			card,
+			errorEl: idErr,
+			suggestRow: idSuggestRow,
+			isPresent: () =>
+				requireIdentifier() ||
+				draft.identifier.trim().length > 0 ||
+				Boolean(draft.description) ||
+				Boolean(draft.reference),
+			validate(showEmptyError) {
+				const raw = draft.identifier.trim();
+				if (!raw && !showEmptyError) return { valid: true };
+				return validateColumnIdentifier(raw, getExistingColumnIds(index));
+			},
+			applySuggestion(fixed) {
+				idInput.value = fixed;
+				draft.identifier = fixed;
+			},
 		});
 
 		const typeSelect = document.createElement("select");
@@ -213,20 +273,18 @@ export function mountSchemaBuilderDialog(
 		});
 
 		grid.append(
-			wrapField("칸 이름 *", idInput),
+			idField,
 			wrapField("입력 종류", typeSelect),
 			wrapField("성격 (역할)", roleSelect),
 			wrapField("선택 보기 (쉼표로 구분)", enumInput),
 			wrapField("다른 표 연결 (외래 키 / FK)", fkSelect),
 			wrapField("연결 방식", cardSelect),
 		);
-		const colDescWrap = wrapField(
-			"이 칸의 설명 (사용자 도움말)",
-			colDescInput,
-		);
+		const colDescWrap = wrapField("이 칸의 설명 (사용자 도움말)", colDescInput);
 		colDescWrap.className = "form-field schema-col-card__desc";
 		card.append(topBar, grid, colDescWrap);
-		return card;
+
+		return { fieldKey, card };
 	};
 
 	const renderDialog = (): void => {
@@ -241,7 +299,7 @@ export function mountSchemaBuilderDialog(
 		const closeBtn = document.createElement("button");
 		closeBtn.type = "button";
 		closeBtn.textContent = "닫기";
-		closeBtn.addEventListener("click", () => dialog.close());
+		closeBtn.addEventListener("click", () => dialog.close?.());
 		top.append(heading, closeBtn);
 		dialog.append(top);
 
@@ -274,7 +332,12 @@ export function mountSchemaBuilderDialog(
 					columnDrafts = [{ identifier: "", typeIdentifier: "string" }];
 				} else if (columnDrafts.length === 0) {
 					columnDrafts = [
-						{ identifier: "status", typeIdentifier: "string", role: "status", isRequired: true },
+						{
+							identifier: "status",
+							typeIdentifier: "string",
+							role: "status",
+							isRequired: true,
+						},
 					];
 				}
 				renderDialog();
@@ -283,27 +346,72 @@ export function mountSchemaBuilderDialog(
 		}
 		dialog.append(modeTabs);
 
-		const availableTargets = slice.tables
-			.map((t) => t.identifier)
-			.filter((id) => id !== "ui_views");
+		const allTableIdentifiers = slice.tables.map((t) => t.identifier);
+		const availableTargets = allTableIdentifiers.filter((id) => id !== "ui_views");
 
 		if (activeMode === "table") {
 			const form = document.createElement("form");
 			form.className = "form-grid";
+			const errBanner = document.createElement("div");
+			errBanner.className = "field-error-banner";
+			const formAspect = createFormValidationAspect({ form, errorBanner: errBanner });
+
 			let tableIdent = "";
 			let tableDesc = "";
 
 			const identField = document.createElement("div");
 			identField.className = "form-field";
 			const identLbl = document.createElement("label");
-			identLbl.textContent = "표 이름 (영문·숫자·밑줄) *";
+			identLbl.textContent = "표 이름 (영문·숫자·밑줄·하이픈) *";
 			const identInput = document.createElement("input");
+			identInput.className = "field-input";
 			identInput.required = true;
-			identInput.placeholder = "e.g. service_deployments";
+			identInput.placeholder = "예: service_deployments";
+			identInput.setAttribute("aria-label", "Table identifier");
 			identInput.addEventListener("input", () => {
 				tableIdent = identInput.value.trim();
 			});
-			identField.append(identLbl, identInput);
+
+			const identHint = document.createElement("small");
+			identHint.className = "field-hint";
+			identHint.textContent =
+				"영문자로 시작해야 하며 영문·숫자·밑줄(_)·하이픈(-)만 허용됩니다. (공백·한글 불가)";
+			const identErr = document.createElement("p");
+			identErr.className = "field-error";
+			const identSuggestRow = document.createElement("div");
+			identSuggestRow.className = "field-suggestion-row";
+			identSuggestRow.hidden = true;
+			const identValidBadge = document.createElement("span");
+			identValidBadge.className = "field-valid-badge";
+			identField.append(
+				identLbl,
+				identInput,
+				identHint,
+				identErr,
+				identSuggestRow,
+				identValidBadge,
+			);
+
+			formAspect.registerField({
+				name: "tableIdentifier",
+				control: identInput,
+				wrapper: identField,
+				errorEl: identErr,
+				suggestRow: identSuggestRow,
+				validBadge: identValidBadge,
+				validate(showEmptyError) {
+					const raw = tableIdent.trim();
+					if (!raw && !showEmptyError) return { valid: true };
+					const res = validateTableIdentifier(raw, allTableIdentifiers);
+					return res.valid
+						? { valid: true, validHint: "✓ 사용 가능한 표 이름입니다" }
+						: res;
+				},
+				applySuggestion(fixed) {
+					identInput.value = fixed;
+					tableIdent = fixed;
+				},
+			});
 
 			const descField = document.createElement("div");
 			descField.className = "form-field";
@@ -322,22 +430,36 @@ export function mountSchemaBuilderDialog(
 
 			const colsHost = document.createElement("div");
 			colsHost.className = "schema-cols-list";
+			const registeredColumnKeys: string[] = [];
+
+			const getOtherColumnIds = (selfIndex: number): string[] =>
+				columnDrafts
+					.filter((_, idx) => idx !== selfIndex)
+					.map((c) => c.identifier.trim())
+					.filter(Boolean);
+
 			const rebuildRows = (): void => {
+				for (const oldKey of registeredColumnKeys.splice(0)) {
+					formAspect.unregisterField(oldKey);
+				}
 				colsHost.replaceChildren();
 				columnDrafts.forEach((draft, idx) => {
-					colsHost.append(
-						renderColumnEditorRow(
-							draft,
-							idx,
-							availableTargets,
-							columnDrafts.length > 1
-								? () => {
-										columnDrafts.splice(idx, 1);
-										rebuildRows();
-									}
-								: undefined,
-						),
+					const { fieldKey, card } = renderColumnEditorRow(
+						formAspect,
+						draft,
+						idx,
+						availableTargets,
+						getOtherColumnIds,
+						() => columnDrafts.length === 1,
+						columnDrafts.length > 1
+							? () => {
+									columnDrafts.splice(idx, 1);
+									rebuildRows();
+								}
+							: undefined,
 					);
+					registeredColumnKeys.push(fieldKey);
+					colsHost.append(card);
 				});
 			};
 			rebuildRows();
@@ -346,7 +468,7 @@ export function mountSchemaBuilderDialog(
 			btnRow.className = "chip-list";
 			const addColBtn = document.createElement("button");
 			addColBtn.type = "button";
-			addColBtn.textContent = "+ Add Column";
+			addColBtn.textContent = "+ 칸 추가";
 			addColBtn.addEventListener("click", () => {
 				columnDrafts.push({ identifier: "", typeIdentifier: "string" });
 				rebuildRows();
@@ -363,6 +485,7 @@ export function mountSchemaBuilderDialog(
 				tableDesc = "오늘 해야 할 공부와 관련 주제를 연결해 두는 예시 표";
 				identInput.value = tableIdent;
 				descInput.value = tableDesc;
+				formAspect.validateField("tableIdentifier", true);
 				columnDrafts = [
 					{
 						identifier: "status",
@@ -395,13 +518,17 @@ export function mountSchemaBuilderDialog(
 			});
 			btnRow.append(addColBtn, sampleBtn);
 
-			const errMsg = document.createElement("p");
-			errMsg.className = "field-error";
-
+			const footer = document.createElement("div");
+			footer.className = "dialog-footer";
+			const cancelBtn = document.createElement("button");
+			cancelBtn.type = "button";
+			cancelBtn.textContent = "취소";
+			cancelBtn.addEventListener("click", () => dialog.close?.());
 			const submitBtn = document.createElement("button");
 			submitBtn.type = "submit";
 			submitBtn.className = "primary";
-			submitBtn.textContent = "Create Schema Table";
+			submitBtn.textContent = "새 표 만들기 (Create Schema Table)";
+			footer.append(cancelBtn, submitBtn);
 
 			form.append(
 				identField,
@@ -409,39 +536,41 @@ export function mountSchemaBuilderDialog(
 				colsHeading,
 				colsHost,
 				btnRow,
-				errMsg,
-				submitBtn,
+				errBanner,
+				footer,
 			);
 
-			form.addEventListener("submit", async (event) => {
-				event.preventDefault();
-				if (!tableIdent) {
-					errMsg.textContent = "Table identifier is required.";
-					return;
-				}
-				const validCols = columnDrafts.filter((c) => c.identifier.trim().length > 0);
-				if (!client.createTableSchema) {
-					errMsg.textContent = "This client adapter does not support schema creation.";
-					return;
-				}
-				try {
-					submitBtn.disabled = true;
+			formAspect.bindSubmit({
+				submitBtn,
+				validationFailedBanner:
+					"붉게 표시된 입력칸의 이름 규칙을 확인한 뒤 다시 시도해 주세요.",
+				serverErrorRules: [
+					{
+						match: /table identifier|table .* already exists/i,
+						fieldName: "tableIdentifier",
+					},
+					{
+						match: /attribute identifier/i,
+						revalidateFields: registeredColumnKeys,
+					},
+				],
+				onError: (msg) => onError(msg),
+				async run() {
+					const validCols = columnDrafts.filter((c) => c.identifier.trim().length > 0);
+					if (!client.createTableSchema) {
+						throw new Error("이 클라이언트 어댑터는 표 생성을 지원하지 않습니다.");
+					}
 					await client.createTableSchema({
 						identifier: tableIdent,
 						description: tableDesc || undefined,
 						columns: validCols,
 					});
-					dialog.close();
+					dialog.close?.();
 					await onCompleted(
-						`Created table schema '${tableIdent}' with ${validCols.length} column(s).`,
+						`'${tableIdent}' 표가 생성되었습니다 (칸 ${validCols.length}개).`,
 						tableIdent,
 					);
-				} catch (err) {
-					errMsg.textContent = err instanceof Error ? err.message : String(err);
-					onError(errMsg.textContent);
-				} finally {
-					submitBtn.disabled = false;
-				}
+				},
 			});
 			dialog.append(form);
 			return;
@@ -451,7 +580,7 @@ export function mountSchemaBuilderDialog(
 		if (!slice.table) {
 			const warn = document.createElement("p");
 			warn.className = "muted";
-			warn.textContent = "Select a table first to add a column or foreign key.";
+			warn.textContent = "먼저 왼쪽 목록에서 표를 선택한 뒤 칸이나 외래 키를 추가해 주세요.";
 			dialog.append(warn);
 			return;
 		}
@@ -462,51 +591,59 @@ export function mountSchemaBuilderDialog(
 		};
 		columnDrafts = [draft];
 
+		const existingColIds = slice.columns.map((c) => c.identifier);
 		const form = document.createElement("form");
 		form.className = "form-grid";
-		form.append(
-			renderColumnEditorRow(
-				draft,
-				0,
-				availableTargets.filter((t) => t !== activeTable.identifier),
-			),
+		const errBanner = document.createElement("div");
+		errBanner.className = "field-error-banner";
+		const formAspect = createFormValidationAspect({ form, errorBanner: errBanner });
+
+		const { fieldKey, card } = renderColumnEditorRow(
+			formAspect,
+			draft,
+			0,
+			availableTargets.filter((t) => t !== activeTable.identifier),
+			() => existingColIds,
+			() => true,
 		);
-		const errMsg = document.createElement("p");
-		errMsg.className = "field-error";
+		form.append(card);
+
+		const footer = document.createElement("div");
+		footer.className = "dialog-footer";
+		const cancelBtn = document.createElement("button");
+		cancelBtn.type = "button";
+		cancelBtn.textContent = "취소";
+		cancelBtn.addEventListener("click", () => dialog.close?.());
 		const submitBtn = document.createElement("button");
 		submitBtn.type = "submit";
 		submitBtn.className = "primary";
-		submitBtn.textContent = `Add Column to ${activeTable.identifier}`;
-		form.append(errMsg, submitBtn);
+		submitBtn.textContent = `'${activeTable.identifier}' 표에 칸 추가`;
+		footer.append(cancelBtn, submitBtn);
 
-		form.addEventListener("submit", async (event) => {
-			event.preventDefault();
-			if (!draft.identifier.trim()) {
-				errMsg.textContent = "Column identifier is required.";
-				return;
-			}
-			if (!client.addColumnToTable) {
-				errMsg.textContent = "This client adapter does not support column creation.";
-				return;
-			}
-			try {
-				submitBtn.disabled = true;
+		form.append(errBanner, footer);
+
+		formAspect.bindSubmit({
+			submitBtn,
+			validationFailedBanner: "붉게 표시된 칸 이름을 확인해 주세요.",
+			serverErrorRules: [
+				{ match: /.+/, fieldName: fieldKey },
+			],
+			onError: (msg) => onError(msg),
+			async run() {
+				if (!client.addColumnToTable) {
+					throw new Error("이 클라이언트 어댑터는 칸 추가를 지원하지 않습니다.");
+				}
 				await client.addColumnToTable(
 					activeTable.id,
 					activeTable.identifier,
 					draft,
 				);
-				dialog.close();
+				dialog.close?.();
 				await onCompleted(
-					`Added column '${draft.identifier}' to '${activeTable.identifier}'.`,
+					`'${activeTable.identifier}' 표에 '${draft.identifier}' 칸이 추가되었습니다.`,
 					activeTable.identifier,
 				);
-			} catch (err) {
-				errMsg.textContent = err instanceof Error ? err.message : String(err);
-				onError(errMsg.textContent);
-			} finally {
-				submitBtn.disabled = false;
-			}
+			},
 		});
 		dialog.append(form);
 	};

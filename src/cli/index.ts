@@ -1,10 +1,7 @@
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import {
-	getPresetBlueprint,
-	type PresetBlueprintName,
-} from "@/application/blueprints/PresetBlueprints.js";
+import type { PresetBlueprintName } from "@/application/blueprints/PresetBlueprints.js";
 import { LogLevel } from "@/application/ports/ILogger.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
 import { createHeadlessGraphDb } from "@/core/HeadlessGraphDb.js";
@@ -23,6 +20,8 @@ const VALID_PRESETS = new Set<PresetBlueprintName>([
 	"knowledge",
 	"product-spec",
 	"decision-log",
+	"sequence-ledger",
+	"workflow-framework",
 ]);
 
 function readFlag(
@@ -79,7 +78,7 @@ Commands:
 
 Common Options:
   -d, --database-path <path>  SQLite database path (default: ./data/graph-memory.sqlite)
-  --preset <name>             IA blueprint preset (knowledge | product-spec | decision-log)
+  --preset <name>             IA blueprint preset (knowledge | product-spec | decision-log | sequence-ledger | workflow-framework)
   --table <id>                Scope MCP stdio endpoint or diagram table
   --mode <graph|erd>          Diagram mode (default: graph)
   --format <dot|svg|graphology> Diagram output format (default: dot)
@@ -139,7 +138,7 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
 		const presetRaw = readFlag(restArgs, ["--preset", "-p"]);
 		if (presetRaw && !VALID_PRESETS.has(presetRaw as PresetBlueprintName)) {
 			stderr(
-				`Invalid preset '${presetRaw}'. Expected one of: knowledge, product-spec, decision-log`,
+				`Invalid preset '${presetRaw}'. Expected one of: knowledge, product-spec, decision-log, sequence-ledger, workflow-framework`,
 			);
 			return 1;
 		}
@@ -164,7 +163,7 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
 		const presetRaw = readFlag(restArgs, ["--preset", "-p"]);
 		if (presetRaw && !VALID_PRESETS.has(presetRaw as PresetBlueprintName)) {
 			stderr(
-				`Invalid preset '${presetRaw}'. Expected one of: knowledge, product-spec, decision-log`,
+				`Invalid preset '${presetRaw}'. Expected one of: knowledge, product-spec, decision-log, sequence-ledger, workflow-framework`,
 			);
 			return 1;
 		}
@@ -179,8 +178,8 @@ export async function runCli(argv: string[], io: CliIo = {}): Promise<number> {
 		try {
 			let appliedSummary: Record<string, unknown> | undefined;
 			if (presetRaw) {
-				const result = await db.ia.applyBlueprint(
-					getPresetBlueprint(presetRaw as PresetBlueprintName),
+				const result = await db.applyPresetBlueprint(
+					presetRaw as PresetBlueprintName,
 				);
 				appliedSummary = {
 					preset: presetRaw,

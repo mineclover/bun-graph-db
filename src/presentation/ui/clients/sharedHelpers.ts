@@ -17,6 +17,182 @@ import type {
 
 export const UI_VIEWS_TABLE_IDENTIFIER = "ui_views";
 
+export interface IdentifierValidationResult {
+	valid: boolean;
+	message?: string;
+	suggestion?: string;
+}
+
+const TABLE_IDENTIFIER_REGEX = /^[a-zA-Z][a-zA-Z0-9_-]*$/;
+const COLUMN_IDENTIFIER_REGEX = /^[a-z][a-z0-9_]*$/;
+
+export function suggestTableIdentifier(raw: string): string {
+	let slug = raw
+		.trim()
+		.replace(/[\s./:]+/g, "_")
+		.replace(/[^a-zA-Z0-9_-]+/g, "")
+		.replace(/_+/g, "_")
+		.replace(/^_+/, "");
+	if (!slug || !/^[a-zA-Z]/.test(slug)) {
+		slug = slug ? `tbl_${slug}` : "tbl_custom";
+	}
+	return slug.slice(0, 100);
+}
+
+export function validateTableIdentifier(
+	raw: string,
+	existingIdentifiers: readonly string[] = [],
+): IdentifierValidationResult {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) {
+		return {
+			valid: false,
+			message: "표 이름(identifier)을 입력해 주세요.",
+		};
+	}
+	if (trimmed.length > 100) {
+		return {
+			valid: false,
+			message: "표 이름은 100자를 초과할 수 없습니다.",
+			suggestion: suggestTableIdentifier(trimmed),
+		};
+	}
+	if (!TABLE_IDENTIFIER_REGEX.test(trimmed)) {
+		const suggestion = suggestTableIdentifier(trimmed);
+		return {
+			valid: false,
+			message:
+				"표 이름은 영문자로 시작해야 하며, 영문·숫자·밑줄(_)·하이픈(-)만 사용할 수 있습니다. (공백·한글·특수문자 불가)",
+			suggestion: suggestion !== trimmed ? suggestion : undefined,
+		};
+	}
+	if (existingIdentifiers.some((id) => id === trimmed)) {
+		return {
+			valid: false,
+			message: `이미 '${trimmed}' 이름의 표가 존재합니다. 다른 이름을 입력해 주세요.`,
+			suggestion: `${trimmed}_2`.slice(0, 100),
+		};
+	}
+	return { valid: true };
+}
+
+export function suggestColumnIdentifier(raw: string): string {
+	let slug = raw
+		.trim()
+		.replace(/([a-z0-9])([A-Z])/g, "$1_$2")
+		.toLowerCase()
+		.replace(/[\s./-]+/g, "_")
+		.replace(/[^a-z0-9_]+/g, "")
+		.replace(/_+/g, "_")
+		.replace(/^_+/, "");
+	if (!slug || !/^[a-z]/.test(slug)) {
+		slug = slug ? `col_${slug}` : "col_field";
+	}
+	return slug.slice(0, 50);
+}
+
+export function validateColumnIdentifier(
+	raw: string,
+	existingIdentifiers: readonly string[] = [],
+): IdentifierValidationResult {
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) {
+		return {
+			valid: false,
+			message: "칸 이름(identifier)을 입력해 주세요.",
+		};
+	}
+	if (trimmed.length > 50) {
+		return {
+			valid: false,
+			message: "칸 이름은 50자를 초과할 수 없습니다.",
+			suggestion: suggestColumnIdentifier(trimmed),
+		};
+	}
+	if (!COLUMN_IDENTIFIER_REGEX.test(trimmed)) {
+		const suggestion = suggestColumnIdentifier(trimmed);
+		return {
+			valid: false,
+			message:
+				"칸 이름은 영문 소문자로 시작해야 하며, 소문자·숫자·밑줄(_)만 사용할 수 있습니다. (대문자·공백·하이픈 불가)",
+			suggestion: suggestion !== trimmed ? suggestion : undefined,
+		};
+	}
+	if (existingIdentifiers.some((id) => id === trimmed)) {
+		return {
+			valid: false,
+			message: `중복된 칸 이름('${trimmed}')입니다. 서로 다른 이름을 사용해 주세요.`,
+			suggestion: `${trimmed}_2`.slice(0, 50),
+		};
+	}
+	return { valid: true };
+}
+
+export function applyFieldValidationState(
+	input: HTMLElement | null | undefined,
+	isInvalid: boolean,
+	wrapper?: HTMLElement | null,
+): void {
+	if (input) {
+		if (isInvalid) {
+			input.setAttribute("aria-invalid", "true");
+			input.classList?.add("is-invalid");
+		} else {
+			if (typeof (input as { removeAttribute?: unknown }).removeAttribute === "function") {
+				input.removeAttribute("aria-invalid");
+			} else {
+				input.setAttribute("aria-invalid", "false");
+			}
+			input.classList?.remove("is-invalid");
+		}
+	}
+	if (wrapper) {
+		if (isInvalid) {
+			wrapper.classList?.add("is-invalid");
+		} else {
+			wrapper.classList?.remove("is-invalid");
+		}
+	}
+}
+
+export function focusFirstInvalidControl(root: HTMLElement | null | undefined): void {
+	if (!root) return;
+	const target =
+		typeof (root as { querySelector?: unknown }).querySelector === "function"
+			? (root.querySelector('[aria-invalid="true"]') as HTMLElement | null)
+			: null;
+	if (!target) return;
+	if (typeof (target as { scrollIntoView?: unknown }).scrollIntoView === "function") {
+		target.scrollIntoView({ behavior: "smooth", block: "center" });
+	}
+	if (typeof (target as { focus?: unknown }).focus === "function") {
+		target.focus();
+	}
+}
+
+export function localizeDomainErrorMessage(rawMessage: string): string {
+	const msg = rawMessage.trim();
+	if (/Table identifier must start with a letter/i.test(msg)) {
+		return "표 이름은 영문자로 시작해야 하며, 영문·숫자·밑줄(_)·하이픈(-)만 사용할 수 있습니다.";
+	}
+	if (/Attribute identifier must start with lowercase letter/i.test(msg)) {
+		return "칸 이름은 영문 소문자로 시작해야 하며, 소문자·숫자·밑줄(_)만 사용할 수 있습니다.";
+	}
+	if (/Table identifier cannot be empty/i.test(msg)) {
+		return "표 이름을 입력해 주세요.";
+	}
+	if (/Attribute identifier cannot be empty/i.test(msg)) {
+		return "칸 이름을 입력해 주세요.";
+	}
+	if (/Table with identifier .* already exists|already exists/i.test(msg)) {
+		return `이미 같은 이름의 항목이 존재합니다. (${msg})`;
+	}
+	if (/Content cannot be empty/i.test(msg)) {
+		return "내용(Content)을 입력해 주세요.";
+	}
+	return msg;
+}
+
 export function validateRowDraft(
 	columns: readonly TableColumnSummary[],
 	draft: { content?: string; attributes?: Record<string, unknown> },
@@ -623,4 +799,33 @@ export function buildTableHandbookMarkdown(options: {
 	}
 
 	return `${sections.join("\n")}\n`;
+}
+
+/**
+ * Decodes HTML entities produced by server-side sanitization (`&lt;`, `&gt;`, `&quot;`, `&#39;`, `&amp;`)
+ * for safe plain-text rendering via `.textContent` / `.value` (never `.innerHTML`).
+ * Runs up to 2 passes so both single-encoded and double-encoded values normalize cleanly.
+ */
+export function decodeHtmlEntities(value: string): string {
+	if (!value.includes("&")) return value;
+	let current = value;
+	for (let pass = 0; pass < 2; pass += 1) {
+		const next = current
+			.replaceAll("&lt;", "<")
+			.replaceAll("&gt;", ">")
+			.replaceAll("&quot;", '"')
+			.replaceAll("&#39;", "'")
+			.replaceAll("&#x27;", "'")
+			.replaceAll("&amp;", "&");
+		if (next === current) break;
+		current = next;
+	}
+	return current;
+}
+
+export function decodeOptionalHtmlEntities(
+	value: string | null | undefined,
+): string | null | undefined {
+	if (value === null || value === undefined) return value;
+	return decodeHtmlEntities(value);
 }

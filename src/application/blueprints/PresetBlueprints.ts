@@ -1,3 +1,5 @@
+import { createSequenceLedgerBlueprint } from '@/application/blueprints/SequenceLedgerBlueprint.js'
+import { createWorkflowFrameworkBlueprint } from '@/application/blueprints/WorkflowFrameworkBlueprint.js'
 import type { InformationArchitectureBlueprint } from '@/application/services/InformationArchitectureService.js'
 
 /**
@@ -216,7 +218,12 @@ export function createKnowledgeArchitectureBlueprint(): InformationArchitectureB
   }
 }
 
-export type PresetBlueprintName = 'knowledge' | 'product-spec' | 'decision-log'
+export type PresetBlueprintName =
+  | 'knowledge'
+  | 'product-spec'
+  | 'decision-log'
+  | 'sequence-ledger'
+  | 'workflow-framework'
 
 /**
  * Product specification and component traceability blueprint (100% structured without embeddings).
@@ -560,5 +567,9 @@ export function getPresetBlueprint(name: PresetBlueprintName): InformationArchit
       return createProductSpecArchitectureBlueprint()
     case 'decision-log':
       return createDecisionLogArchitectureBlueprint()
+    case 'sequence-ledger':
+      return createSequenceLedgerBlueprint()
+    case 'workflow-framework':
+      return createWorkflowFrameworkBlueprint()
   }
 }

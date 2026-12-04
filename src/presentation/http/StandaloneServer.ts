@@ -32,6 +32,7 @@ import {
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
+import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
 	handleOpsOrStudioRoute,
 	recordHttpResponseMetric,
@@ -545,6 +546,24 @@ export async function startStandaloneServer(
 				return record(metrics, request, pathname, diagramResponse, startedAt);
 			}
 		}
+		if (pathname.startsWith("/api/keys")) {
+			const keyResponse = await handleKeyIssuanceRoute(
+				request,
+				url,
+				surface.keyIssuanceService,
+			);
+			if (keyResponse) {
+				if (
+					keyResponse.ok &&
+					request.method.toUpperCase() === "POST" &&
+					pathname !== "/api/keys/verify"
+				) {
+					autoPersistence.markDirty();
+				}
+				return record(metrics, request, pathname, keyResponse, startedAt);
+			}
+		}
+
 		if (pathname.startsWith("/api/")) {
 			return record(
 				metrics,

@@ -2,7 +2,7 @@
 docType: guide
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-30"
+lastVerified: "2026-12-04"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/application/services/GraphTraversalService.ts
@@ -14,8 +14,15 @@ sources:
   - src/application/services/TableSchemaProjectionService.ts
   - src/application/services/ForeignKeyIntegrityService.ts
   - src/application/services/GraphologyExporter.ts
+  - src/domain/services/KeyDesignGovernance.ts
+  - src/application/services/SequenceLedgerService.ts
+  - src/application/services/WorkflowFrameworkService.ts
+  - src/application/services/KeyIssuanceService.ts
+  - src/application/services/EavGovernanceGuard.ts
+  - src/core/schema/TypeSpecBidirectionalCodec.ts
   - src/presentation/ui/views/DocsViewPlugin.ts
   - src/presentation/ui/views/QueryComposerViewPlugin.ts
+  - src/presentation/http/routes/KeyIssuanceRoutes.ts
   - src/application/security/AccessControl.ts
   - src/infrastructure/database/sqlite/DoSqliteAdapter.ts
   - src/infrastructure/container/PortableBootstrap.ts
@@ -32,6 +39,11 @@ tests:
   - tests/unit/core-api-polishing.test.ts
   - tests/unit/ssot-and-aop-architecture.test.ts
   - tests/unit/schema-fk-graphology-composer.test.ts
+  - tests/unit/sequence-ledger-eav.test.ts
+  - tests/unit/workflow-framework-eav.test.ts
+  - tests/unit/key-issuance-and-governance.test.ts
+  - tests/unit/typespec-bidirectional-codec.test.ts
+  - tests/integration/workflow-operational-live.test.ts
 ---
 
 # Bun Graph DB 실전 활용 정의 및 기능 성숙도 매트릭스
@@ -47,7 +59,7 @@ tests:
 | 스키마/API | 런타임에 테이블/속성 스키마가 변하는 **Typed EAV + GraphQL + OpenAPI 투영 + MCP 도구 자동 노출** | 다중 지역 수평 쓰기 샤딩 및 멀티라이터 SQLite 클러스터 |
 | 보안 모델 | 토큰별 역할(`reader`/`writer`/`admin`) 및 `tableIds` 격리가 필요한 브리지·에이전트 API | 자체 사용자 계정·OAuth/OIDC SSO·행 수준(RLS) 멀티유저 SaaS |
 
-## 2. 8대 실전 활용 시나리오
+## 2. 10대 실전 활용 시나리오
 
 | 시나리오 | 결합 기능 | 핵심 API / 경로 | 검증 테스트 |
 | --- | --- | --- | --- |
@@ -59,6 +71,9 @@ tests:
 | 6. **이식 가능한 로컬/엣지 지식 그래프 백업** | JSONL(노드·속성·관계·임베딩, keyset 페이징) + ID 리매핑 복원 + SQLite 바이너리 백업 | `exportJsonl`, `importJsonl`, `backupDatabase`, `restoreDatabase` | `tests/unit/jsonl-backup-pagination.test.ts`, `tests/unit/use-case-scenarios-and-hierarchy.test.ts` |
 | 7. **웹/브라우저 임베디드 그래프 DB & EmbeddingGemma-2** | `sql.js`/`sqlite-wasm` WASM SQLite + WebGPU/Transformers.js/HTTP `google/embeddinggemma-2` (MRL 768/512/256/128) | `createEmbeddedWebGraphDb`, `WebSqliteDatabase`, `EmbeddingGemma2Provider`, `EmbedNodesUseCase` | `tests/unit/embedding-gemma2-provider.test.ts`, `tests/unit/web-embedded-and-use-cases.test.ts` |
 | 8. **노코드 스키마·외래키(FK) 설계, 자기 설명 허브(`설명서`), 자동 완성 쿼리 & Graphology/ERD 시각화** | Web Studio (`/studio`) + `SchemaBuilderDialog` + `DocsViewPlugin`(`updateTable`/`updateAttribute`/`Doc` 버전 관리) + `QueryComposerViewPlugin` + `ForeignKeyIntegrityService` + `GraphologyExporter` & `GraphiForgeBridge` | `/studio`, `createTableSchema`, `updateTableDescription`, `updateColumnDescription`, `saveTableDoc`, `listAutoTemplates`, `/api/diagrams/graphology`, `/api/diagrams/render-svg` | `tests/unit/schema-fk-graphology-composer.test.ts`, `tests/unit/platform-ui-architecture.test.ts`, `tests/unit/graphiforge-diagram-bridge.test.ts` |
+| 9. **불변 채번 시퀀스 원장(Tier 0–3) & 4단계 워크플로우 거버넌스** | Tier 0 스키마 헌법 + Tier 1 불변 원자 산출물 + Tier 2 ASCII `LexoRank`/상대 구간 배치 + Tier 3 append-only 확정 스냅샷(`SEQ-YYYY-NNNN`) + 3문항 원형 판별 · 5대 정방향 파생 · 3대 역참조 차단(`EavGovernanceGuard`) + 25종 `sequence-*`/`workflow-*` MCP | `SequenceLedgerService`, `WorkflowFrameworkService`, `EavGovernanceGuard`, `sequence-*`, `workflow-*` | `tests/unit/sequence-ledger-eav.test.ts`, `tests/unit/workflow-framework-eav.test.ts`, `tests/integration/workflow-operational-live.test.ts` |
+| 10. **양방향 TypeSpec(`.tsp`) 스키마 빌드 & 무손실 역출력** | 제로-의존 TypeSpec 코덱(`@workflowSpec`, `@artifactType`, `@eavTable`, `@keyRule`, `@fk`, `@columnRole`, Draft 2020-12 제약 데코레이터) + `TSP → EAV → TSP` 무손실 왕복 + MCP import/export | `parseTypeSpecToSchema`, `emitTypeSpecFromSchema`, `workflowFramework.importTypeSpec`, `workflowFramework.exportTypeSpec`, `workflow-import-tsp`, `workflow-export-tsp` | `tests/unit/typespec-bidirectional-codec.test.ts`, `tests/integration/workflow-operational-live.test.ts` |
+| 11. **키 설계 거버넌스 & 단조 키 발급 시스템** | 4대 키 축 분리 + 5대 원형별 채번 위생(`ATOMIC_POSITIONAL_KEY_POLLUTION`/`MASTER_TEMPORAL_KEY_POLLUTION` 차단) + 버킷별 직렬화 단조 카운터(`key_counters`) + 멱등 발급/2단계 예약(`RESERVED`→`COMMITTED`\|`VOIDED`) + Mod-36 체크 디지트 + append-only `key_issuance_ledger` + Studio `자동 채번` | `KeyDesignGovernance`, `KeyIssuanceService`, `/api/keys/*`, `key-register-rule` ~ `key-ledger` (8종 MCP), `QuickCaptureDialog` | `tests/unit/key-issuance-and-governance.test.ts`, `tests/unit/typespec-bidirectional-codec.test.ts` |
 
 ## 3. 계층 구조(Hierarchy: Tree / DAG) 모델링 가이드
 
@@ -92,6 +107,8 @@ Bun Graph DB는 전용 트리 컬럼 대신 `node_relations`의 방향성 엣지
 
 ## 5. 관련 문서 및 실행 데모
 
+- [불변 채번 시퀀스 원장 · 4단계 워크플로우 · TypeSpec(`.tsp`) 양방향 가이드](./SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md)
+- [키 설계 가이드 & 키 발급 시스템 구성 가이드](./KEY_DESIGN_AND_ISSUANCE_GUIDE.md)
 - [플랫폼 UI · 작성/시각화 워크스페이스 가이드](./PLATFORM_UI_AND_WORKSPACE.md)
 - [시각화 계약 명세 (`visualization-contract.md`)](../architecture/visualization-contract.md)
 - [아키텍처 개요](../architecture/overview.md)
