@@ -47,10 +47,10 @@ curl -X POST http://localhost:4141/graphql -H "Content-Type: application/json" \
 - `bun-graph-db/cli` (`graph-memory` / `bun-graph-db` 바이너리) — `init`, `inspect`, `mcp`, `serve`, `diagram`, `backup`, `restore`
 - `bun-graph-db` — 풀스택 Node.js 26 standalone 서버
 
-### 🎯 5대 실전 역할 & 실행 데모 ([전체 데모 허브](examples/README.md))
+### 🎯 6대 실전 역할 & 실행 데모 ([전체 데모 허브](examples/README.md))
 
 ```bash
-pnpm run demo:all   # 5개 역할 데모 일괄 검증
+pnpm run demo:all   # 6개 역할 데모 일괄 검증
 ```
 
 | 역할 | 데모 / 실행 명령 | 핵심 구성 |
@@ -60,6 +60,7 @@ pnpm run demo:all   # 5개 역할 데모 일괄 검증
 | **3. 브라우저 오프라인 플랫폼 (`./core` + `./ui`)** | `pnpm run demo:web` (`--serve --port 8413`) | [examples/web-embedded-ia-memory/](examples/web-embedded-ia-memory/README.md) · `sql.js` + `<graph-memory-workspace>` + IndexedDB |
 | **4. Cloudflare Durable Object Worker** | `pnpm run demo:cf` | [examples/cloudflare-do-worker/](examples/cloudflare-do-worker/README.md) · `CloudflareSingleNodeWorker` + `DoSqliteDatabase` |
 | **5. 그래프 & 스키마 ERD 다이어그램 (GraphiForge)** | `pnpm run demo:diagram` | [examples/graphiforge-styled-diagrams/](examples/graphiforge-styled-diagrams/README.md) · `diagram-export-dot` · `/api/diagrams/*` · `graph-memory diagram` |
+| **6. 쉬운 사내 문서 & 팀/개인 노트** | `pnpm run demo:docs-notes` | [examples/company-docs-and-notes/](examples/company-docs-and-notes/README.md) · `schema.tsp` + User Studio `:8415/studio/user` + `자동 채번` + 스프레드시트 양방향 게이트웨이 (`demo:docs-notes:xlsx/polish/sync/verify/gateway`) |
 
 ## 📌 검증 스냅샷
 
@@ -177,6 +178,8 @@ tests/
 
 ### 사용자용
 - **[시작 가이드](GETTING_STARTED.md)** - 5분 만에 시작하기
+- **[쉬운 실전 사례집 (사내 문서 · 노트)](docs/guides/EASY_USE_CASES_DOCS_AND_NOTES.md)** - 비개발자도 바로 따라 하는 문서·메모·자동 채번 사례 (`pnpm run demo:docs-notes`)
+- **[가독성 스프레드시트 · 양방향 문서 게이트웨이](docs/guides/SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md)** - 2계층 시트 분리·`.xlsx`/Google Sheets ↔ DB ↔ 문서 양방향 동기화·9단계 Verify 게이트
 - **[용어집](GLOSSARY.md)** - 모든 용어 상세 설명
 - **[인터페이스 레퍼런스](docs/api/doc-api-reference.md)** - 전체 작업 스키마
 - **[템플릿 가이드](docs/templates/template-system-guide.md)** - 재사용 쿼리 만들기
