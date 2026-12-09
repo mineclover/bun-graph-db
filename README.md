@@ -64,17 +64,17 @@ pnpm run demo:all   # 6개 역할 데모 일괄 검증
 
 ## 📌 검증 스냅샷
 
-2026-12-04 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
+2026-12-09 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
 
 - `pnpm run check:static` (`check:embedded` + `check:docs` + `ci:versions` + `check:biome` + `typecheck` + `typecheck:contract` + `typecheck:benchmark` + `check:codegen` + `build` + `.d.ts` 생성) 통과
 - `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개, 전체 exports/bin/`.d.ts` 계약) 통과
 - `pnpm run check:mcp-spec` (`@modelcontextprotocol/server` 공식 스키마 기반 LTS `2025-11-25` & Modern `2026-07-28`, `memory-stats`, `/sub/:tableId/mcp` 적합성 검증) 통과
 - `pnpm run test:golden` (핵심 10대 기능군 골든 데이터셋 3-런타임 교차 검증) 통과 ([GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md))
-- `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 151개 테스트 파일 감사) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과
+- `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 154개 테스트 파일 감사) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과
 - 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 8대 뷰 · Self-Documentation 허브(`설명서`) · 선언적 외래 키 무결성 `ColumnConfig.reference` · Schema Builder · 자동 완성 GraphQL Query Composer · Graphology Interactive/JSON · `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지 · CORS · `memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - `pnpm run projection:check` (`oa-sdk` OpenAPI 3.2 스키마 투영 계약) 통과
 - `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
-- 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 5종 실전 데모 제공
+- 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 6종 실전 데모 제공
 
 운영 배포·권한·백업·마이그레이션 기준은 [운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)를, 초기 평가 이력(역사적 스냅샷)은 [초기 시스템 평가(2026-03-30)](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를 참고하세요.
 
@@ -105,6 +105,9 @@ Tier 0–3 시퀀스 원장(ASCII `LexoRank`, `SEALED` 불변 원자 산출물, 
 
 ### 8. 키 설계 거버넌스 & 단조 키 발급 시스템
 4대 키 축 분리, 5대 논리 원형별 채번 위생 검사(`ATOMIC_POSITIONAL_KEY_POLLUTION`·`MASTER_TEMPORAL_KEY_POLLUTION` 차단), 버킷별 직렬화 단조 카운터(`key_counters`), `idempotencyKey` 재생과 2단계 예약/확정/폐기(`RESERVED`→`COMMITTED`\|`VOIDED`), Mod-36 체크 디지트, append-only 감사 원장(`key_issuance_ledger`), REST(`/api/keys/*`)·MCP(`key-*` 8종)·Studio UI(`자동 채번`)를 제공합니다 ([상세 가이드](docs/guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md)).
+
+### 9. 2계층 가독성 스프레드시트 & 양방향 문서 게이트웨이
+`src/application/spreadsheets/`(`deriveSpreadsheetContractFromTypeSpec`, `polishDataTab`, 9단계 `verifySpreadsheetContract`)를 통해 TypeSpec(`schema.tsp`)에서 사람용 전면(노출 탭 + 클릭 가능한 문서 하이퍼링크 열)과 시스템용 후면(숨김·보호 탭 + 접이식 열) 계약을 파생하고, `.xlsx` / Google Sheets ↔ SQLite ↔ 실제 문서(`.md` / Google Docs) 양방향 동기화를 제공합니다 ([상세 가이드](docs/guides/SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md)).
 
 ---
 

@@ -2,7 +2,7 @@
 docType: navigation
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-04"
+lastVerified: "2026-12-09"
 ---
 
 # Bun Graph DB 문서

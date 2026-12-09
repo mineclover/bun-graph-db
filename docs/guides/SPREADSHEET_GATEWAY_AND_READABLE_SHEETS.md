@@ -2,7 +2,7 @@
 docType: guide
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-05"
+lastVerified: "2026-12-09"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/application/spreadsheets/SpreadsheetContract.ts
