@@ -3,6 +3,11 @@ import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js"
 import { EMBEDDED_ASSETS_VERSION_HASH } from "@/generated/embedded-assets.js";
 import type { UiAudienceMode } from "@/presentation/ui/contracts.js";
 import {
+	renderAuthoringWorkbenchCss,
+	renderAuthoringWorkbenchHtml,
+	renderAuthoringWorkbenchJs,
+} from "@/presentation/studio/AuthoringWorkbenchHtml.js";
+import {
 	renderStudioCss,
 	renderStudioHtml,
 	renderStudioJs,
@@ -92,6 +97,38 @@ export function handleOpsOrStudioRoute(
 			}),
 			{ headers: studioHeaders },
 		);
+	}
+
+	if (url.pathname === "/studio/author") {
+		return new Response(
+			renderAuthoringWorkbenchHtml({
+				title: studioTitle
+					? `${studioTitle} · Author`
+					: "문서 · 노트 작성 워크벤치",
+				version: BUN_GRAPH_DB_API_VERSION,
+			}),
+			{ headers: studioHeaders },
+		);
+	}
+
+	if (url.pathname === "/studio/author.css") {
+		return new Response(renderAuthoringWorkbenchCss(), {
+			headers: {
+				"Content-Type": "text/css; charset=utf-8",
+				"Cache-Control": "no-cache",
+				"X-Content-Type-Options": "nosniff",
+			},
+		});
+	}
+
+	if (url.pathname === "/studio/author.js") {
+		return new Response(renderAuthoringWorkbenchJs(), {
+			headers: {
+				"Content-Type": "text/javascript; charset=utf-8",
+				"Cache-Control": "no-cache",
+				"X-Content-Type-Options": "nosniff",
+			},
+		});
 	}
 
 	const assetEtag = `"${EMBEDDED_ASSETS_VERSION_HASH}"`;

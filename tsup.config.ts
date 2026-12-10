@@ -63,6 +63,17 @@ export default defineConfig([
 		removeNodeProtocol: false,
 	},
 	{
+		entry: { index: "src/core/feedback/index.ts" },
+		format: ["esm"],
+		outDir: "./dist/feedback",
+		clean: false,
+		splitting: false,
+		platform: "neutral",
+		target: "es2022",
+		skipNodeModulesBundle: true,
+		removeNodeProtocol: false,
+	},
+	{
 		entry: { index: "src/mcp/stdio/McpStdioServer.ts" },
 		format: ["esm"],
 		outDir: "./dist/mcp-stdio",

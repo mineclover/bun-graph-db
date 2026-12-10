@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
 	DefinitionNode,
@@ -23,6 +25,7 @@ import {
 	disposeContainer,
 } from "@/infrastructure/container/ContainerBootstrap.js";
 import { createGraphDbRuntimeSurface } from "@/infrastructure/container/RuntimeSurfaceFactory.js";
+import { NodeDocumentAuthoringSyncAdapter } from "@/infrastructure/spreadsheets/NodeDocumentAuthoringSyncAdapter.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
 import type { FetchLike } from "@/models/GraphQLOperation.js";
 import { GraphQLSchemaBuilder } from "@/presentation/graphql/GraphQLSchemaBuilder.js";
@@ -32,6 +35,7 @@ import {
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
+import { handleDocumentAuthoringRoute } from "@/presentation/http/routes/DocumentAuthoringRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
 	handleOpsOrStudioRoute,
@@ -276,19 +280,49 @@ export async function startStandaloneServer(
 		return await requestHandler(internalRequest);
 	};
 
+	const httpHooks = {
+		onMutationSuccess: () => {
+			autoPersistence.markDirty();
+		},
+	};
+
 	const surface = await createGraphDbRuntimeSurface(container, {
 		graphqlEndpointUrl: `http://localhost:${graphqlConfig.port}/graphql`,
 		restApiBaseUrl: `http://localhost:${graphqlConfig.port}/api`,
 		port: graphqlConfig.port,
 		inProcessFetch,
 		internalBridgeToken,
-		httpHooks: {
-			onMutationSuccess: () => {
-				autoPersistence.markDirty();
-			},
-		},
+		httpHooks,
 	});
 	const { mcpServer, tableMcpMiddleware, apiRouter } = surface;
+
+	const authorDocsDir = resolve(
+		process.env.BUN_GRAPH_DB_AUTHOR_DOCS_DIR ??
+			"examples/company-docs-and-notes/docs",
+	);
+	const authorNotesDir = resolve(
+		process.env.BUN_GRAPH_DB_AUTHOR_NOTES_DIR ??
+			"examples/company-docs-and-notes/notes",
+	);
+	if (existsSync(authorDocsDir) || existsSync(authorNotesDir)) {
+		surface.documentAuthoringService.setSyncPort(
+			new NodeDocumentAuthoringSyncAdapter({
+				repoRoot: process.cwd(),
+				databasePath: finalOptions.databasePath,
+				docsDir: authorDocsDir,
+				notesDir: authorNotesDir,
+				docLinksPath: resolve(
+					process.env.BUN_GRAPH_DB_AUTHOR_DOC_LINKS ??
+						"examples/company-docs-and-notes/doc-links.json",
+				),
+				defaultSpreadsheetId:
+					process.env.BUN_GRAPH_DB_SPREADSHEET_ID?.trim() || undefined,
+				account:
+					process.env.BUN_GRAPH_DB_GOOGLE_ACCOUNT?.trim() ||
+					"astralclover@gmail.com",
+			}),
+		);
+	}
 
 	let schemaHandlerPromise: Promise<OptionalRouteHandler> | undefined;
 	const getSchemaHandler = (): Promise<OptionalRouteHandler> => {
@@ -564,6 +598,18 @@ export async function startStandaloneServer(
 			}
 		}
 
+		if (pathname.startsWith("/api/author")) {
+			const authorResponse = await handleDocumentAuthoringRoute(
+				request,
+				url,
+				surface.documentAuthoringService,
+				{ logger, hooks: httpHooks },
+			);
+			if (authorResponse) {
+				return record(metrics, request, pathname, authorResponse, startedAt);
+			}
+		}
+
 		if (pathname.startsWith("/api/")) {
 			return record(
 				metrics,
@@ -638,6 +684,9 @@ export async function startStandaloneServer(
 	);
 	logger.info(
 		`🧭 Web Studio available at http://localhost:${graphqlConfig.port}/studio`,
+	);
+	logger.info(
+		`✍️ Authoring Workbench available at http://localhost:${graphqlConfig.port}/studio/author`,
 	);
 	logger.info(
 		`🔌 MCP Protocol available at http://localhost:${graphqlConfig.port}/mcp`,

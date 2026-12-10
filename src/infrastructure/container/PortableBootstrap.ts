@@ -15,6 +15,10 @@ import type { InformationArchitectureService } from "@/application/services/Info
 import type { KeyIssuanceService } from "@/application/services/KeyIssuanceService.js";
 import type { SequenceLedgerService } from "@/application/services/SequenceLedgerService.js";
 import type { WorkflowFrameworkService } from "@/application/services/WorkflowFrameworkService.js";
+import type {
+	DocumentAuthoringService,
+	IDocumentAuthoringSyncPort,
+} from "@/application/spreadsheets/DocumentAuthoringService.js";
 import type { EmbedNodesUseCase } from "@/application/use-cases/nodes/EmbedNodes.js";
 import type { IEmbeddingProvider } from "@/domain/ports/IEmbeddingProvider.js";
 import type { ISnapshotStoragePort } from "@/domain/ports/ISnapshotStoragePort.js";
@@ -34,11 +38,13 @@ import { configureSqliteDatabase } from "@/infrastructure/database/sqlite/Sqlite
 import type { McpHttpServer } from "@/mcp/http-server/McpHttpServer.js";
 import type { FetchLike } from "@/models/GraphQLOperation.js";
 import { GraphQLSchemaBuilder } from "@/presentation/graphql/GraphQLSchemaBuilder.js";
+import type { HttpExecutionHooks } from "@/presentation/http/aspects/HttpExecutionPipeline.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
 import {
 	handleOpsOrStudioRoute,
 	recordHttpResponseMetric,
 } from "@/presentation/http/observability/OpsRoutes.js";
+import { handleDocumentAuthoringRoute } from "@/presentation/http/routes/DocumentAuthoringRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import { DIContainer } from "./DIContainer.js";
 import { registerCoreModule } from "./modules/CoreModule.js";
@@ -58,6 +64,8 @@ export interface PortableGraphNodeOptions {
 	accessControl?: AccessControl;
 	internalBridgeToken?: string;
 	logger?: ILogger;
+	authoringSyncPort?: IDocumentAuthoringSyncPort;
+	httpHooks?: HttpExecutionHooks;
 }
 
 export interface PortableGraphNode {
@@ -73,6 +81,7 @@ export interface PortableGraphNode {
 	readonly sequenceLedger: SequenceLedgerService;
 	readonly keyIssuance: KeyIssuanceService;
 	readonly workflowFramework: WorkflowFrameworkService;
+	readonly documentAuthoring: DocumentAuthoringService;
 	readonly metrics: MetricsRegistry;
 	fetch(request: Request): Promise<Response>;
 	executeGraphQL(
@@ -157,7 +166,11 @@ export async function createPortableGraphNode(
 		inProcessFetch,
 		internalBridgeToken,
 		embeddingProvider: options.embeddingProvider,
+		httpHooks: options.httpHooks,
 	});
+	if (options.authoringSyncPort) {
+		surface.documentAuthoringService.setSyncPort(options.authoringSyncPort);
+	}
 
 	fetchHandler = async (request: Request): Promise<Response> => {
 		const startedAt = Date.now();
@@ -375,6 +388,18 @@ export async function createPortableGraphNode(
 			}
 		}
 
+		if (pathname.startsWith("/api/author")) {
+			const authorResponse = await handleDocumentAuthoringRoute(
+				request,
+				url,
+				surface.documentAuthoringService,
+				{ logger: surface.logger, hooks: options.httpHooks },
+			);
+			if (authorResponse) {
+				return recordHttpResponseMetric(metrics, request, pathname, authorResponse, startedAt);
+			}
+		}
+
 		if (pathname.startsWith("/api")) {
 			return recordHttpResponseMetric(
 				metrics,
@@ -416,6 +441,7 @@ export async function createPortableGraphNode(
 		sequenceLedger: surface.sequenceLedgerService,
 		keyIssuance: surface.keyIssuanceService,
 		workflowFramework: surface.workflowFrameworkService,
+		documentAuthoring: surface.documentAuthoringService,
 		metrics,
 		fetch: fetchHandler,
 		async executeGraphQL(

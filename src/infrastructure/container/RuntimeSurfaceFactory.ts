@@ -7,6 +7,7 @@ import { InformationArchitectureService } from '@/application/services/Informati
 import { KeyIssuanceService } from '@/application/services/KeyIssuanceService.js'
 import type { NodeAttributeSchemaGate } from '@/application/services/NodeAttributeSchemaGate.js'
 import { SequenceLedgerService } from '@/application/services/SequenceLedgerService.js'
+import { DocumentAuthoringService } from '@/application/spreadsheets/DocumentAuthoringService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
 import { WorkflowFrameworkService } from '@/application/services/WorkflowFrameworkService.js'
 import type { CreateAttributeUseCase } from '@/application/use-cases/attributes/CreateAttribute.js'
@@ -71,6 +72,7 @@ export interface GraphDbRuntimeSurface {
   sequenceLedgerService: SequenceLedgerService
   keyIssuanceService: KeyIssuanceService
   workflowFrameworkService: WorkflowFrameworkService
+  documentAuthoringService: DocumentAuthoringService
   apiRouter: BunApiRouter
   mcpServer: McpHttpServer
   tableMcpMiddleware: ReturnType<typeof createTableMcpMiddleware>
@@ -256,6 +258,15 @@ export async function createGraphDbRuntimeSurface(
     undefined,
     keyIssuanceService,
   )
+  const documentAuthoringService = new DocumentAuthoringService({
+    tableRepository,
+    attributeRepository,
+    nodeRepository,
+    nodeAttributeRepository,
+    createNodeUseCase,
+    updateNodeUseCase,
+    keyIssuanceService,
+  })
 
   const apiRouter = createBunApiRouter({
     logger,
@@ -322,6 +333,7 @@ export async function createGraphDbRuntimeSurface(
     sequenceLedgerService,
     keyIssuanceService,
     workflowFrameworkService,
+    documentAuthoringService,
     apiRouter,
     mcpServer,
     tableMcpMiddleware,

@@ -20,19 +20,17 @@ pnpm run demo:docs-notes
 
 ---
 
-## 2. 브라우저 Studio(`/studio/user`)에서 직접 만져보기
+## 2. 브라우저 작성 워크벤치 (`/studio/author`) · Studio (`/studio/user`)에서 직접 쓰기
 
 ```bash
-pnpm run demo:docs-notes -- --serve --port 8415
+pnpm run demo:docs-notes:author -- --database-path ./data/my-docs-notes.sqlite
 ```
 
-1. 브라우저에서 **`http://127.0.0.1:8415/studio/user`** 열기
-2. 좌측 목록에서 **`company_docs`** (사내 문서) 또는 **`atomic_notes`** (메모 카드) 선택
-3. 우측 상단 **`+ New`** 클릭 → `doc_code` 또는 `note_code` 입력 칸 아래 **`자동 채번`** 버튼 클릭
-   - `DOC-2026-0003`, `NOTE-0004` 처럼 규칙에 맞는 새 번호가 즉시 채워집니다.
-4. 상단 탭에서 **`Graph`**(관계 지도) → **`전체 표 지도 (ERD)`** 또는 **`GraphiForge SVG`**를 켜면 부서–문서–핸드북–배포대장 연결 구조를 시각적으로 한눈에 확인할 수 있습니다.
-
-> 파일로 영구 보관하며 쓰고 싶다면 `--database-path ./data/my-docs-notes.sqlite` 옵션을 붙여 실행하세요.
+1. **문서·노트 작성 도구**: **`http://127.0.0.1:8415/studio/author`** 에서 본문 Markdown 편집·실시간 미리보기, `⚡ 자동 채번`(`ATOMIC_POSITIONAL_KEY_POLLUTION` 차단), `.md` 저장, `.xlsx`/Google Sheets 원클릭 동기화 및 9단계 Verify를 바로 실행할 수 있습니다. (`--spreadsheet-id <ID>` 추가 시 라이브 시트 연동 활성화)
+2. **전체 표 · 관계 지도 Studio**: **`http://127.0.0.1:8415/studio/user`**
+   - 좌측 목록에서 **`company_docs`** (사내 문서) 또는 **`atomic_notes`** (메모 카드) 선택
+   - 우측 상단 **`+ New`** 클릭 → `doc_code` 또는 `note_code` 입력 칸 아래 **`자동 채번`** 버튼 클릭 (`DOC-2026-0003`, `NOTE-0004` 즉시 채번)
+   - 상단 **`Graph`** → **`전체 표 지도 (ERD)`** 또는 **`GraphiForge SVG`**로 부서–문서–핸드북–배포대장 연결 구조 확인
 
 ---
 

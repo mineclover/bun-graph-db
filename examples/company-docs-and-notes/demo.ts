@@ -3,6 +3,7 @@ import { createServer } from "node:http";
 import { dirname, resolve } from "node:path";
 import { createPortableGraphNode } from "../../src/infrastructure/container/PortableBootstrap.js";
 import { Database as SqliteDatabase } from "../../src/infrastructure/database/sqlite/SqliteAdapter.js";
+import { NodeDocumentAuthoringSyncAdapter } from "../../src/infrastructure/spreadsheets/NodeDocumentAuthoringSyncAdapter.js";
 
 function readFlag(args: readonly string[], name: string): string | undefined {
 	for (let i = 0; i < args.length; i += 1) {
@@ -22,15 +23,29 @@ const argv = process.argv.slice(2);
 const databasePath = readFlag(argv, "--database-path") ?? ":memory:";
 const serveMode = hasFlag(argv, "--serve");
 const port = Number(readFlag(argv, "--port") ?? "8415");
+const spreadsheetId = readFlag(argv, "--spreadsheet-id");
 
 if (databasePath !== ":memory:" && !databasePath.startsWith(":")) {
 	mkdirSync(dirname(resolve(databasePath)), { recursive: true });
 }
 
 const db = new SqliteDatabase(databasePath);
+const repoRoot = resolve(import.meta.dirname, "../..");
 const node = await createPortableGraphNode(db, {
 	databaseLabel: databasePath,
 	runMigrations: true,
+	authoringSyncPort: new NodeDocumentAuthoringSyncAdapter({
+		repoRoot,
+		databasePath,
+		docsDir: resolve(import.meta.dirname, "docs"),
+		notesDir: resolve(import.meta.dirname, "notes"),
+		docLinksPath: resolve(import.meta.dirname, "doc-links.json"),
+		...(spreadsheetId ? { defaultSpreadsheetId: spreadsheetId } : {}),
+		defaultXlsxPath: resolve(
+			repoRoot,
+			"examples/company-docs-and-notes/company-docs-and-notes.xlsx",
+		),
+	}),
 });
 
 async function createGqlNode(
@@ -537,6 +552,7 @@ try {
 		});
 		process.stderr.write(
 			`Company Docs & Notes Demo serving:\n` +
+				`  - 문서·노트 작성 도구 : http://127.0.0.1:${port}/studio/author\n` +
 				`  - 일반 사용자 Studio : http://127.0.0.1:${port}/studio/user\n` +
 				`  - 개발자용 Studio    : http://127.0.0.1:${port}/studio/dev\n` +
 				`  - 자동 채번 규칙 API : http://127.0.0.1:${port}/api/keys/rules\n`,

@@ -392,3 +392,4 @@ export type {
 	IaDiagramDotResult,
 	IaGraphologyOptions,
 } from "@/application/services/InformationArchitectureTypes.js";
+export * from "@/core/feedback/index.js";

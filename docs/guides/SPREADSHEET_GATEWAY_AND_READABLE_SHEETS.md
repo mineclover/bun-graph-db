@@ -8,12 +8,17 @@ sources:
   - src/application/spreadsheets/SpreadsheetContract.ts
   - src/application/spreadsheets/GoogleSheetsPolishEngine.ts
   - src/application/spreadsheets/SpreadsheetVerifyGate.ts
+  - src/application/spreadsheets/DocumentAuthoringService.ts
+  - src/infrastructure/spreadsheets/NodeDocumentAuthoringSyncAdapter.ts
+  - src/presentation/http/routes/DocumentAuthoringRoutes.ts
+  - src/presentation/studio/AuthoringWorkbenchHtml.ts
   - examples/company-docs-and-notes/sheet-contract.ts
   - examples/company-docs-and-notes/export-sheets-workbook.ts
   - examples/company-docs-and-notes/polish-google-sheet.ts
   - examples/company-docs-and-notes/sync-sheet-state.ts
   - examples/company-docs-and-notes/gateway-sync.ts
 tests:
+  - tests/unit/document-authoring-workbench.test.ts
   - tests/unit/spreadsheet-contract-and-verify.test.ts
   - tests/unit/company-docs-and-notes-sheet-contract.test.ts
   - tests/unit/company-docs-and-notes-gateway.test.ts
@@ -127,7 +132,8 @@ flowchart LR
 
 | 명령어 (`pnpm run ...`) | 주요 플래그 | 용도 |
 | --- | --- | --- |
-| `demo:docs-notes` | `--database-path`, `--serve`, `--port` | 콘솔 데모 실행 또는 Studio(`:8415/studio/user`) 서버 기동 |
+| `demo:docs-notes` | `--database-path`, `--serve`, `--port` | 콘솔 데모 실행 또는 Studio(`:8415/studio/user`, `:8415/studio/author`) 서버 기동 |
+| `demo:docs-notes:author` | `--database-path`, `--port`, `--spreadsheet-id` | 문서·노트 작성 워크벤치(`/studio/author`) 바로 기동 |
 | `demo:docs-notes:xlsx` | `--database-path`, `--link-mode <auto\|drive\|local>`, `--docs-dir`, `--notes-dir`, `--doc-links`, `--out`, `--tfg-bridge` | 7탭 가독성 `.xlsx` 생성 (실제 문서 하이퍼링크 포함) |
 | `demo:docs-notes:polish` | `--spreadsheet-id` (필수), `--sync-from-xlsx`, `--account`, `--doc-links`, `--drive-folder-url`, `--google-tools-root`, `--tfg-bridge` | Google Sheet 서식·보호·그룹·열 숨김 해제·대시보드·Named Range 적용 |
 | `demo:docs-notes:sync` | `--spreadsheet-id` (필수), `--mode <set-status\|append-note>`, `--doc`, `--status`, `--code`, `--topic`, `--topic-code`, `--title`, `--kind`, `--summary`, `--digest`, `--tags`, `--doc-url`, `--from-md`, `--parent-folder-id` | 전체 덮어쓰기 없이 상태 전이 또는 신규 노트·발급 이력 증분 반영 |
@@ -136,6 +142,7 @@ flowchart LR
 
 ### 검증 테스트
 
+- [tests/unit/document-authoring-workbench.test.ts](../../tests/unit/document-authoring-workbench.test.ts): `/studio/author` CSP 무인라인 스크립트·`/api/author/*` REST·`DocumentAuthoringService` 자동 채번/오염 차단·`NodeDocumentAuthoringSyncAdapter` `.md` Frontmatter 동기화 및 경로 탈출 차단 검증
 - [tests/unit/spreadsheet-contract-and-verify.test.ts](../../tests/unit/spreadsheet-contract-and-verify.test.ts): `deriveSpreadsheetContractFromTypeSpec`의 `schema.tsp` Enum 파생, 인간/시스템 열 혼재·링크 열 접힘 차단, `auditColumnVisibilityAndLinks`의 `hiddenByUser`/하이퍼링크 실패 차단, `polishDataTab`의 선제 `hiddenByUser=false` 순서 검증
 - [tests/unit/company-docs-and-notes-sheet-contract.test.ts](../../tests/unit/company-docs-and-notes-sheet-contract.test.ts): `DATA_TAB_SPECS` 경계, `colIndexToA1`, `assertNotPkMappingKey`, `.xlsx` 내보내기 무드리프트 및 `by-mapping` 타깃 해상도 검증
 - [tests/unit/company-docs-and-notes-gateway.test.ts](../../tests/unit/company-docs-and-notes-gateway.test.ts): 양방향 `.xlsx` 게이트웨이 왕복(상태 수정 + 빈/AUTO 행 채번 + 오염 키 차단 + 로컬 `.md` 생성 + 상대 링크 재기록 + 재실행 멱등성) 검증
@@ -152,3 +159,17 @@ flowchart LR
 2. **계약의 선언적 파생 (`schema.tsp` → `SpreadsheetContract`)**: `deriveSpreadsheetContractFromTypeSpec`가 TypeSpec `enumValues`와 `ColumnSemanticRole`을 읽어 계약과 `collapseCols`를 생성하며, 인간/시스템 열 역전·링크 열 접힘을 컴파일 단계에서 차단합니다.
 3. **도메인 독립 런타임 추출 (`src/application/spreadsheets/`)**: 공통 계약(`SpreadsheetContract.ts`), 폴리시 엔진(`GoogleSheetsPolishEngine.ts`), 9단계 검증기(`SpreadsheetVerifyGate.ts`)를 코어 애플리케이션 레이어로 승격했고, `examples/company-docs-and-notes`는 참조 프리셋으로 연결했습니다.
 4. **공통 Verify 품질 게이트 표준화**: `verifySpreadsheetContract`와 `auditColumnVisibilityAndLinks`가 열 가시성(`hiddenByUser`)·하이퍼링크·매핑 무드리프트·오픈-엔드 Named Range·수식 0오류를 일괄 검증합니다.
+
+---
+
+## 7. 통합 작성 워크벤치 (`/studio/author` & `/api/author/*`)
+
+실무자가 CLI 없이 브라우저에서 직접 문서·노트를 작성하고 즉시 채번·`.md` 저장·`.xlsx` / Google Sheets 동기화·9단계 Verify까지 실행할 수 있는 경량 작성 워크벤치입니다.
+
+- **포터블 애플리케이션 계층**: [`DocumentAuthoringService.ts`](../../src/application/spreadsheets/DocumentAuthoringService.ts) + [`DocumentAuthoringRoutes.ts`](../../src/presentation/http/routes/DocumentAuthoringRoutes.ts) + [`AuthoringWorkbenchHtml.ts`](../../src/presentation/studio/AuthoringWorkbenchHtml.ts) (`node:*` 비의존, strict CSP `script-src 'self'`)
+- **Node 동기화 어댑터**: [`NodeDocumentAuthoringSyncAdapter.ts`](../../src/infrastructure/spreadsheets/NodeDocumentAuthoringSyncAdapter.ts) (YAML Frontmatter `.md` 파일 영속화, `export-sheets-workbook.ts`, `gateway-sync.ts`, `sync-sheet-state.ts --mode verify` 브릿지)
+- **기동 예시**:
+  ```bash
+  pnpm run demo:docs-notes:author -- --database-path ./data/my-docs-notes.sqlite --spreadsheet-id <SPREADSHEET_ID>
+  # 브라우저 접속: http://127.0.0.1:8415/studio/author
+  ```
