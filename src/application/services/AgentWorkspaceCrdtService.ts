@@ -1,4 +1,14 @@
 import {
+	findPropertyOverlap,
+	normalizePropertyScope,
+	type OccupancyInspector,
+	type OccupancyMode,
+	type OccupancyReport,
+	type OccupancyScope,
+	type OccupancyViolation,
+	WILDCARD_PROPERTY,
+} from "@/application/services/OccupancyPolicy.js";
+import {
 	RowConcurrencyService,
 	RowLockConflictError,
 	RowLockNotOwnedError,
@@ -9,7 +19,6 @@ const DEFAULT_CLAIM_TTL_MS = 60_000;
 const DEFAULT_PLAN_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_HANDOFF_LIMIT = 50;
 const MAX_HANDOFF_LIMIT = 500;
-const WILDCARD_PROPERTY = "*";
 const LEGACY_PLAN_PREFIX = "legacy:";
 
 /** Highest Lamport value that still increments exactly in IEEE-754 doubles. */
@@ -280,6 +289,8 @@ export interface ClaimWorkspaceResult {
 export interface UpdateWorkspaceInput {
 	claimId: string;
 	agentId: string;
+	/** Occupancy mode for the revision commit; see `RowConcurrencyService`. */
+	occupancy?: OccupancyMode;
 	notice?: string;
 	metadata?: Record<string, unknown>;
 	expectedVersion?: number;
@@ -292,6 +303,8 @@ export interface UpdateWorkspaceInput {
 export interface CompleteWorkspaceInput {
 	claimId: string;
 	agentId: string;
+	/** Occupancy mode for the revision commit; see `RowConcurrencyService`. */
+	occupancy?: OccupancyMode;
 	handoffSummary: string;
 	notice?: string;
 	updatedProperties?: string[];
@@ -410,41 +423,6 @@ function resolveTtlMs(ttlMs: number | undefined, fallback: number): number {
 	return ttlMs;
 }
 
-function normalizeProperties(
-	properties: readonly string[] | undefined,
-): string[] {
-	if (!properties || properties.length === 0) {
-		return [WILDCARD_PROPERTY];
-	}
-	const cleaned = new Set<string>();
-	for (const raw of properties) {
-		const trimmed = String(raw ?? "").trim();
-		if (trimmed.length > 0) {
-			cleaned.add(trimmed);
-		}
-	}
-	if (cleaned.size === 0 || cleaned.has(WILDCARD_PROPERTY)) {
-		return [WILDCARD_PROPERTY];
-	}
-	return Array.from(cleaned).sort();
-}
-
-function findPropertyOverlap(a: string[], b: string[]): string[] {
-	const aWild = a.includes(WILDCARD_PROPERTY);
-	const bWild = b.includes(WILDCARD_PROPERTY);
-	if (aWild && bWild) {
-		return [WILDCARD_PROPERTY];
-	}
-	if (aWild) {
-		return [...b];
-	}
-	if (bWild) {
-		return [...a];
-	}
-	const setB = new Set(b);
-	return a.filter((p) => setB.has(p));
-}
-
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
 	if (!raw) {
 		return null;
@@ -468,7 +446,7 @@ function parseStringArray(raw: string | null): string[] {
 	try {
 		const parsed = JSON.parse(raw) as unknown;
 		if (Array.isArray(parsed)) {
-			return normalizeProperties(parsed.map((item) => String(item)));
+			return normalizePropertyScope(parsed.map((item) => String(item)));
 		}
 		return [WILDCARD_PROPERTY];
 	} catch {
@@ -691,7 +669,7 @@ function parseIncomingRegister(
 		agentId: requireNonEmpty(raw.agentId, `${at}.agentId`),
 		planId: requireNonEmpty(raw.planId, `${at}.planId`),
 		phase: phase as WorkspacePhase,
-		targetProperties: normalizeProperties(targetProperties as string[]),
+		targetProperties: normalizePropertyScope(targetProperties as string[]),
 		notice,
 		value,
 		lamport,
@@ -733,7 +711,11 @@ export class AgentWorkspaceCrdtService {
 		options: AgentWorkspaceCrdtServiceOptions = {},
 	) {
 		this.db = db;
-		this.concurrency = concurrency ?? new RowConcurrencyService(db);
+		this.concurrency =
+			concurrency ??
+			new RowConcurrencyService(db, {
+				occupancyInspector: new WorkspaceClaimOccupancyInspector(db),
+			});
 		const skew = options.maxMergeLamportSkew ?? DEFAULT_MAX_MERGE_LAMPORT_SKEW;
 		if (!Number.isSafeInteger(skew) || skew < 0) {
 			throw new RangeError(
@@ -1018,7 +1000,7 @@ export class AgentWorkspaceCrdtService {
 		const nodeId = requireNonEmpty(input.nodeId, "nodeId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const planId = requireNonEmpty(input.planId, "planId");
-		const targetProperties = normalizeProperties(input.properties);
+		const targetProperties = normalizePropertyScope(input.properties);
 		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_PLAN_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
@@ -1055,7 +1037,7 @@ export class AgentWorkspaceCrdtService {
 			input.claimId === undefined
 				? undefined
 				: requireNonEmpty(input.claimId, "claimId");
-		const requestedProperties = normalizeProperties(input.properties);
+		const requestedProperties = normalizePropertyScope(input.properties);
 		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
@@ -1111,7 +1093,7 @@ export class AgentWorkspaceCrdtService {
 			const claimId =
 				samePlanClaim?.claim_id ?? requestedClaimId ?? generateClaimId();
 			const properties = samePlanClaim
-				? normalizeProperties([
+				? normalizePropertyScope([
 						...parseStringArray(samePlanClaim.properties_json),
 						...requestedProperties,
 					])
@@ -1313,7 +1295,7 @@ export class AgentWorkspaceCrdtService {
 		if (!existing || !isRegisterActive(existing, nowMs)) {
 			return claimedProperties;
 		}
-		return normalizeProperties([
+		return normalizePropertyScope([
 			...existing.targetProperties,
 			...claimedProperties,
 		]);
@@ -1356,6 +1338,8 @@ export class AgentWorkspaceCrdtService {
 		version: number | null;
 		seq: number | null;
 		lamportClock: number;
+		/** Occupancy report of the revision commit; `null` without `commitRevision`. */
+		occupancy: OccupancyReport | null;
 	} {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
@@ -1387,10 +1371,13 @@ export class AgentWorkspaceCrdtService {
 			let version: number | null =
 				row.resulting_version === null ? null : Number(row.resulting_version);
 			let seq: number | null = null;
+			let occupancy: OccupancyReport | null = null;
 			if (input.commitRevision === true) {
 				const commitRes = this.concurrency.commitWithVersionCheck({
 					nodeId: row.node_id,
 					tableId: row.table_id,
+					properties: props,
+					occupancy: input.occupancy,
 					expectedVersion: input.expectedVersion,
 					actorId: agentId,
 					op: input.op ?? "workspace-update",
@@ -1406,6 +1393,7 @@ export class AgentWorkspaceCrdtService {
 				});
 				version = commitRes.version;
 				seq = commitRes.seq;
+				occupancy = commitRes.occupancy;
 			}
 
 			const nextNotice = input.notice ?? row.notice;
@@ -1467,6 +1455,7 @@ export class AgentWorkspaceCrdtService {
 				version,
 				seq,
 				lamportClock: register.lamport,
+				occupancy,
 			};
 		})();
 	}
@@ -1482,6 +1471,8 @@ export class AgentWorkspaceCrdtService {
 		seq: number | null;
 		lamportClock: number;
 		rowLockReleased: boolean;
+		/** Occupancy report of the revision commit; `null` without `commitRevision`. */
+		occupancy: OccupancyReport | null;
 	} {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
@@ -1496,17 +1487,20 @@ export class AgentWorkspaceCrdtService {
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const claimedProps = parseStringArray(row.properties_json);
 			const updatedProps = input.updatedProperties
-				? normalizeProperties(input.updatedProperties)
+				? normalizePropertyScope(input.updatedProperties)
 				: claimedProps;
 			const isWholeNode = claimedProps.includes(WILDCARD_PROPERTY);
 
 			let version: number | null =
 				row.resulting_version === null ? null : Number(row.resulting_version);
 			let seq: number | null = null;
+			let occupancy: OccupancyReport | null = null;
 			if (input.commitRevision === true) {
 				const commitRes = this.concurrency.commitWithVersionCheck({
 					nodeId: row.node_id,
 					tableId: row.table_id,
+					properties: updatedProps,
+					occupancy: input.occupancy,
 					expectedVersion: input.expectedVersion,
 					actorId: agentId,
 					op: "workspace-complete",
@@ -1522,6 +1516,7 @@ export class AgentWorkspaceCrdtService {
 				});
 				version = commitRes.version;
 				seq = commitRes.seq;
+				occupancy = commitRes.occupancy;
 			}
 
 			const notice = input.notice ?? handoffSummary;
@@ -1578,6 +1573,7 @@ export class AgentWorkspaceCrdtService {
 				seq,
 				lamportClock: register.lamport,
 				rowLockReleased,
+				occupancy,
 			};
 		})();
 	}
@@ -1861,6 +1857,73 @@ export class AgentWorkspaceCrdtService {
  * the same node. A whole-node (`*`) register contends for every property on its
  * node; two whole-node registers contend on `*`.
  */
+/**
+ * Reports live workspace property claims held by other agents over a write
+ * scope, so `RowConcurrencyService` can apply the occupancy policy to writes that
+ * bypass the workspace API (raw row locks, raw revision commits).
+ */
+export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
+	private readonly db: ISqliteDatabase;
+	private claimsTableSeen = false;
+
+	constructor(db: ISqliteDatabase) {
+		this.db = db;
+	}
+
+	private hasClaimsTable(): boolean {
+		if (!this.claimsTableSeen) {
+			this.claimsTableSeen = Boolean(
+				this.db
+					.query<{ name: string }, [string]>(
+						`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+					)
+					.get("agent_workspace_claims"),
+			);
+		}
+		return this.claimsTableSeen;
+	}
+
+	findViolations(scope: OccupancyScope): OccupancyViolation[] {
+		if (!this.hasClaimsTable()) {
+			return [];
+		}
+		const nowMs = Date.parse(scope.nowIso);
+		return this.db
+			.query<WorkspaceClaimRow, [string, string]>(
+				`SELECT * FROM agent_workspace_claims
+				 WHERE table_id = ? AND node_id = ? AND status IN ('claimed', 'updating')
+				 ORDER BY acquired_at ASC, claim_id ASC`,
+			)
+			.all(scope.tableId, scope.nodeId)
+			.filter(
+				(row) =>
+					row.agent_id !== scope.actorId && !isExpired(row.expires_at, nowMs),
+			)
+			.flatMap((row): OccupancyViolation[] => {
+				const overlap = findPropertyOverlap(
+					scope.properties,
+					parseStringArray(row.properties_json),
+				);
+				if (overlap.length === 0) {
+					return [];
+				}
+				return [
+					{
+						kind: "workspace-claim",
+						tableId: row.table_id,
+						nodeId: row.node_id,
+						holderId: row.agent_id,
+						holderClaimId: row.claim_id,
+						holderPlanId: row.plan_id,
+						overlappingProperties: overlap,
+						notice: row.notice,
+						expiresAt: row.expires_at,
+					},
+				];
+			});
+	}
+}
+
 function detectPropertyConflicts(
 	liveRegisters: CrdtRegisterRecord[],
 ): CrdtPropertyConflict[] {

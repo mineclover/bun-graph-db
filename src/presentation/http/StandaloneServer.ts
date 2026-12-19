@@ -14,7 +14,11 @@ import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
-import { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
+import {
+	AgentWorkspaceCrdtService,
+	WorkspaceClaimOccupancyInspector,
+} from "@/application/services/AgentWorkspaceCrdtService.js";
+import { parseOccupancyMode } from "@/application/services/OccupancyPolicy.js";
 import { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
@@ -298,7 +302,13 @@ export async function startStandaloneServer(
 	const dbConnection = await container.resolve<ISqliteDatabase>(
 		DatabaseTokens.DATABASE_CONNECTION,
 	);
-	const rowConcurrencyService = new RowConcurrencyService(dbConnection);
+	const rowConcurrencyService = new RowConcurrencyService(dbConnection, {
+		occupancyMode: parseOccupancyMode(
+			process.env.BUN_GRAPH_DB_OCCUPANCY_MODE,
+			"BUN_GRAPH_DB_OCCUPANCY_MODE",
+		),
+		occupancyInspector: new WorkspaceClaimOccupancyInspector(dbConnection),
+	});
 	rowConcurrencyService.ensureSchema();
 	const agentWorkspaceCrdtService = new AgentWorkspaceCrdtService(
 		dbConnection,

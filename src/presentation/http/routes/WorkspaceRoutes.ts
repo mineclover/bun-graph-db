@@ -4,12 +4,17 @@ import {
 	WorkspaceClaimNotFoundError,
 	WorkspaceClaimNotOwnedError,
 } from "@/application/services/AgentWorkspaceCrdtService.js";
+import { OccupancyViolationError } from "@/application/services/OccupancyPolicy.js";
 import {
 	ConcurrencyConflictError,
 	RowLockConflictError,
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
+import {
+	occupancyViolationPayload,
+	readOccupancyMode,
+} from "@/presentation/http/routes/OccupancyHttp.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
 	return new Response(JSON.stringify(payload), {
@@ -29,6 +34,9 @@ function validationError(message: string): Response {
 }
 
 function errorResponse(error: unknown): Response {
+	if (error instanceof OccupancyViolationError) {
+		return jsonResponse(occupancyViolationPayload(error), 409);
+	}
 	if (error instanceof WorkspaceClaimConflictError) {
 		return jsonResponse(
 			{
@@ -80,6 +88,7 @@ function errorResponse(error: unknown): Response {
 					nodeId: error.nodeId,
 					expectedVersion: error.expectedVersion,
 					currentVersion: error.currentVersion,
+					conflictingProperties: error.conflictingProperties,
 				},
 			},
 			409,
@@ -393,7 +402,12 @@ export async function handleWorkspaceRoute(
 			) {
 				return validationError("commitRevision must be a boolean.");
 			}
+			const occupancy = readOccupancyMode(body);
+			if (!occupancy.ok) {
+				return validationError(occupancy.error);
+			}
 			const result = service.updateWorkspace({
+				occupancy: occupancy.value,
 				claimId,
 				agentId,
 				notice: notice.value,
@@ -440,7 +454,12 @@ export async function handleWorkspaceRoute(
 			) {
 				return validationError("commitRevision must be a boolean.");
 			}
+			const occupancy = readOccupancyMode(body);
+			if (!occupancy.ok) {
+				return validationError(occupancy.error);
+			}
 			const result = service.completeWorkspace({
+				occupancy: occupancy.value,
 				claimId,
 				agentId,
 				handoffSummary,
