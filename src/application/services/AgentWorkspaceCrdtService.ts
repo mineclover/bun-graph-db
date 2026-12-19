@@ -13,6 +13,10 @@ import {
 	RowLockConflictError,
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
+import type {
+	WorkspaceEventPayload,
+	WorkspaceEventSink,
+} from "@/application/services/WorkspaceEvents.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const DEFAULT_CLAIM_TTL_MS = 60_000;
@@ -704,6 +708,8 @@ export class AgentWorkspaceCrdtService {
 	private readonly db: ISqliteDatabase;
 	private readonly concurrency: RowConcurrencyService;
 	private readonly maxMergeLamportSkew: number;
+	/** The concurrency layer's sink, so lock, revision, and claim events share one feed. */
+	private readonly events: WorkspaceEventSink;
 
 	constructor(
 		db: ISqliteDatabase,
@@ -716,6 +722,7 @@ export class AgentWorkspaceCrdtService {
 			new RowConcurrencyService(db, {
 				occupancyInspector: new WorkspaceClaimOccupancyInspector(db),
 			});
+		this.events = this.concurrency.getEventSink();
 		const skew = options.maxMergeLamportSkew ?? DEFAULT_MAX_MERGE_LAMPORT_SKEW;
 		if (!Number.isSafeInteger(skew) || skew < 0) {
 			throw new RangeError(
@@ -723,6 +730,23 @@ export class AgentWorkspaceCrdtService {
 			);
 		}
 		this.maxMergeLamportSkew = skew;
+	}
+
+	/**
+	 * Runs a mutating transaction and publishes the events derived from its
+	 * result; nothing is published when the transaction throws or rolls back.
+	 */
+	private publishing<T>(
+		work: () => T,
+		toEvents: (result: T) => WorkspaceEventPayload[],
+	): T {
+		return this.events.atomically(() => {
+			const result = work();
+			if (this.events.hasListeners()) {
+				for (const event of toEvents(result)) this.events.publish(event);
+			}
+			return result;
+		});
 	}
 
 	ensureSchema(): void {
@@ -1004,7 +1028,7 @@ export class AgentWorkspaceCrdtService {
 		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_PLAN_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
-		return this.db.transaction(() =>
+		return this.publishing(this.db.transaction(() =>
 			this.publishLocalRegister({
 				tableId,
 				nodeId,
@@ -1017,7 +1041,7 @@ export class AgentWorkspaceCrdtService {
 				hlcTs: nowIso,
 				expiresAt: new Date(nowMs + ttlMs).toISOString(),
 			}),
-		)();
+		), (register) => [planEvent(register)]);
 	}
 
 	/**
@@ -1042,7 +1066,7 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const activeRows = this.db
 				.query<WorkspaceClaimRow, [string, string]>(
 					`SELECT * FROM agent_workspace_claims
@@ -1239,7 +1263,7 @@ export class AgentWorkspaceCrdtService {
 				rowLockAcquired,
 				overlappingPlans,
 			};
-		})();
+		}), (result) => [claimEvent(result.claim)]);
 	}
 
 	heartbeatClaim(input: {
@@ -1255,7 +1279,7 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const props = parseStringArray(row.properties_json);
 			if (props.includes(WILDCARD_PROPERTY)) {
@@ -1278,7 +1302,7 @@ export class AgentWorkspaceCrdtService {
 				[expiresAt, nowIso, register.lamport, claimId],
 			);
 			return toClaimRecord(this.loadClaimRow(claimId));
-		})();
+		}), (claim) => [claimEvent(claim)]);
 	}
 
 	/**
@@ -1350,7 +1374,7 @@ export class AgentWorkspaceCrdtService {
 				? resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS)
 				: undefined;
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const props = parseStringArray(row.properties_json);
 			const isWholeNode = props.includes(WILDCARD_PROPERTY);
@@ -1457,7 +1481,7 @@ export class AgentWorkspaceCrdtService {
 				lamportClock: register.lamport,
 				occupancy,
 			};
-		})();
+		}), (result) => [claimEvent(result.claim)]);
 	}
 
 	/**
@@ -1483,7 +1507,7 @@ export class AgentWorkspaceCrdtService {
 		);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const claimedProps = parseStringArray(row.properties_json);
 			const updatedProps = input.updatedProperties
@@ -1575,7 +1599,7 @@ export class AgentWorkspaceCrdtService {
 				rowLockReleased,
 				occupancy,
 			};
-		})();
+		}), (result) => [claimEvent(result.claim)]);
 	}
 
 	/**
@@ -1593,7 +1617,7 @@ export class AgentWorkspaceCrdtService {
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const { nowIso } = resolveNow(input.nowIso);
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const row = this.readClaimRow(claimId);
 			if (!row) {
 				throw new WorkspaceClaimNotFoundError(claimId);
@@ -1648,7 +1672,7 @@ export class AgentWorkspaceCrdtService {
 				lamportClock: register.lamport,
 				rowLockReleased,
 			};
-		})();
+		}), (result) => [claimEvent(result.claim)]);
 	}
 
 	listClaims(
@@ -1826,7 +1850,7 @@ export class AgentWorkspaceCrdtService {
 		}
 		const registersRaw: unknown[] = snapshot.registers;
 
-		return this.db.transaction(() => {
+		return this.publishing(this.db.transaction(() => {
 			const bound = Math.min(
 				MAX_LAMPORT,
 				this.readClock() + this.maxMergeLamportSkew,
@@ -1848,7 +1872,7 @@ export class AgentWorkspaceCrdtService {
 				skippedOlderOrEqual: registers.length - applied,
 				lamportClock: this.advanceClockTo(maxLamport),
 			};
-		})();
+		}), (result) => result.applied > 0 ? [{ type: "resync", reason: "crdt-merge" }] : []);
 	}
 }
 
@@ -1985,4 +2009,36 @@ function detectPropertyConflicts(
 		}
 	}
 	return conflicts;
+}
+
+function planEvent(register: CrdtRegisterRecord): WorkspaceEventPayload {
+	return {
+		type: "plan",
+		tableId: register.tableId,
+		nodeId: register.nodeId,
+		agentId: register.agentId,
+		planId: register.planId,
+		properties: register.targetProperties,
+		notice: register.notice,
+		expiresAt: register.expiresAt,
+	};
+}
+
+function claimEvent(claim: WorkspaceClaimRecord): WorkspaceEventPayload {
+	return {
+		type: "claim",
+		claim: {
+			claimId: claim.claimId,
+			tableId: claim.tableId,
+			nodeId: claim.nodeId,
+			agentId: claim.agentId,
+			planId: claim.planId,
+			properties: claim.properties,
+			status: claim.status,
+			notice: claim.notice,
+			handoffSummary: claim.handoffSummary,
+			resultingVersion: claim.resultingVersion,
+			expiresAt: claim.expiresAt,
+		},
+	};
 }

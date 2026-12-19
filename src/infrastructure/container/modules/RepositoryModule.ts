@@ -7,6 +7,7 @@ import {
 } from '@/application/services/NodeWriteOccupancyGuard.js'
 import { parseOccupancyMode } from '@/application/services/OccupancyPolicy.js'
 import { RowConcurrencyService } from '@/application/services/RowConcurrencyService.js'
+import { WorkspaceEventBus } from '@/application/services/WorkspaceEvents.js'
 import {
   guardNodeAttributeRepository,
   guardNodeMutationRepository,
@@ -186,13 +187,15 @@ export function registerRepositoryModule(container: DIContainer): void {
 }
 
 /**
- * Row concurrency and the occupancy check on raw node writes. The service mode
+ * Row concurrency, the occupancy check on raw node writes, and the workspace
+ * event feed they publish to. The service mode
  * comes from BUN_GRAPH_DB_OCCUPANCY_MODE (default `advisory`). The write
  * context defaults to unscoped, which never checks; a runtime with request
  * scopes (the Node HTTP server) registers its own source over it.
  */
 function registerOccupancyServices(container: DIContainer): void {
   container.registerSingleton<NodeWriteContextSource>(CommonTokens.NODE_WRITE_CONTEXT, async () => UNSCOPED_NODE_WRITES)
+  container.registerSingleton(CommonTokens.WORKSPACE_EVENT_BUS, async () => new WorkspaceEventBus())
 
   container.registerSingleton(
     CommonTokens.ROW_CONCURRENCY_SERVICE,
@@ -201,9 +204,10 @@ function registerOccupancyServices(container: DIContainer): void {
       return new RowConcurrencyService(connection, {
         occupancyMode: parseOccupancyMode(process.env.BUN_GRAPH_DB_OCCUPANCY_MODE, 'BUN_GRAPH_DB_OCCUPANCY_MODE'),
         occupancyInspector: new WorkspaceClaimOccupancyInspector(connection),
+        events: (await c.resolve(CommonTokens.WORKSPACE_EVENT_BUS)) as WorkspaceEventBus,
       })
     },
-    [DatabaseTokens.DATABASE_CONNECTION],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.WORKSPACE_EVENT_BUS],
   )
 
   container.registerSingleton(
@@ -212,7 +216,7 @@ function registerOccupancyServices(container: DIContainer): void {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
       const concurrency = (await c.resolve(CommonTokens.ROW_CONCURRENCY_SERVICE)) as RowConcurrencyService
       const contexts = (await c.resolve(CommonTokens.NODE_WRITE_CONTEXT)) as NodeWriteContextSource
-      return new NodeWriteOccupancyGuard(connection, concurrency, contexts)
+      return new NodeWriteOccupancyGuard(connection, concurrency, contexts, concurrency.getEventSink())
     },
     [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE, CommonTokens.NODE_WRITE_CONTEXT],
   )

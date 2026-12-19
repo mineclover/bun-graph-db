@@ -17,6 +17,8 @@ import {
 import { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
 import type { NodeWriteContext } from "@/application/services/NodeWriteOccupancyGuard.js";
 import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
+import type { WorkspaceEventBus } from "@/application/services/WorkspaceEvents.js";
+import { WorkspaceBoardService } from "@/application/services/WorkspaceBoard.js";
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
@@ -46,6 +48,8 @@ import {
 	withOccupancyReport,
 } from "@/presentation/http/routes/OccupancyHttp.js";
 import { handleWorkspaceRoute } from "@/presentation/http/routes/WorkspaceRoutes.js";
+import { handleWorkspaceEventStream } from "@/presentation/http/routes/WorkspaceEventStream.js";
+import { handleWorkspaceBoardRoute } from "@/presentation/http/routes/WorkspaceBoardRoutes.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
@@ -313,12 +317,21 @@ export async function startStandaloneServer(
 	const nodeWriteContext = await container.resolve<AsyncLocalNodeWriteContext>(
 		CommonTokens.NODE_WRITE_CONTEXT,
 	);
+	const workspaceEvents = await container.resolve<WorkspaceEventBus>(
+		CommonTokens.WORKSPACE_EVENT_BUS,
+	);
 	rowConcurrencyService.ensureSchema();
 	const agentWorkspaceCrdtService = new AgentWorkspaceCrdtService(
 		dbConnection,
 		rowConcurrencyService,
 	);
 	agentWorkspaceCrdtService.ensureSchema();
+	const workspaceBoard = new WorkspaceBoardService(
+		dbConnection,
+		agentWorkspaceCrdtService,
+		rowConcurrencyService,
+		() => workspaceEvents.lastEventId(),
+	);
 
 	let schemaHandlerPromise: Promise<OptionalRouteHandler> | undefined;
 	const getSchemaHandler = (): Promise<OptionalRouteHandler> => {
@@ -650,6 +663,23 @@ export async function startStandaloneServer(
 			}
 		}
 		if (pathname.startsWith("/api/workspace")) {
+			const eventStream = handleWorkspaceEventStream(
+				request,
+				url,
+				workspaceEvents,
+				dbConnection,
+			);
+			if (eventStream) {
+				return record(metrics, request, pathname, eventStream, startedAt);
+			}
+			const boardResponse = handleWorkspaceBoardRoute(
+				request,
+				url,
+				workspaceBoard,
+			);
+			if (boardResponse) {
+				return record(metrics, request, pathname, boardResponse, startedAt);
+			}
 			const workspaceResponse = await handleWorkspaceRoute(
 				request,
 				url,

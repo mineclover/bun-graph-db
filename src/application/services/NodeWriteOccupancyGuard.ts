@@ -4,6 +4,10 @@
  * repository touches the row. Only writes made inside a request's
  * {@link NodeWriteContext} are checked; internal writes (restore, migrations,
  * the concurrency layer itself) run outside one and pass through.
+ *
+ * While someone listens on the workspace event feed, every write to an
+ * existing node is also reported there with its outcome: `ok`, `warned`
+ * (written over occupancy in advisory mode), or `blocked` (stopped by enforce).
  */
 
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
@@ -16,6 +20,11 @@ import {
 	WILDCARD_PROPERTY,
 } from "./OccupancyPolicy.js";
 import type { CheckOccupancyInput } from "./RowConcurrencyService.js";
+import {
+	type NodeWriteOutcome,
+	SILENT_WORKSPACE_EVENTS,
+	type WorkspaceEventSink,
+} from "./WorkspaceEvents.js";
 
 /** Who is writing and under which mode, for the duration of one request. */
 export interface NodeWriteContext {
@@ -85,17 +94,37 @@ export interface AttributeWriteTarget {
 	attributeId: string;
 }
 
+/** One existing node a write touches, as checked before the write. */
+export interface NodeWriteEntry {
+	nodeId: string;
+	tableId: string;
+	tableIdentifier: string | null;
+	properties: string[];
+	/** `null` when the write ran outside a request context and was not checked. */
+	report: OccupancyReport | null;
+}
+
+/** What a check saw; handed back after the write lands to report it. */
+export interface NodeWriteReceipt {
+	actorId: string | null;
+	entries: NodeWriteEntry[];
+}
+
 export class NodeWriteOccupancyGuard {
 	constructor(
 		private readonly db: ISqliteDatabase,
 		private readonly checker: NodeOccupancyChecker,
 		private readonly contexts: NodeWriteContextSource,
+		private readonly events: WorkspaceEventSink = SILENT_WORKSPACE_EVENTS,
 	) {}
 
 	/** A write to node columns; `fields` lists the columns it sets. */
-	checkNodeFields(nodeId: string, fields: readonly string[]): void {
-		if (!this.contexts.current() || fields.length === 0) return;
-		this.checkScopes(new Map([[nodeId, new Set(fields)]]));
+	checkNodeFields(
+		nodeId: string,
+		fields: readonly string[],
+	): NodeWriteReceipt | null {
+		if (!this.observing() || fields.length === 0) return null;
+		return this.checkScopes(new Map([[nodeId, new Set(fields)]]));
 	}
 
 	/** One update that sets node columns and attribute values together. */
@@ -103,15 +132,15 @@ export class NodeWriteOccupancyGuard {
 		nodeId: string,
 		fields: readonly string[],
 		attributeIds: readonly string[],
-	): void {
-		if (!this.contexts.current()) return;
-		if (fields.length === 0 && attributeIds.length === 0) return;
+	): NodeWriteReceipt | null {
+		if (!this.observing()) return null;
+		if (fields.length === 0 && attributeIds.length === 0) return null;
 		const identifiers = this.attributeIdentifiers(attributeIds);
 		const properties = [
 			...fields,
 			...attributeIds.map((id) => identifiers.get(id) ?? id),
 		];
-		this.checkScopes(new Map([[nodeId, new Set(properties)]]));
+		return this.checkScopes(new Map([[nodeId, new Set(properties)]]));
 	}
 
 	/**
@@ -120,8 +149,8 @@ export class NodeWriteOccupancyGuard {
 	 */
 	checkNodeSaves(
 		nodes: readonly { id: string; fields: StoredNodeFields }[],
-	): void {
-		if (!this.contexts.current() || nodes.length === 0) return;
+	): NodeWriteReceipt | null {
+		if (!this.observing() || nodes.length === 0) return null;
 		const scopes = new Map<string, Set<string>>();
 		for (const node of nodes) {
 			const stored = this.db
@@ -137,31 +166,33 @@ export class NodeWriteOccupancyGuard {
 				addScope(scopes, node.id, changed);
 			}
 		}
-		this.checkScopes(scopes);
+		return this.checkScopes(scopes);
 	}
 
 	/** Deleting nodes, or anything else that touches every property. */
-	checkWholeNodes(nodeIds: readonly string[]): void {
-		if (!this.contexts.current() || nodeIds.length === 0) return;
+	checkWholeNodes(nodeIds: readonly string[]): NodeWriteReceipt | null {
+		if (!this.observing() || nodeIds.length === 0) return null;
 		const scopes = new Map<string, Set<string>>();
 		for (const nodeId of nodeIds) {
 			addScope(scopes, nodeId, [WILDCARD_PROPERTY]);
 		}
-		this.checkScopes(scopes);
+		return this.checkScopes(scopes);
 	}
 
 	/** Deleting every node of a table. */
-	checkTableNodes(tableId: string): void {
-		if (!this.contexts.current()) return;
+	checkTableNodes(tableId: string): NodeWriteReceipt | null {
+		if (!this.observing()) return null;
 		const rows = this.db
 			.query<NodeIdRow, [string]>(`SELECT id FROM nodes WHERE table_id = ?`)
 			.all(tableId);
-		this.checkWholeNodes(rows.map((row) => String(row.id)));
+		return this.checkWholeNodes(rows.map((row) => String(row.id)));
 	}
 
 	/** Attribute values set or removed; each attribute counts by its identifier. */
-	checkAttributeWrites(targets: readonly AttributeWriteTarget[]): void {
-		if (!this.contexts.current() || targets.length === 0) return;
+	checkAttributeWrites(
+		targets: readonly AttributeWriteTarget[],
+	): NodeWriteReceipt | null {
+		if (!this.observing() || targets.length === 0) return null;
 		const identifiers = this.attributeIdentifiers(
 			targets.map((target) => target.attributeId),
 		);
@@ -171,73 +202,116 @@ export class NodeWriteOccupancyGuard {
 				identifiers.get(target.attributeId) ?? target.attributeId,
 			]);
 		}
-		this.checkScopes(scopes);
+		return this.checkScopes(scopes);
 	}
 
 	/** Removing one stored attribute value by its row id. */
-	checkNodeAttributeRow(nodeAttributeId: string): void {
-		if (!this.contexts.current()) return;
+	checkNodeAttributeRow(nodeAttributeId: string): NodeWriteReceipt | null {
+		if (!this.observing()) return null;
 		const row = this.db
 			.query<NodeAttributeTargetRow, [string]>(
 				`SELECT node_id, attribute_id FROM node_attributes WHERE id = ?`,
 			)
 			.get(nodeAttributeId);
-		if (!row) return;
-		this.checkAttributeWrites([
+		if (!row) return null;
+		return this.checkAttributeWrites([
 			{ nodeId: String(row.node_id), attributeId: String(row.attribute_id) },
 		]);
 	}
 
 	/** Removing an attribute's value from every node that has one. */
-	checkAttributeColumn(attributeId: string): void {
-		if (!this.contexts.current()) return;
+	checkAttributeColumn(attributeId: string): NodeWriteReceipt | null {
+		if (!this.observing()) return null;
 		const rows = this.db
 			.query<{ node_id: number | string }, [string]>(
 				`SELECT node_id FROM node_attributes WHERE attribute_id = ?`,
 			)
 			.all(attributeId);
-		this.checkAttributeWrites(
+		return this.checkAttributeWrites(
 			rows.map((row) => ({ nodeId: String(row.node_id), attributeId })),
+		);
+	}
+
+	/** Reports a write that landed, with the outcome its check found. */
+	settleWrite(receipt: NodeWriteReceipt | null): void {
+		if (!receipt || !this.events.hasListeners()) return;
+		for (const entry of receipt.entries) {
+			const occupied = entry.report !== null && entry.report.violations.length > 0;
+			this.publishWrite(receipt.actorId, entry, occupied ? "warned" : "ok");
+		}
+	}
+
+	/** Checked writes need a request context; reported ones need a listener. */
+	private observing(): boolean {
+		return (
+			this.contexts.current() !== undefined || this.events.hasListeners()
 		);
 	}
 
 	/**
 	 * Checks every node scope, records each report that found occupancy on the
 	 * request context, and throws once if any of them is blocked, before the
-	 * caller writes anything.
+	 * caller writes anything. Blocked nodes are reported right away, since the
+	 * write never lands.
 	 */
-	private checkScopes(scopes: ReadonlyMap<string, ReadonlySet<string>>): void {
+	private checkScopes(
+		scopes: ReadonlyMap<string, ReadonlySet<string>>,
+	): NodeWriteReceipt | null {
+		if (scopes.size === 0) return null;
 		const context = this.contexts.current();
-		if (!context || scopes.size === 0) return;
-		const blocked: OccupancyReport[] = [];
-		for (const [nodeId, properties] of scopes) {
-			const report = this.checkNode(context, nodeId, [...properties]);
-			if (!report || report.violations.length === 0) continue;
-			context.reports.push(report);
-			if (!report.allowed) blocked.push(report);
+		const receipt: NodeWriteReceipt = {
+			actorId: context?.actorId ?? null,
+			entries: [],
+		};
+		const blocked: NodeWriteEntry[] = [];
+		for (const [nodeId, scope] of scopes) {
+			const table = this.db
+				.query<NodeTableRow, [string]>(
+					`SELECT n.table_id, t.identifier
+					 FROM nodes n LEFT JOIN tables t ON t.id = n.table_id
+					 WHERE n.id = ?`,
+				)
+				.get(nodeId);
+			// A node that does not exist yet has no occupancy and nothing to show.
+			if (!table) continue;
+			const properties = [...scope];
+			const entry: NodeWriteEntry = {
+				nodeId,
+				tableId: String(table.table_id),
+				tableIdentifier: table.identifier,
+				properties,
+				report: context ? this.checkNode(context, nodeId, table, properties) : null,
+			};
+			receipt.entries.push(entry);
+			if (!context || !entry.report || entry.report.violations.length === 0) {
+				continue;
+			}
+			context.reports.push(entry.report);
+			if (!entry.report.allowed) blocked.push(entry);
 		}
 		if (blocked.length > 0) {
-			throw new OccupancyViolationError(mergeReports(blocked));
+			if (this.events.hasListeners()) {
+				for (const entry of blocked) {
+					this.publishWrite(receipt.actorId, entry, "blocked");
+				}
+			}
+			throw new OccupancyViolationError(
+				mergeReports(blocked.map((entry) => entry.report as OccupancyReport)),
+			);
 		}
+		return receipt;
 	}
 
 	/**
 	 * Claims may name a table by numeric id or by identifier, so a node is
-	 * checked under both; a node that does not exist yet has no occupancy.
+	 * checked under both.
 	 */
 	private checkNode(
 		context: NodeWriteContext,
 		nodeId: string,
+		table: NodeTableRow,
 		properties: string[],
-	): OccupancyReport | null {
-		const table = this.db
-			.query<NodeTableRow, [string]>(
-				`SELECT n.table_id, t.identifier
-				 FROM nodes n LEFT JOIN tables t ON t.id = n.table_id
-				 WHERE n.id = ?`,
-			)
-			.get(nodeId);
-		if (!table) return null;
+	): OccupancyReport {
 		const tableKeys = new Set([String(table.table_id)]);
 		if (table.identifier) tableKeys.add(table.identifier);
 		const reports = [...tableKeys].map((tableId) =>
@@ -250,6 +324,28 @@ export class NodeWriteOccupancyGuard {
 			}),
 		);
 		return mergeReports(reports);
+	}
+
+	private publishWrite(
+		actorId: string | null,
+		entry: NodeWriteEntry,
+		outcome: NodeWriteOutcome,
+	): void {
+		this.events.publish({
+			type: "write",
+			tableId: entry.tableId,
+			tableIdentifier: entry.tableIdentifier,
+			nodeId: entry.nodeId,
+			actorId,
+			properties: entry.properties,
+			outcome,
+			mode: entry.report?.mode ?? null,
+			holders: (entry.report?.violations ?? []).map((violation) => ({
+				holderId: violation.holderId,
+				kind: violation.kind,
+				properties: violation.overlappingProperties,
+			})),
+		});
 	}
 
 	private attributeIdentifiers(

@@ -19,6 +19,7 @@ export const CommonTokens = {
   ROW_CONCURRENCY_SERVICE: Symbol.for('RowConcurrencyService'),
   NODE_WRITE_CONTEXT: Symbol.for('NodeWriteContext'),
   NODE_WRITE_OCCUPANCY_GUARD: Symbol.for('NodeWriteOccupancyGuard'),
+  WORKSPACE_EVENT_BUS: Symbol.for('WorkspaceEventBus'),
 
   // Domain services
   EMBEDDING_PROVIDER: Symbol.for('EmbeddingProvider'),

@@ -11,6 +11,10 @@ import {
 	resolveOccupancyMode,
 	WILDCARD_PROPERTY,
 } from "@/application/services/OccupancyPolicy.js";
+import {
+	SILENT_WORKSPACE_EVENTS,
+	type WorkspaceEventSink,
+} from "@/application/services/WorkspaceEvents.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const DEFAULT_LOCK_TTL_MS = 30_000;
@@ -188,6 +192,8 @@ export interface RowConcurrencyServiceOptions {
 	occupancyMode?: OccupancyMode;
 	/** Additional occupancy source, such as agent workspace property claims. */
 	occupancyInspector?: OccupancyInspector;
+	/** Receives lock and revision events once their transaction commits. */
+	events?: WorkspaceEventSink;
 }
 
 export interface HeartbeatLockInput {
@@ -372,6 +378,8 @@ export class RowConcurrencyService {
 
 	private readonly occupancyInspector: OccupancyInspector | null;
 
+	private readonly events: WorkspaceEventSink;
+
 	constructor(db: ISqliteDatabase, options: RowConcurrencyServiceOptions = {}) {
 		this.db = db;
 		const mode = options.occupancyMode ?? DEFAULT_OCCUPANCY_MODE;
@@ -380,6 +388,12 @@ export class RowConcurrencyService {
 		}
 		this.occupancyMode = mode;
 		this.occupancyInspector = options.occupancyInspector ?? null;
+		this.events = options.events ?? SILENT_WORKSPACE_EVENTS;
+	}
+
+	/** Where this service publishes; services layered on it publish there too. */
+	getEventSink(): WorkspaceEventSink {
+		return this.events;
 	}
 
 	/** The service-wide occupancy floor. */
@@ -583,7 +597,7 @@ export class RowConcurrencyService {
 		const dryRun = input.dryRun === true;
 		const properties = [WILDCARD_PROPERTY];
 
-		return this.db.transaction(() => {
+		return this.events.atomically(this.db.transaction(() => {
 			const existing = this.db
 				.query<NodeLockRow, [string]>(
 					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
@@ -646,9 +660,17 @@ export class RowConcurrencyService {
 					note = excluded.note`,
 				[nodeId, tableId, ownerId, nowIso, expiresAt, note],
 			);
+			this.events.publish({
+				type: "lock",
+				state: "held",
+				tableId,
+				nodeId,
+				ownerId,
+				expiresAt,
+			});
 
 			return lock;
-		})();
+		}));
 	}
 
 	heartbeatLock(input: HeartbeatLockInput): RowLockRecord {
@@ -659,7 +681,7 @@ export class RowConcurrencyService {
 		const { nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
-		return this.db.transaction(() => {
+		return this.events.atomically(this.db.transaction(() => {
 			const existing = this.db
 				.query<NodeLockRow, [string]>(
 					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
@@ -682,6 +704,14 @@ export class RowConcurrencyService {
 				 WHERE node_id = ? AND owner_id = ?`,
 				[expiresAt, nodeId, ownerId],
 			);
+			this.events.publish({
+				type: "lock",
+				state: "held",
+				tableId: existing.table_id,
+				nodeId,
+				ownerId,
+				expiresAt,
+			});
 
 			return {
 				nodeId: existing.node_id,
@@ -691,7 +721,7 @@ export class RowConcurrencyService {
 				expiresAt,
 				note: existing.note,
 			};
-		})();
+		}));
 	}
 
 	releaseLock(input: { nodeId: string; ownerId: string }): {
@@ -701,10 +731,10 @@ export class RowConcurrencyService {
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
 
-		return this.db.transaction(() => {
+		return this.events.atomically(this.db.transaction(() => {
 			const existing = this.db
-				.query<Pick<NodeLockRow, "owner_id">, [string]>(
-					`SELECT owner_id FROM node_locks WHERE node_id = ?`,
+				.query<Pick<NodeLockRow, "owner_id" | "table_id">, [string]>(
+					`SELECT owner_id, table_id FROM node_locks WHERE node_id = ?`,
 				)
 				.get(nodeId);
 			if (!existing) {
@@ -717,8 +747,16 @@ export class RowConcurrencyService {
 				`DELETE FROM node_locks WHERE node_id = ? AND owner_id = ?`,
 				[nodeId, ownerId],
 			);
+			this.events.publish({
+				type: "lock",
+				state: "released",
+				tableId: existing.table_id,
+				nodeId,
+				ownerId,
+				expiresAt: null,
+			});
 			return { released: true };
-		})();
+		}));
 	}
 
 	listActiveLocks(
@@ -786,7 +824,7 @@ export class RowConcurrencyService {
 			summaryJson = serialized === undefined ? null : serialized;
 		}
 
-		return this.db.transaction(() => {
+		return this.events.atomically(this.db.transaction(() => {
 			if (requireLockByOwner !== undefined) {
 				const lock = this.db
 					.query<Pick<NodeLockRow, "owner_id" | "expires_at">, [string]>(
@@ -883,10 +921,21 @@ export class RowConcurrencyService {
 				 ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				[tableId, nodeId, op, nextVersion, actorId, nowIso, summaryJson],
 			);
+			const seq = Number(logResult.lastInsertRowid);
+			this.events.publish({
+				type: "change",
+				seq,
+				tableId,
+				nodeId,
+				op,
+				version: nextVersion,
+				actorId,
+				properties,
+			});
 
 			return {
 				version: nextVersion,
-				seq: Number(logResult.lastInsertRowid),
+				seq,
 				op,
 				changedAt: nowIso,
 				result,
@@ -894,7 +943,7 @@ export class RowConcurrencyService {
 				dryRun,
 				occupancy,
 			};
-		})();
+		}));
 	}
 
 	/**
