@@ -93,6 +93,18 @@ node dist/index.js
 - 다른 소유자가 살아 있는 행 락을 가진 노드에 대한 `claim`은 모드와 관계없이 항상 `409 ROW_LOCK_CONFLICT`다.
 - 속성 범위를 준 커밋의 `expectedVersion`은 그 속성(또는 노드 전체 쓰기)이 해당 버전 이후 바뀌었을 때만 충돌한다. 따라서 서로 겹치지 않는 속성 claim은 같은 기준 버전에서 각각 커밋할 수 있다.
 
+#### 일반 노드 쓰기 (GraphQL, REST, MCP)
+
+HTTP 서버를 거치는 노드·속성 값 쓰기는 모두 같은 점유 정책으로 점검된다. 점검은 노드 저장소 앞에서 일어나므로 어느 경로로 쓰든 동일하다.
+
+- 쓰기 주체는 `X-Agent-Id` 헤더이고, 없으면 인증된 주체(`principal.id`)다. 둘 다 없는 익명 쓰기에는 모든 claim이 남의 것이다. 자기가 가진 claim·행 락은 위반이 아니다.
+- 속성 이름은 속성 값이면 그 속성의 `identifier`, 노드 열이면 `content` / `title` / `description` / `metadata`이다. 노드 삭제는 노드 전체(`*`)로 점검한다. 새 노드 생성은 점검하지 않는다.
+- claim의 `tableId`가 숫자 id이든 테이블 `identifier`이든 같은 노드로 인식한다.
+- `X-Occupancy-Mode: enforce`는 그 요청만 강화한다. 허용되지 않는 값이면 `400 INVALID_OCCUPANCY_MODE`다.
+- `enforce`에서 막힌 쓰기는 아무것도 저장하지 않는다. GraphQL 뮤테이션은 `success: false`와 `errors[].code = "OCCUPANCY_VIOLATION"`, REST는 `409`로 응답한다.
+- 위반이 하나라도 있었던 응답에는 `X-Occupancy-Report` 헤더가 붙는다. 값은 URI 인코딩한 JSON(`mode`, `allowed`, `properties`, `violationCount`, 최대 20개의 `violations`)이고, `advisory`에서는 경고, `allowed: false`면 차단을 뜻한다.
+- 서버 밖에서 쓰는 경우(복원, 마이그레이션, 임베디드·워커 런타임)는 요청 문맥이 없으므로 점검하지 않는다. 일반 쓰기는 미리 보기(dry run)를 지원하지 않으므로, 쓰기 전 확인은 `POST /api/concurrency/occupancy`로 한다.
+
 ---
 
 ## 2. 인증, 역할 및 테이블 범위 접근 제어
