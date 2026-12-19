@@ -14,6 +14,10 @@ sources:
   - src/infrastructure/database/sqlite/SqliteNodeEmbeddingRepository.ts
   - src/application/use-cases/nodes/HybridSearchNodes.ts
   - src/application/services/BestEffortTabularSyncHook.ts
+  - src/application/services/WorkspaceEvents.ts
+  - src/application/services/WorkspaceBoard.ts
+  - src/presentation/http/routes/WorkspaceEventStream.ts
+  - scripts/occupancy-simulator.ts
 tests:
   - tests/unit/access-control.test.ts
   - tests/unit/database-migration-runner.test.ts
@@ -22,6 +26,7 @@ tests:
   - tests/unit/sqlite-node-embedding-and-hybrid-search.test.ts
   - tests/unit/engine-optimizations-p0-p2.test.ts
   - tests/unit/observability-studio-and-security-ops.test.ts
+  - tests/unit/workspace-event-feed.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -104,6 +109,32 @@ HTTP 서버를 거치는 노드·속성 값 쓰기는 모두 같은 점유 정�
 - `enforce`에서 막힌 쓰기는 아무것도 저장하지 않는다. GraphQL 뮤테이션은 `success: false`와 `errors[].code = "OCCUPANCY_VIOLATION"`, REST는 `409`로 응답한다.
 - 위반이 하나라도 있었던 응답에는 `X-Occupancy-Report` 헤더가 붙는다. 값은 URI 인코딩한 JSON(`mode`, `allowed`, `properties`, `violationCount`, 최대 20개의 `violations`)이고, `advisory`에서는 경고, `allowed: false`면 차단을 뜻한다.
 - 서버 밖에서 쓰는 경우(복원, 마이그레이션, 임베디드·워커 런타임)는 요청 문맥이 없으므로 점검하지 않는다. 일반 쓰기는 미리 보기(dry run)를 지원하지 않으므로, 쓰기 전 확인은 `POST /api/concurrency/occupancy`로 한다.
+
+#### 실시간 점유 보기 (`/studio/occupancy`)
+
+`/studio/occupancy?tableId=<id 또는 identifier>`는 한 표 위의 점유와 쓰기를 실시간으로 보여 주는 페이지다. 큰 표도 보이는 행만 그리며, 셀마다 다음을 표시한다.
+
+- 점유(claim): 에이전트 색과 머리글자. 계획(plan)은 점선 테두리, 두 에이전트 이상이 같은 셀을 노리면 겹침 표시, 행 락은 행 전체 빗금.
+- 쓰기: 정상·경고 후 쓰기·차단을 색으로 잠시 강조하고, 값은 그 행만 다시 읽어 갱신한다.
+- 옆 패널: 표 전체 미니맵(클릭하면 이동), 에이전트별 점유 셀·쓰기 수(클릭하면 그 에이전트만 강조), 이벤트 기록(클릭하면 그 행으로 이동).
+- `활동 따라가기`(기본 켜짐): 최근 4초 동안 활동이 일어난 행들의 중앙값이 화면 가장자리로 밀려나면 그 행을 화면 가운데로 옮긴다. 이동은 1.2초에 한 번까지만 일어난다. 에이전트를 강조 중이면 그 에이전트만 따라간다. 표를 직접 스크롤하거나 미니맵·이벤트를 클릭하면 멈추고, 버튼으로 다시 켠다.
+- 이벤트 기록의 `충돌만`은 경고 후 쓰기와 차단된 쓰기만 보여 주고, 지금까지의 충돌 수를 함께 표시한다. `일시정지` 중이거나 포인터가 기록 위에 있으면 목록이 멈추며, 일시정지 버튼에 쌓인 새 항목 수가 표시된다.
+
+페이지가 쓰는 API는 다음과 같다.
+
+- `GET /api/workspace/events?tableId=` — Server-Sent Events. 연결 직후 `ready`(`tableKeys`)를 보내고, 그 표의 이벤트를 `id`·`event`·`data` 프레임으로 보낸다. 이벤트 종류는 `plan`, `claim`(상태 변화 전체), `lock`(`held`/`released`), `change`(커밋된 버전), `write`(일반 노드 쓰기의 `ok`/`warned`/`blocked`와 점유자), `resync`(CRDT 병합으로 다시 읽어야 함)다. 이벤트는 트랜잭션이 커밋된 뒤에만 나가고, 롤백되거나 거부된 쓰기·dry run은 보내지 않는다. 15초마다 keep-alive 주석을 보내며, 따라오지 못하는 클라이언트는 연결을 끊어 다시 연결하게 한다.
+- `GET /api/workspace/board?tableId=&offset=&limit=` — 행(속성 값 포함, 한 번에 최대 1000행), 열, 살아 있는 claim·plan·행 락, `eventCursor`. 클라이언트는 `eventCursor` 이하의 이벤트를 이미 반영된 것으로 보고 건너뛴다.
+- `GET /api/workspace/board/rows?tableId=&nodeIds=1,2` — 지정한 행(최대 500개)의 현재 값. 표에 없는 id는 빠진다.
+
+`write` 이벤트는 요청 문맥이 있거나 구독자가 있을 때만 만들어진다. 이벤트 버스는 서버 프로세스 안에만 있으므로, 여러 서버 인스턴스를 띄우면 각 인스턴스는 자기가 처리한 쓰기만 보낸다. 노드 생성은 이벤트가 없어서, 보기를 연 뒤 추가된 행은 다시 불러와야 보인다.
+
+시뮬레이션 에이전트로 화면을 채워 볼 수 있다. 표가 없으면 행과 함께 만든다.
+
+```bash
+pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo --rows 3000 --agents 8 --spread 40
+```
+
+각 에이전트는 계획 → claim → `X-Agent-Id`로 속성 쓰기 → 완료(커밋)를 반복한다. `--intrusion`(기본 0.15)의 확률로 남의 claim에 쓰고 그중 `--enforce`(기본 0.5) 비율은 `enforce`로 보내 경고·차단을 만들며, `--batch 1`이면 행 락을 잡는 일괄 작업이 함께 돈다. `--spread`는 에이전트들이 함께 일하는 행 범위(시간에 따라 이동)이고 `0`이면 표 전체에 흩어진다. `--hotspot`(기본 0.3)의 확률로 에이전트는 그 범위 가운데 몇 행(`--hotspot-rows`, 기본 3)의 같은 두 열을 노리므로 계획 겹침과 claim 거부가 자주 생긴다. claim을 거부당한 에이전트는 `--pushy`(기본 0.5)의 확률로 그냥 쓰므로, 점유자 쪽에서 경고나 차단이 보인다. 옵션 전체는 `scripts/occupancy-simulator.ts` 머리말에 있다.
 
 ---
 
