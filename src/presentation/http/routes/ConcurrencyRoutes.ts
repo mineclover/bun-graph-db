@@ -1,3 +1,4 @@
+import { OccupancyViolationError } from "@/application/services/OccupancyPolicy.js";
 import {
 	ConcurrencyConflictError,
 	RowConcurrencyService,
@@ -5,6 +6,11 @@ import {
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
+import {
+	occupancyViolationPayload,
+	readDryRun,
+	readOccupancyMode,
+} from "@/presentation/http/routes/OccupancyHttp.js";
 
 const REVISION_PREFIX = "/api/concurrency/revisions/";
 
@@ -37,6 +43,9 @@ function validationError(
 }
 
 function errorResponse(error: unknown): Response {
+	if (error instanceof OccupancyViolationError) {
+		return jsonResponse(occupancyViolationPayload(error), 409);
+	}
 	if (error instanceof RowLockConflictError) {
 		return jsonResponse(
 			{
@@ -76,6 +85,7 @@ function errorResponse(error: unknown): Response {
 					nodeId: error.nodeId,
 					expectedVersion: error.expectedVersion,
 					currentVersion: error.currentVersion,
+					conflictingProperties: error.conflictingProperties,
 				},
 			},
 			409,
@@ -132,6 +142,20 @@ function parseOptionalNumber(
 		return { ok: false };
 	}
 	return { ok: true, value: raw };
+}
+
+function parseOptionalStringArray(
+	body: Record<string, unknown>,
+	field: string,
+): { ok: true; value: string[] | undefined } | { ok: false } {
+	const raw = body[field];
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: undefined };
+	}
+	if (!Array.isArray(raw) || raw.some((item) => typeof item !== "string")) {
+		return { ok: false };
+	}
+	return { ok: true, value: raw as string[] };
 }
 
 function parseOptionalString(
@@ -203,14 +227,58 @@ export async function handleConcurrencyRoute(
 			if (!noteField.ok) {
 				return validationError("note must be a string.");
 			}
+			const occupancyField = readOccupancyMode(body);
+			if (!occupancyField.ok) {
+				return validationError(occupancyField.error);
+			}
+			const dryRunField = readDryRun(body);
+			if (!dryRunField.ok) {
+				return validationError(dryRunField.error);
+			}
 			const lock = service.claimLock({
 				nodeId,
 				tableId,
 				ownerId,
 				ttlMs: ttlField.value,
 				note: noteField.value,
+				occupancy: occupancyField.value,
+				dryRun: dryRunField.value,
 			});
 			return jsonResponse({ success: true, data: lock });
+		}
+
+		if (method === "POST" && pathname === "/api/concurrency/occupancy") {
+			const body = await parseJsonBody(request);
+			if (!body) {
+				return validationError(
+					"Request body must be valid JSON object.",
+				);
+			}
+			const nodeId = readRequiredString(body, "nodeId");
+			const tableId = readRequiredString(body, "tableId");
+			if (!nodeId || !tableId) {
+				return validationError("nodeId and tableId are required.");
+			}
+			const actorIdField = parseOptionalString(body, "actorId");
+			if (!actorIdField.ok) {
+				return validationError("actorId must be a string.");
+			}
+			const propertiesField = parseOptionalStringArray(body, "properties");
+			if (!propertiesField.ok) {
+				return validationError("properties must be an array of strings.");
+			}
+			const occupancyField = readOccupancyMode(body);
+			if (!occupancyField.ok) {
+				return validationError(occupancyField.error);
+			}
+			const report = service.checkOccupancy({
+				nodeId,
+				tableId,
+				actorId: actorIdField.value,
+				properties: propertiesField.value,
+				occupancy: occupancyField.value,
+			});
+			return jsonResponse({ success: true, data: report });
 		}
 
 		if (method === "POST" && pathname === "/api/concurrency/heartbeat") {
@@ -351,9 +419,24 @@ export async function handleConcurrencyRoute(
 				}
 				summary = body.summary as Record<string, unknown>;
 			}
+			const propertiesField = parseOptionalStringArray(body, "properties");
+			if (!propertiesField.ok) {
+				return validationError("properties must be an array of strings.");
+			}
+			const occupancyField = readOccupancyMode(body);
+			if (!occupancyField.ok) {
+				return validationError(occupancyField.error);
+			}
+			const dryRunField = readDryRun(body);
+			if (!dryRunField.ok) {
+				return validationError(dryRunField.error);
+			}
 			const result = service.commitWithVersionCheck({
 				nodeId,
 				tableId,
+				properties: propertiesField.value,
+				occupancy: occupancyField.value,
+				dryRun: dryRunField.value,
 				expectedVersion: expectedVersionField.value,
 				actorId: actorIdField.value,
 				op: opField.value,

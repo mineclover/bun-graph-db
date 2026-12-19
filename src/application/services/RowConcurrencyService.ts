@@ -1,9 +1,35 @@
+import {
+	buildOccupancyReport,
+	DEFAULT_OCCUPANCY_MODE,
+	isOccupancyMode,
+	normalizePropertyScope,
+	type OccupancyInspector,
+	type OccupancyMode,
+	type OccupancyReport,
+	type OccupancyViolation,
+	OccupancyViolationError,
+	resolveOccupancyMode,
+	WILDCARD_PROPERTY,
+} from "@/application/services/OccupancyPolicy.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const DEFAULT_LOCK_TTL_MS = 30_000;
 const DEFAULT_CHANGE_LIMIT = 100;
 const MAX_CHANGE_LIMIT = 1000;
 const DEFAULT_CHANGE_OP = "update";
+
+const PROPERTY_REVISION_TABLE = "node_property_revisions";
+
+const PROPERTY_REVISION_STATEMENTS = [
+	`CREATE TABLE IF NOT EXISTS ${PROPERTY_REVISION_TABLE} (
+  node_id TEXT NOT NULL,
+  property_key TEXT NOT NULL,
+  table_id TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (node_id, property_key)
+);`,
+] as const;
 
 const SCHEMA_STATEMENTS = [
 	`CREATE TABLE IF NOT EXISTS node_revisions (
@@ -41,19 +67,27 @@ export class ConcurrencyConflictError extends Error {
 	readonly nodeId: string;
 	readonly expectedVersion: number;
 	readonly currentVersion: number;
+	/** For a property-scoped write: the scoped properties changed after `expectedVersion`. */
+	readonly conflictingProperties: string[] | null;
 
 	constructor(
 		nodeId: string,
 		expectedVersion: number,
 		currentVersion: number,
+		conflictingProperties: string[] | null = null,
 	) {
+		const scopeText =
+			conflictingProperties && conflictingProperties.length > 0
+				? ` (changed: ${conflictingProperties.join(", ")})`
+				: "";
 		super(
-			`Version conflict for node '${nodeId}': expected ${expectedVersion}, current ${currentVersion}`,
+			`Version conflict for node '${nodeId}': expected ${expectedVersion}, current ${currentVersion}${scopeText}`,
 		);
 		this.name = "ConcurrencyConflictError";
 		this.nodeId = nodeId;
 		this.expectedVersion = expectedVersion;
 		this.currentVersion = currentVersion;
+		this.conflictingProperties = conflictingProperties;
 	}
 }
 
@@ -119,13 +153,41 @@ export interface NodeChangeEntry {
 	summary: Record<string, unknown> | null;
 }
 
-export interface ClaimLockInput {
+/** Per-call occupancy controls accepted by every guarded write. */
+export interface OccupancyControls {
+	/** Tightens the service mode for this call; it can never relax `enforce`. */
+	occupancy?: OccupancyMode;
+	/** Runs every check and returns the same outcome without persisting anything. */
+	dryRun?: boolean;
+}
+
+export interface ClaimLockInput extends OccupancyControls {
 	nodeId: string;
 	tableId: string;
 	ownerId: string;
 	ttlMs?: number;
 	note?: string;
 	nowIso?: string;
+}
+
+export interface ClaimLockResult extends RowLockRecord {
+	occupancy: OccupancyReport;
+}
+
+export interface CheckOccupancyInput {
+	nodeId: string;
+	tableId: string;
+	actorId?: string;
+	properties?: string[];
+	occupancy?: OccupancyMode;
+	nowIso?: string;
+}
+
+export interface RowConcurrencyServiceOptions {
+	/** Service-wide floor for the occupancy policy. Defaults to `advisory`. */
+	occupancyMode?: OccupancyMode;
+	/** Additional occupancy source, such as agent workspace property claims. */
+	occupancyInspector?: OccupancyInspector;
 }
 
 export interface HeartbeatLockInput {
@@ -135,9 +197,15 @@ export interface HeartbeatLockInput {
 	nowIso?: string;
 }
 
-export interface CommitWithVersionCheckInput<T> {
+export interface CommitWithVersionCheckInput<T> extends OccupancyControls {
 	nodeId: string;
 	tableId: string;
+	/**
+	 * Properties this write touches; omitted means the whole node. With a property
+	 * scope, `expectedVersion` only conflicts when one of these properties (or the
+	 * whole node) was written after that version.
+	 */
+	properties?: string[];
 	expectedVersion?: number;
 	actorId?: string;
 	op?: string;
@@ -148,11 +216,17 @@ export interface CommitWithVersionCheckInput<T> {
 }
 
 export interface CommitWithVersionCheckResult<T> {
+	/** The committed version, or the version a dry run would commit. */
 	version: number;
-	seq: number;
+	/** Change-log sequence; `null` for a dry run. */
+	seq: number | null;
 	op: string;
 	changedAt: string;
-	result: T;
+	/** `mutate`'s return value; `undefined` for a dry run, which never calls it. */
+	result: T | undefined;
+	properties: string[];
+	dryRun: boolean;
+	occupancy: OccupancyReport;
 }
 
 interface NodeRevisionRow {
@@ -294,8 +368,23 @@ export class RowConcurrencyService {
 
 	private readonly db: ISqliteDatabase;
 
-	constructor(db: ISqliteDatabase) {
+	private readonly occupancyMode: OccupancyMode;
+
+	private readonly occupancyInspector: OccupancyInspector | null;
+
+	constructor(db: ISqliteDatabase, options: RowConcurrencyServiceOptions = {}) {
 		this.db = db;
+		const mode = options.occupancyMode ?? DEFAULT_OCCUPANCY_MODE;
+		if (!isOccupancyMode(mode)) {
+			throw new RangeError("occupancyMode must be 'advisory' or 'enforce'");
+		}
+		this.occupancyMode = mode;
+		this.occupancyInspector = options.occupancyInspector ?? null;
+	}
+
+	/** The service-wide occupancy floor. */
+	getOccupancyMode(): OccupancyMode {
+		return this.occupancyMode;
 	}
 
 	ensureSchema(): void {
@@ -306,8 +395,128 @@ export class RowConcurrencyService {
 			for (const statement of SCHEMA_STATEMENTS) {
 				this.db.exec(statement);
 			}
+			const propertyRevisionsExisted = this.db
+				.query<{ name: string }, [string]>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+				)
+				.get(PROPERTY_REVISION_TABLE);
+			for (const statement of PROPERTY_REVISION_STATEMENTS) {
+				this.db.exec(statement);
+			}
+			if (!propertyRevisionsExisted) {
+				// History written before property tracking was whole-node writes.
+				this.db.run(
+					`INSERT OR IGNORE INTO ${PROPERTY_REVISION_TABLE} (
+						node_id, property_key, table_id, version, updated_at
+					 )
+					 SELECT node_id, ?, table_id, version, updated_at FROM node_revisions`,
+					[WILDCARD_PROPERTY],
+				);
+			}
 		})();
 		this.schemaReady = true;
+	}
+
+	/**
+	 * Live occupancy by others over a write scope: whole-node row locks held by a
+	 * different owner (unless `includeRowLocks` is false) plus whatever the
+	 * configured inspector reports, such as workspace property claims.
+	 */
+	private collectViolations(
+		scope: {
+			tableId: string;
+			nodeId: string;
+			actorId: string | null;
+			properties: string[];
+			nowIso: string;
+			nowMs: number;
+		},
+		includeRowLocks: boolean,
+	): OccupancyViolation[] {
+		const violations: OccupancyViolation[] = [];
+		if (includeRowLocks) {
+			const lock = this.db
+				.query<NodeLockRow, [string]>(
+					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
+					 FROM node_locks
+					 WHERE node_id = ?`,
+				)
+				.get(scope.nodeId);
+			if (
+				lock &&
+				!isLockExpired(lock.expires_at, scope.nowMs) &&
+				lock.owner_id !== scope.actorId
+			) {
+				violations.push({
+					kind: "row-lock",
+					tableId: lock.table_id,
+					nodeId: lock.node_id,
+					holderId: lock.owner_id,
+					holderClaimId: null,
+					holderPlanId: null,
+					overlappingProperties: [...scope.properties],
+					notice: lock.note,
+					expiresAt: lock.expires_at,
+				});
+			}
+		}
+		if (this.occupancyInspector) {
+			violations.push(
+				...this.occupancyInspector.findViolations({
+					tableId: scope.tableId,
+					nodeId: scope.nodeId,
+					actorId: scope.actorId,
+					properties: scope.properties,
+					nowIso: scope.nowIso,
+				}),
+			);
+		}
+		return violations;
+	}
+
+	/** Builds the report for a write and throws when the effective mode blocks it. */
+	private applyOccupancyPolicy(
+		requested: OccupancyMode | undefined,
+		dryRun: boolean,
+		properties: string[],
+		violations: OccupancyViolation[],
+	): OccupancyReport {
+		const report = buildOccupancyReport({
+			mode: resolveOccupancyMode(this.occupancyMode, requested),
+			dryRun,
+			properties,
+			violations,
+		});
+		if (!report.allowed) {
+			throw new OccupancyViolationError(report);
+		}
+		return report;
+	}
+
+	/**
+	 * Preflight for any write: reports the occupancy a write by `actorId` over
+	 * `properties` would run into, and whether the effective mode allows it.
+	 * Never throws for violations and never writes.
+	 */
+	checkOccupancy(input: CheckOccupancyInput): OccupancyReport {
+		this.ensureSchema();
+		const nodeId = requireIdentifier(input.nodeId, "nodeId");
+		const tableId = requireIdentifier(input.tableId, "tableId");
+		const actorId =
+			input.actorId !== undefined
+				? requireIdentifier(input.actorId, "actorId")
+				: null;
+		const properties = normalizePropertyScope(input.properties);
+		const { nowIso, nowMs } = resolveNow(input.nowIso);
+		return buildOccupancyReport({
+			mode: resolveOccupancyMode(this.occupancyMode, input.occupancy),
+			dryRun: true,
+			properties,
+			violations: this.collectViolations(
+				{ tableId, nodeId, actorId, properties, nowIso, nowMs },
+				true,
+			),
+		});
 	}
 
 	getNodeRevision(nodeId: string): NodeRevisionRecord | null {
@@ -358,7 +567,12 @@ export class RowConcurrencyService {
 		})();
 	}
 
-	claimLock(input: ClaimLockInput): RowLockRecord {
+	/**
+	 * Acquires a whole-node lease. A live lease held by another owner always
+	 * conflicts; other occupancy on the node (such as workspace property claims)
+	 * follows the occupancy policy.
+	 */
+	claimLock(input: ClaimLockInput): ClaimLockResult {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const tableId = requireIdentifier(input.tableId, "tableId");
@@ -366,6 +580,8 @@ export class RowConcurrencyService {
 		const ttlMs = resolveTtlMs(input.ttlMs);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
+		const dryRun = input.dryRun === true;
+		const properties = [WILDCARD_PROPERTY];
 
 		return this.db.transaction(() => {
 			const existing = this.db
@@ -388,12 +604,35 @@ export class RowConcurrencyService {
 				);
 			}
 
+			const occupancy = this.applyOccupancyPolicy(
+				input.occupancy,
+				dryRun,
+				properties,
+				this.collectViolations(
+					{ tableId, nodeId, actorId: ownerId, properties, nowIso, nowMs },
+					false,
+				),
+			);
+
 			const note =
 				input.note !== undefined
 					? input.note
 					: existing && existing.owner_id === ownerId
 						? existing.note
 						: null;
+
+			const lock: ClaimLockResult = {
+				nodeId,
+				tableId,
+				ownerId,
+				acquiredAt: nowIso,
+				expiresAt,
+				note,
+				occupancy,
+			};
+			if (dryRun) {
+				return lock;
+			}
 
 			this.db.run(
 				`INSERT INTO node_locks (
@@ -408,14 +647,7 @@ export class RowConcurrencyService {
 				[nodeId, tableId, ownerId, nowIso, expiresAt, note],
 			);
 
-			return {
-				nodeId,
-				tableId,
-				ownerId,
-				acquiredAt: nowIso,
-				expiresAt,
-				note,
-			};
+			return lock;
 		})();
 	}
 
@@ -546,6 +778,8 @@ export class RowConcurrencyService {
 				? input.op.trim()
 				: DEFAULT_CHANGE_OP;
 		const actorId = input.actorId ?? null;
+		const properties = normalizePropertyScope(input.properties);
+		const dryRun = input.dryRun === true;
 		let summaryJson: string | null = null;
 		if (input.summary !== undefined) {
 			const serialized = JSON.stringify(input.summary);
@@ -570,6 +804,23 @@ export class RowConcurrencyService {
 				}
 			}
 
+			const occupancy = this.applyOccupancyPolicy(
+				input.occupancy,
+				dryRun,
+				properties,
+				this.collectViolations(
+					{
+						tableId,
+						nodeId,
+						actorId: actorId ?? requireLockByOwner ?? null,
+						properties,
+						nowIso,
+						nowMs,
+					},
+					true,
+				),
+			);
+
 			const revisionRow = this.db
 				.query<Pick<NodeRevisionRow, "version">, [string]>(
 					`SELECT version FROM node_revisions WHERE node_id = ?`,
@@ -577,20 +828,31 @@ export class RowConcurrencyService {
 				.get(nodeId);
 			const currentVersion = revisionRow ? Number(revisionRow.version) : 0;
 
-			if (
-				expectedVersion !== undefined &&
-				expectedVersion !== currentVersion
-			) {
-				throw new ConcurrencyConflictError(
+			if (expectedVersion !== undefined) {
+				this.assertExpectedVersion(
 					nodeId,
+					properties,
 					expectedVersion,
 					currentVersion,
 				);
 			}
 
-			const result = input.mutate ? input.mutate() : (undefined as T);
-
 			const nextVersion = currentVersion + 1;
+			if (dryRun) {
+				return {
+					version: nextVersion,
+					seq: null,
+					op,
+					changedAt: nowIso,
+					result: undefined,
+					properties,
+					dryRun,
+					occupancy,
+				};
+			}
+
+			const result = input.mutate ? input.mutate() : undefined;
+
 			this.db.run(
 				`INSERT INTO node_revisions (
 					node_id, table_id, version, updated_by, updated_at
@@ -602,6 +864,18 @@ export class RowConcurrencyService {
 					updated_at = excluded.updated_at`,
 				[nodeId, tableId, nextVersion, actorId, nowIso],
 			);
+			for (const property of properties) {
+				this.db.run(
+					`INSERT INTO ${PROPERTY_REVISION_TABLE} (
+						node_id, property_key, table_id, version, updated_at
+					 ) VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(node_id, property_key) DO UPDATE SET
+						table_id = excluded.table_id,
+						version = excluded.version,
+						updated_at = excluded.updated_at`,
+					[nodeId, property, tableId, nextVersion, nowIso],
+				);
+			}
 
 			const logResult = this.db.run(
 				`INSERT INTO node_change_log (
@@ -616,8 +890,60 @@ export class RowConcurrencyService {
 				op,
 				changedAt: nowIso,
 				result,
+				properties,
+				dryRun,
+				occupancy,
 			};
 		})();
+	}
+
+	/**
+	 * Optimistic check. A whole-node write needs the exact current version. A
+	 * property-scoped write only needs that none of its properties, and no
+	 * whole-node write, landed after `expectedVersion`.
+	 */
+	private assertExpectedVersion(
+		nodeId: string,
+		properties: string[],
+		expectedVersion: number,
+		currentVersion: number,
+	): void {
+		if (properties.includes(WILDCARD_PROPERTY)) {
+			if (expectedVersion !== currentVersion) {
+				throw new ConcurrencyConflictError(
+					nodeId,
+					expectedVersion,
+					currentVersion,
+				);
+			}
+			return;
+		}
+		if (expectedVersion > currentVersion) {
+			throw new ConcurrencyConflictError(
+				nodeId,
+				expectedVersion,
+				currentVersion,
+			);
+		}
+		const keys = [...properties, WILDCARD_PROPERTY];
+		const placeholders = keys.map(() => "?").join(", ");
+		const changed = this.db
+			.query<{ property_key: string; version: number | bigint }, string[]>(
+				`SELECT property_key, version FROM ${PROPERTY_REVISION_TABLE}
+				 WHERE node_id = ? AND property_key IN (${placeholders})`,
+			)
+			.all(nodeId, ...keys)
+			.filter((row) => Number(row.version) > expectedVersion)
+			.map((row) => row.property_key)
+			.sort();
+		if (changed.length > 0) {
+			throw new ConcurrencyConflictError(
+				nodeId,
+				expectedVersion,
+				currentVersion,
+				changed,
+			);
+		}
 	}
 
 	listChanges(

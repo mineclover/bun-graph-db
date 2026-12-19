@@ -69,6 +69,13 @@ describe("RowConcurrencyService lock leases", () => {
 			acquiredAt: t0,
 			expiresAt: "2030-01-01T00:00:30.000Z",
 			note: "editing title",
+			occupancy: {
+				mode: "advisory",
+				dryRun: false,
+				allowed: true,
+				properties: ["*"],
+				violations: [],
+			},
 		});
 
 		const lockB = service.claimLock({
@@ -263,6 +270,15 @@ describe("RowConcurrencyService versioned commits", () => {
 			op: "create",
 			changedAt: t0,
 			result: { ok: 1 },
+			properties: ["*"],
+			dryRun: false,
+			occupancy: {
+				mode: "advisory",
+				dryRun: false,
+				allowed: true,
+				properties: ["*"],
+				violations: [],
+			},
 		});
 		expect(service.getNodeRevision("node-1")).toEqual({
 			nodeId: "node-1",
