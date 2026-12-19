@@ -8,6 +8,11 @@
  * `enforce` rejects the write with {@link OccupancyViolationError}.
  */
 
+import {
+	BaseException,
+	ErrorCode,
+} from "@/shared/exceptions/DomainException.js";
+
 /** The property name that stands for the whole node. */
 export const WILDCARD_PROPERTY = "*";
 
@@ -150,8 +155,9 @@ export function buildOccupancyReport(params: {
 	};
 }
 
-export class OccupancyViolationError extends Error {
-	readonly code = "OCCUPANCY_VIOLATION" as const;
+export class OccupancyViolationError extends BaseException {
+	readonly code = ErrorCode.OCCUPANCY_VIOLATION;
+	readonly statusCode = 409;
 	readonly report: OccupancyReport;
 
 	constructor(report: OccupancyReport) {
@@ -161,8 +167,9 @@ export class OccupancyViolationError extends Error {
 					`${v.kind} '${v.holderId}' on ${v.nodeId} (${v.overlappingProperties.join(", ")})`,
 			)
 			.join("; ");
-		super(`Write blocked by occupancy policy (enforce): ${holders}`);
-		this.name = "OccupancyViolationError";
+		super(`Write blocked by occupancy policy (enforce): ${holders}`, {
+			occupancy: report,
+		});
 		this.report = report;
 	}
 }

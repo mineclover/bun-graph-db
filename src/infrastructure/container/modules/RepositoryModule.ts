@@ -1,4 +1,17 @@
 // Import only non-problematic repositories at top level
+import { WorkspaceClaimOccupancyInspector } from '@/application/services/AgentWorkspaceCrdtService.js'
+import {
+  type NodeWriteContextSource,
+  NodeWriteOccupancyGuard,
+  UNSCOPED_NODE_WRITES,
+} from '@/application/services/NodeWriteOccupancyGuard.js'
+import { parseOccupancyMode } from '@/application/services/OccupancyPolicy.js'
+import { RowConcurrencyService } from '@/application/services/RowConcurrencyService.js'
+import {
+  guardNodeAttributeRepository,
+  guardNodeMutationRepository,
+  guardNodeRepository,
+} from '@/infrastructure/concurrency/OccupancyGuardedRepositories.js'
 import type { ISqliteDatabase } from '@/infrastructure/database/sqlite/SqlitePort.js'
 import { SqliteAttributeRepository } from '@/infrastructure/database/sqlite/SqliteAttributeRepository.js'
 import { SqliteAttributeTypeRepository } from '@/infrastructure/database/sqlite/SqliteAttributeTypeRepository.js'
@@ -16,7 +29,7 @@ import { debugApplication } from '@/shared/utils/debugLog.js'
 // to avoid module loading hang when imported together
 
 import type { DIContainer } from '../DIContainer.js'
-import { DatabaseTokens, RepositoryTokens } from '../tokens/index.js'
+import { CommonTokens, DatabaseTokens, RepositoryTokens } from '../tokens/index.js'
 
 // Simple console logger factory to avoid circular dependencies
 const createSimpleLogger = () => ({
@@ -33,6 +46,8 @@ const createSimpleLogger = () => ({
  * to avoid Bun module loader hang when both are imported together at top level.
  */
 export function registerRepositoryModule(container: DIContainer): void {
+  registerOccupancyServices(container)
+
   // Table repository - DYNAMIC IMPORT to avoid module loading hang
   container.registerSingleton(
     RepositoryTokens.TABLE_REPOSITORY,
@@ -69,18 +84,20 @@ export function registerRepositoryModule(container: DIContainer): void {
     RepositoryTokens.NODE_REPOSITORY,
     async (c) => {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
-      return new SqliteNodeRepository(connection)
+      const guard = (await c.resolve(CommonTokens.NODE_WRITE_OCCUPANCY_GUARD)) as NodeWriteOccupancyGuard
+      return guardNodeRepository(new SqliteNodeRepository(connection), guard)
     },
-    [DatabaseTokens.DATABASE_CONNECTION],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.NODE_WRITE_OCCUPANCY_GUARD],
   )
 
   container.registerSingleton(
     RepositoryTokens.NODE_MUTATION_REPOSITORY,
     async (c) => {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
-      return new SqliteNodeMutationRepository(connection)
+      const guard = (await c.resolve(CommonTokens.NODE_WRITE_OCCUPANCY_GUARD)) as NodeWriteOccupancyGuard
+      return guardNodeMutationRepository(new SqliteNodeMutationRepository(connection), guard)
     },
-    [DatabaseTokens.DATABASE_CONNECTION],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.NODE_WRITE_OCCUPANCY_GUARD],
   )
 
   // Node attribute repository
@@ -88,9 +105,10 @@ export function registerRepositoryModule(container: DIContainer): void {
     RepositoryTokens.NODE_ATTRIBUTE_REPOSITORY,
     async (c) => {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
-      return new SqliteNodeAttributeRepository(connection)
+      const guard = (await c.resolve(CommonTokens.NODE_WRITE_OCCUPANCY_GUARD)) as NodeWriteOccupancyGuard
+      return guardNodeAttributeRepository(new SqliteNodeAttributeRepository(connection), guard)
     },
-    [DatabaseTokens.DATABASE_CONNECTION],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.NODE_WRITE_OCCUPANCY_GUARD],
   )
 
   // Node relation repository
@@ -164,5 +182,38 @@ export function registerRepositoryModule(container: DIContainer): void {
       return new SqliteDocRepository(connection)
     },
     [DatabaseTokens.DATABASE_CONNECTION],
+  )
+}
+
+/**
+ * Row concurrency and the occupancy check on raw node writes. The service mode
+ * comes from BUN_GRAPH_DB_OCCUPANCY_MODE (default `advisory`). The write
+ * context defaults to unscoped, which never checks; a runtime with request
+ * scopes (the Node HTTP server) registers its own source over it.
+ */
+function registerOccupancyServices(container: DIContainer): void {
+  container.registerSingleton<NodeWriteContextSource>(CommonTokens.NODE_WRITE_CONTEXT, async () => UNSCOPED_NODE_WRITES)
+
+  container.registerSingleton(
+    CommonTokens.ROW_CONCURRENCY_SERVICE,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      return new RowConcurrencyService(connection, {
+        occupancyMode: parseOccupancyMode(process.env.BUN_GRAPH_DB_OCCUPANCY_MODE, 'BUN_GRAPH_DB_OCCUPANCY_MODE'),
+        occupancyInspector: new WorkspaceClaimOccupancyInspector(connection),
+      })
+    },
+    [DatabaseTokens.DATABASE_CONNECTION],
+  )
+
+  container.registerSingleton(
+    CommonTokens.NODE_WRITE_OCCUPANCY_GUARD,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const concurrency = (await c.resolve(CommonTokens.ROW_CONCURRENCY_SERVICE)) as RowConcurrencyService
+      const contexts = (await c.resolve(CommonTokens.NODE_WRITE_CONTEXT)) as NodeWriteContextSource
+      return new NodeWriteOccupancyGuard(connection, concurrency, contexts)
+    },
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE, CommonTokens.NODE_WRITE_CONTEXT],
   )
 }

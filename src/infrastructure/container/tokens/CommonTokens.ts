@@ -15,6 +15,11 @@ export const CommonTokens = {
   NODE_ATTRIBUTE_SCHEMA_GATE: Symbol.for('NodeAttributeSchemaGate'),
   TABLE_SCHEMA_LIFECYCLE_ASPECT: Symbol.for('TableSchemaLifecycleAspect'),
 
+  // Concurrency and occupancy
+  ROW_CONCURRENCY_SERVICE: Symbol.for('RowConcurrencyService'),
+  NODE_WRITE_CONTEXT: Symbol.for('NodeWriteContext'),
+  NODE_WRITE_OCCUPANCY_GUARD: Symbol.for('NodeWriteOccupancyGuard'),
+
   // Domain services
   EMBEDDING_PROVIDER: Symbol.for('EmbeddingProvider'),
   JSON_EXPORT_SERVICE: Symbol.for('JsonExportService'),

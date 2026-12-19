@@ -14,12 +14,9 @@ import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
-import {
-	AgentWorkspaceCrdtService,
-	WorkspaceClaimOccupancyInspector,
-} from "@/application/services/AgentWorkspaceCrdtService.js";
-import { parseOccupancyMode } from "@/application/services/OccupancyPolicy.js";
-import { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
+import { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
+import type { NodeWriteContext } from "@/application/services/NodeWriteOccupancyGuard.js";
+import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
@@ -29,6 +26,7 @@ import {
 	disposeContainer,
 } from "@/infrastructure/container/ContainerBootstrap.js";
 import { createGraphDbRuntimeSurface } from "@/infrastructure/container/RuntimeSurfaceFactory.js";
+import type { AsyncLocalNodeWriteContext } from "@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
 import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
@@ -40,6 +38,13 @@ import {
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
+import {
+	AGENT_ID_HEADER,
+	OCCUPANCY_MODE_HEADER,
+	OCCUPANCY_REPORT_HEADER,
+	readNodeWriteContext,
+	withOccupancyReport,
+} from "@/presentation/http/routes/OccupancyHttp.js";
 import { handleWorkspaceRoute } from "@/presentation/http/routes/WorkspaceRoutes.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
@@ -302,13 +307,12 @@ export async function startStandaloneServer(
 	const dbConnection = await container.resolve<ISqliteDatabase>(
 		DatabaseTokens.DATABASE_CONNECTION,
 	);
-	const rowConcurrencyService = new RowConcurrencyService(dbConnection, {
-		occupancyMode: parseOccupancyMode(
-			process.env.BUN_GRAPH_DB_OCCUPANCY_MODE,
-			"BUN_GRAPH_DB_OCCUPANCY_MODE",
-		),
-		occupancyInspector: new WorkspaceClaimOccupancyInspector(dbConnection),
-	});
+	const rowConcurrencyService = await container.resolve<RowConcurrencyService>(
+		CommonTokens.ROW_CONCURRENCY_SERVICE,
+	);
+	const nodeWriteContext = await container.resolve<AsyncLocalNodeWriteContext>(
+		CommonTokens.NODE_WRITE_CONTEXT,
+	);
 	rowConcurrencyService.ensureSchema();
 	const agentWorkspaceCrdtService = new AgentWorkspaceCrdtService(
 		dbConnection,
@@ -364,7 +368,24 @@ export async function startStandaloneServer(
 		return tabularSyncHandlerPromise;
 	};
 
+	// Every request runs in its own node write context, so raw node writes are
+	// checked against occupancy held by agents other than the writer.
 	requestHandler = async (request: Request): Promise<Response> => {
+		const write = readNodeWriteContext(request);
+		const context: NodeWriteContext = write.ok
+			? write.value
+			: { actorId: null, occupancy: undefined, reports: [] };
+		const response = await nodeWriteContext.run(context, () =>
+			routeRequest(request, context, write.ok ? null : write.error),
+		);
+		return withOccupancyReport(response, context.reports);
+	};
+
+	const routeRequest = async (
+		request: Request,
+		writeContext: NodeWriteContext,
+		writeContextError: string | null,
+	): Promise<Response> => {
 		const startedAt = Date.now();
 		const url = new URL(request.url);
 		const pathname = url.pathname;
@@ -384,8 +405,9 @@ export async function startStandaloneServer(
 			const headers = new Headers(response.headers);
 			headers.set("Access-Control-Allow-Origin", origin);
 			headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-			headers.set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Name");
+			headers.set("Access-Control-Allow-Headers", `Content-Type, Authorization, X-API-Key, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Name, ${AGENT_ID_HEADER}, ${OCCUPANCY_MODE_HEADER}`);
 			headers.set("Vary", "Origin");
+			headers.set("Access-Control-Expose-Headers", OCCUPANCY_REPORT_HEADER);
 			if (corsObject?.credentials) headers.set("Access-Control-Allow-Credentials", "true");
 			return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 		};
@@ -414,6 +436,22 @@ export async function startStandaloneServer(
 				accessControl.responseFor(accessDecision),
 				startedAt,
 			);
+		}
+		if (writeContextError) {
+			return record(
+				new Response(
+					JSON.stringify({
+						success: false,
+						error: writeContextError,
+						code: "INVALID_OCCUPANCY_MODE",
+					}),
+					{ status: 400, headers: { "Content-Type": "application/json" } },
+				),
+			);
+		}
+		// Without an explicit agent id, the authenticated principal is the writer.
+		if (writeContext.actorId === null && accessDecision.principal) {
+			writeContext.actorId = accessDecision.principal.id;
 		}
 
 		if (request.method === "GET" && pathname === "/health") {

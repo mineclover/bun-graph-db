@@ -1,4 +1,5 @@
 import { getDatabasePath } from '@/config/database.js'
+import { AsyncLocalNodeWriteContext } from '@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js'
 import { DIContainer } from './DIContainer.js'
 import {
   registerCoreModule,
@@ -8,7 +9,7 @@ import {
   registerTablePackageModule,
   registerUseCaseModule,
 } from './modules/index.js'
-import { DatabaseTokens } from './tokens/index.js'
+import { CommonTokens, DatabaseTokens } from './tokens/index.js'
 
 /**
  * Container Bootstrap - Sets up the entire DI container
@@ -40,6 +41,7 @@ export async function createContainer(): Promise<DIContainer> {
   registerCoreModule(container)
   registerDatabaseModule(container)
   registerRepositoryModule(container)
+  registerRequestScopedNodeWrites(container)
   registerTablePackageModule(container)
   registerUseCaseModule(container)
   registerGraphQLModule(container)
@@ -90,9 +92,18 @@ export async function createTestContainer(): Promise<DIContainer> {
     type: 'sqlite' as const,
   }))
   registerRepositoryModule(container)
+  registerRequestScopedNodeWrites(container)
   registerTablePackageModule(container)
   registerUseCaseModule(container)
   registerGraphQLModule(container)
 
   return container
+}
+
+/**
+ * Node runtime: each HTTP request runs in its own write context, so raw node
+ * writes are checked against occupancy held by agents other than the writer.
+ */
+function registerRequestScopedNodeWrites(container: DIContainer): void {
+  container.registerSingleton(CommonTokens.NODE_WRITE_CONTEXT, async () => new AsyncLocalNodeWriteContext())
 }

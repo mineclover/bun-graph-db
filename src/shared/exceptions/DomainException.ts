@@ -17,6 +17,9 @@ export enum ErrorCode {
   /** Resource conflict or duplicate (409) */
   CONFLICT = 'CONFLICT',
 
+  /** Write blocked by another agent's claim or row lock under the enforce occupancy policy (409) */
+  OCCUPANCY_VIOLATION = 'OCCUPANCY_VIOLATION',
+
   /** Database operation error (500) */
   DATABASE_ERROR = 'DATABASE_ERROR',
 
