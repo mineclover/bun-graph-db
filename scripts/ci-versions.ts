@@ -12,11 +12,12 @@ const EXPECTED_PNPM_VERSION = "12.21.0";
 const EXPECTED_TYPESCRIPT_VERSION = "7.0.2";
 const EXPECTED_BIOME_VERSION = "2.6.9";
 const CONTRACT_PACKAGE = "@oa-sdk/openapi-projection-contract";
-const CONTRACT_SPECIFIER = "file:../../packages/openapi-projection-contract";
+const CONTRACT_VERSION = "0.2.0";
 const PROJECT_ROOT = resolve(import.meta.dirname, "..");
 
 interface PackageManifest {
 	name?: string;
+	version?: string;
 	packageManager?: string;
 	engines?: Record<string, string>;
 	devDependencies?: Record<string, string>;
@@ -85,7 +86,7 @@ expectEqual(
 expectEqual(
 	`devDependencies.${CONTRACT_PACKAGE}`,
 	manifest.devDependencies?.[CONTRACT_PACKAGE],
-	CONTRACT_SPECIFIER,
+	CONTRACT_VERSION,
 );
 
 const nodeMajor = Number.parseInt(
@@ -118,29 +119,34 @@ if (!lockfile.includes(`version: ${EXPECTED_TYPESCRIPT_VERSION}`)) {
 		`pnpm-lock.yaml does not pin typescript to ${EXPECTED_TYPESCRIPT_VERSION}`,
 	);
 }
-if (!lockfile.includes(`specifier: ${CONTRACT_SPECIFIER}`)) {
+if (!lockfile.includes(`'${CONTRACT_PACKAGE}@${CONTRACT_VERSION}':`)) {
 	failures.push(
-		`pnpm-lock.yaml does not preserve ${CONTRACT_PACKAGE} as ${CONTRACT_SPECIFIER}`,
+		`pnpm-lock.yaml does not resolve ${CONTRACT_PACKAGE} to the registry version ${CONTRACT_VERSION}`,
 	);
 }
 
 const contractManifestPath = resolve(
 	PROJECT_ROOT,
-	"../../packages/openapi-projection-contract/package.json",
+	"node_modules",
+	CONTRACT_PACKAGE,
+	"package.json",
 );
 try {
 	const contractManifest = await readJson(contractManifestPath);
 	expectEqual(
-		"local contract package name",
+		"installed contract package name",
 		contractManifest.name,
 		CONTRACT_PACKAGE,
+	);
+	expectEqual(
+		"installed contract package version",
+		contractManifest.version,
+		CONTRACT_VERSION,
 	);
 } catch (error) {
 	const reason = error instanceof Error ? error.message : String(error);
 	failures.push(
-		`${CONTRACT_PACKAGE} is a parent-layout prerequisite (${reason}). ` +
-			"Run this project at <oa-sdk>/references/bun-graph-db so ../../packages/openapi-projection-contract exists; " +
-			"a standalone checkout cannot satisfy the intentional file: dependency.",
+		`${CONTRACT_PACKAGE} is not installed (${reason}). Run pnpm install --frozen-lockfile.`,
 	);
 }
 
@@ -178,4 +184,6 @@ if (failures.length > 0) {
 console.log(
 	`Toolchain versions verified: Node v${process.versions.node}, pnpm ${EXPECTED_PNPM_VERSION}, TypeScript ${EXPECTED_TYPESCRIPT_VERSION}, Biome ${EXPECTED_BIOME_VERSION}.`,
 );
-console.log(`Local contract prerequisite verified at ${contractManifestPath}.`);
+console.log(
+	`Projection contract verified: ${CONTRACT_PACKAGE}@${CONTRACT_VERSION}.`,
+);

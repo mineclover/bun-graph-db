@@ -61,13 +61,13 @@ For OA SDK, this corresponds to the existing pure/parser-codegen concepts around
 
 The first convergence step is the shared `@oa-sdk/openapi-projection-contract` vocabulary package, not a shared schema engine implementation. Both projects should be able to map native projection artifacts into this shape with thin adapters while keeping source loading, repositories, GraphQL, MCP, REST, storage, and cache invalidation local.
 
-In this workspace, bun-graph-db consumes the contract as a development-only local file dependency:
+bun-graph-db consumes the published contract package at an exact version, so a standalone checkout installs it from the registry like any other dependency:
 
 ```json
-"@oa-sdk/openapi-projection-contract": "file:../../packages/openapi-projection-contract"
+"@oa-sdk/openapi-projection-contract": "0.2.0"
 ```
 
-That path is a repository-relative integration path for local development. It should be replaced by a published package version or an explicitly vendored copy before bun-graph-db is consumed outside this repository layout. If the contract package `dist` output is missing in a fresh checkout, build `packages/openapi-projection-contract` before running bun-graph-db type checks that resolve the package export.
+`pnpm run ci:versions` enforces the exact specifier, the lockfile resolution, and the installed version. To adopt a contract change, publish a new contract version from OA SDK and bump this specifier; `tsup` still bundles the contract into bun-graph-db's `dist` entry points.
 
 ```ts
 export type OpenApiProjectionResult<TProjection = Record<string, unknown>> = {

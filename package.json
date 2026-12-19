@@ -124,7 +124,7 @@
 		"@graphql-codegen/typescript-operations": "^7.0.3",
 		"@graphql-tools/load-files": "^8.0.10",
 		"@modelcontextprotocol/server": "^2.4.0",
-		"@oa-sdk/openapi-projection-contract": "file:../../packages/openapi-projection-contract",
+		"@oa-sdk/openapi-projection-contract": "0.2.0",
 		"@types/express": "^5.0.6",
 		"@types/json-schema": "^7.0.15",
 		"@types/node": "^26.6.11",

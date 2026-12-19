@@ -16,15 +16,11 @@ concurrency:
 env:
   NODE_VERSION: "26"
   PNPM_VERSION: "12.21.0"
-  # Temporary authority for the local file: dependency. Replace this checkout
-  # boundary with an exact package version once the contract is published.
-  OA_SDK_CONTRACT_REF: "a8e9a60434365fc8e98be12996d671b855b1e4d6"
   NODE_ENV: test
 
 defaults:
   run:
     shell: bash
-    working-directory: oa-sdk/references/bun-graph-db
 
 jobs:
   static:
@@ -33,18 +29,8 @@ jobs:
     timeout-minutes: 15
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -56,21 +42,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Run static gate
         run: pnpm run check:static
@@ -81,18 +56,8 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -104,15 +69,7 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
@@ -127,18 +84,8 @@ jobs:
     needs: [static, lane-audit]
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -150,21 +97,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Run parallel-safe lane
         run: pnpm run test:parallel-safe
@@ -176,18 +112,8 @@ jobs:
     needs: [static, lane-audit]
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -199,21 +125,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Run serial-only lane
         run: pnpm run test:serial-only
@@ -225,18 +140,8 @@ jobs:
     needs: [static]
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -248,21 +153,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Test projection artifact contract
         run: pnpm run projection:check
@@ -290,18 +184,8 @@ jobs:
     needs: [unit-tests, serial-tests, projection-contract]
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -313,21 +197,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Run end-to-end lane
         run: pnpm run test:e2e
@@ -340,18 +213,8 @@ jobs:
     if: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.e2e-tests.result == 'success' }}
 
     steps:
-      - name: Checkout OA SDK parent layout
-        uses: actions/checkout@v4
-        with:
-          repository: mineclover/oa-sdk
-          ref: ${{ env.OA_SDK_CONTRACT_REF }}
-          path: oa-sdk
-          sparse-checkout: packages/openapi-projection-contract
-
       - name: Checkout bun-graph-db
         uses: actions/checkout@v4
-        with:
-          path: oa-sdk/references/bun-graph-db
 
       - name: Setup pnpm
         uses: pnpm/action-setup@v4
@@ -363,21 +226,10 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: "pnpm"
-          cache-dependency-path: oa-sdk/references/bun-graph-db/pnpm-lock.yaml
-
-      - name: Verify intentional parent-layout dependency
-        run: |
-          contract_manifest="../../packages/openapi-projection-contract/package.json"
-          if [[ ! -f "$contract_manifest" ]]; then
-            echo "::error::bun-graph-db requires the OA SDK parent layout: <oa-sdk>/references/bun-graph-db plus <oa-sdk>/packages/openapi-projection-contract. A standalone checkout cannot satisfy the intentional file: dependency."
-            exit 1
-          fi
+          cache-dependency-path: pnpm-lock.yaml
 
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Build local projection contract
-        run: PATH="$PWD/node_modules/.bin:$PATH" pnpm --dir ../../packages/openapi-projection-contract run build
 
       - name: Run stress lane
         run: pnpm run test:stress
