@@ -169,6 +169,17 @@ describe('NodeAttributeSchemaGate & Single Schema Mutation Enforcement', () => {
     expect(badRange.success).toBe(false)
     expect(badRange.errors[0]?.code).toBe('maximum')
 
+    // 2b. A valid GraphQL updateNodeAttributeValue persists the new value
+    const goodRange = await nodeMutations.updateNodeAttributeValue(
+      {},
+      { nodeId: node.id, attributeId: priorityAttr.id, value: '4' },
+    )
+    expect(goodRange.success).toBe(true)
+    expect(goodRange.nodeAttribute?.getValue()).toBe('4')
+    expect(
+      (await nodeAttributeRepo.findByNodeIdAndAttributeId(node.id, priorityAttr.id))?.getValue(),
+    ).toBe('4')
+
     // 3. GraphQL setNodeAttributesByIdentifier rejects invalid ISO calendar date (Feb 30)
     const badDate = await nodeMutations.setNodeAttributesByIdentifier(
       {},
@@ -247,6 +258,17 @@ describe('NodeAttributeSchemaGate & Single Schema Mutation Enforcement', () => {
     )
     expect(restStatus).toBe(400)
     expect((restPayload as { success: boolean; error: string }).success).toBe(false)
+
+    // REST PUT /api/node-attributes persists a valid value update
+    restStatus = 200
+    await restController.updateNodeAttributeValue(
+      { body: { nodeId: node.id, attributeId: statusAttr.id, value: 'done' } } as never,
+      mockRes as never,
+    )
+    expect(restStatus).toBe(200)
+    expect(
+      (await nodeAttributeRepo.findByNodeIdAndAttributeId(node.id, statusAttr.id))?.getValue(),
+    ).toBe('done')
 
     restStatus = 200
     await restController.removeNodeAttribute(

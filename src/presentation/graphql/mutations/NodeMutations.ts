@@ -827,15 +827,15 @@ export class NodeMutations extends BaseResolver {
         }
       }
 
-      // Update the existing node attribute value
-      existingNodeAttribute.updateValue(target.canonicalValue)
-      await this.nodeAttributeRepository.update(existingNodeAttribute)
+      // NodeAttribute is immutable: persist the instance updateValue() returns.
+      const updatedNodeAttribute = existingNodeAttribute.updateValue(target.canonicalValue)
+      await this.nodeAttributeRepository.update(updatedNodeAttribute)
       this.tabularSyncHook?.notifyByTableId(node.getTableId(), args.nodeId)
 
       return {
         success: true,
-        attribute: existingNodeAttribute,
-        nodeAttribute: existingNodeAttribute,
+        attribute: updatedNodeAttribute,
+        nodeAttribute: updatedNodeAttribute,
         errors: [],
       }
     } catch (error) {

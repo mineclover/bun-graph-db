@@ -577,13 +577,14 @@ export class AttributeApiController {
         return
       }
 
-      nodeAttribute.updateValue(nextValue)
-      await this.nodeAttributeRepository.update(nodeAttribute)
+      // NodeAttribute is immutable: persist the instance updateValue() returns.
+      const updatedNodeAttribute = nodeAttribute.updateValue(nextValue)
+      await this.nodeAttributeRepository.update(updatedNodeAttribute)
 
       const result = {
         nodeId,
         attributeId: resolvedAttributeId,
-        value: nodeAttribute.getValue(),
+        value: updatedNodeAttribute.getValue(),
         updated: true,
       }
 
