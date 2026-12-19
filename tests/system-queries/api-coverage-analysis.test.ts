@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadFilesSync } from '@graphql-tools/load-files'
 import { mergeTypeDefs } from '@graphql-tools/merge'
-import { glob } from 'glob'
+import { glob } from 'node:fs/promises'
 import type { IntrospectionField, IntrospectionObjectType, IntrospectionQuery } from 'graphql'
 import { buildASTSchema, introspectionFromSchema } from 'graphql'
 
@@ -200,7 +200,7 @@ describe('API Coverage Analysis', () => {
 // Helper functions
 async function extractSQLOperations(): Promise<SQLOperation[]> {
   const operations: SQLOperation[] = []
-  const sqlFiles = await glob('src/infrastructure/database/sqlite/**/*.ts')
+  const sqlFiles = await Array.fromAsync(glob('src/infrastructure/database/sqlite/**/*.ts'))
 
   for (const file of sqlFiles) {
     const content = readFileSync(file, 'utf-8')

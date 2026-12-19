@@ -453,8 +453,19 @@ describe('Track 2: Remaining 12 Unwired GraphQL Queries & Schema Completeness', 
     expect(perfRes.errors).toBeUndefined()
     expect(perfRes.data?.templatePerformanceAnalytics.totalTemplates).toBeGreaterThanOrEqual(2)
     expect(perfRes.data?.templatePerformanceAnalytics.totalExecutions).toBe(3)
-    expect(perfRes.data?.templatePerformanceAnalytics.performanceDistribution.fast).toBe(2)
-    expect(perfRes.data?.templatePerformanceAnalytics.performanceDistribution.slow).toBe(1)
+    // The GraphQL execution above records its real wall-clock duration, so derive the expected
+    // buckets (SDL contract: fast < 50ms, medium 50-200ms, slow > 200ms) from what was recorded.
+    const tpl1Durations =
+      perfRes.data?.getTemplateExecutionHistory.edges.map((edge) => edge.node.executionTimeMs) ?? []
+    expect(tpl1Durations).toHaveLength(2)
+    const expectedDistribution = { fast: 0, medium: 0, slow: 0 }
+    for (const ms of [...tpl1Durations, 640]) {
+      expectedDistribution[ms < 50 ? 'fast' : ms <= 200 ? 'medium' : 'slow'] += 1
+    }
+    const distribution = perfRes.data?.templatePerformanceAnalytics.performanceDistribution
+    expect({ fast: distribution?.fast, medium: distribution?.medium, slow: distribution?.slow }).toEqual(
+      expectedDistribution,
+    )
     expect(perfRes.data?.templatePerformanceAnalytics.recentMetrics.last24Hours.totalExecutions).toBe(3)
     expect(perfRes.data?.getHotQueries.map((h) => h.template.identifier)).toEqual(['fast_tables_tpl'])
     expect(perfRes.data?.getTemplateExecutionHistory.totalCount).toBe(2)

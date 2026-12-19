@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { loadFilesSync } from '@graphql-tools/load-files'
 import { mergeTypeDefs } from '@graphql-tools/merge'
-import { glob } from 'glob'
+import { glob } from 'node:fs/promises'
 import { buildASTSchema, execute, type GraphQLSchema, parse } from 'graphql'
 
 export interface SQLCoverageConfig {
@@ -150,7 +150,7 @@ export class SQLCoverageTestFramework {
     const operations: SQLOperation[] = []
 
     for (const pattern of this.config.repositoryPaths) {
-      const files = await glob(pattern)
+      const files = await Array.fromAsync(glob(pattern))
 
       for (const file of files) {
         if (this.shouldExcludeFile(file)) continue

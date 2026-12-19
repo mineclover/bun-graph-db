@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { ILogger } from '@/application/ports/ILogger.js'
+import { setDatabasePath } from '@/config/database.js'
 import type { IDatabaseConnection } from '@/core/database/interfaces/IDatabaseConnection.js'
 import { SQLiteBackupService } from '@/domain/services/SQLiteBackupService.js'
 
@@ -56,11 +57,14 @@ describe('SQLiteBackupService', () => {
       mkdirSync('./data', { recursive: true })
     }
     writeFileSync(testDbPath, 'test database content')
+    // Point the service at the fixture database instead of the default runtime path.
+    setDatabasePath(testDbPath)
 
     backupService = new SQLiteBackupService(mockDb, mockLogger)
   })
 
   afterEach(() => {
+    setDatabasePath(undefined)
     // Clean up after tests
     if (existsSync(testBackupDir)) {
       rmSync(testBackupDir, { recursive: true, force: true })
