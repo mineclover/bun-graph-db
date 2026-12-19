@@ -14,6 +14,7 @@ import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
+import { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
@@ -24,6 +25,8 @@ import {
 } from "@/infrastructure/container/ContainerBootstrap.js";
 import { createGraphDbRuntimeSurface } from "@/infrastructure/container/RuntimeSurfaceFactory.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
+import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens.js";
+import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import type { FetchLike } from "@/models/GraphQLOperation.js";
 import { GraphQLSchemaBuilder } from "@/presentation/graphql/GraphQLSchemaBuilder.js";
 import {
@@ -31,6 +34,7 @@ import {
 	startFetchHttpServer,
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
+import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
@@ -289,6 +293,12 @@ export async function startStandaloneServer(
 		},
 	});
 	const { mcpServer, tableMcpMiddleware, apiRouter } = surface;
+	const rowConcurrencyService = new RowConcurrencyService(
+		await container.resolve<ISqliteDatabase>(
+			DatabaseTokens.DATABASE_CONNECTION,
+		),
+	);
+	rowConcurrencyService.ensureSchema();
 
 	let schemaHandlerPromise: Promise<OptionalRouteHandler> | undefined;
 	const getSchemaHandler = (): Promise<OptionalRouteHandler> => {
@@ -561,6 +571,28 @@ export async function startStandaloneServer(
 					autoPersistence.markDirty();
 				}
 				return record(metrics, request, pathname, keyResponse, startedAt);
+			}
+		}
+		if (pathname.startsWith("/api/concurrency")) {
+			const concurrencyResponse = await handleConcurrencyRoute(
+				request,
+				url,
+				rowConcurrencyService,
+			);
+			if (concurrencyResponse) {
+				if (
+					concurrencyResponse.ok &&
+					request.method.toUpperCase() === "POST"
+				) {
+					autoPersistence.markDirty();
+				}
+				return record(
+					metrics,
+					request,
+					pathname,
+					concurrencyResponse,
+					startedAt,
+				);
 			}
 		}
 

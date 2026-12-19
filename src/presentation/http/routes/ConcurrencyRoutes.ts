@@ -1,0 +1,370 @@
+import {
+	ConcurrencyConflictError,
+	RowConcurrencyService,
+	RowLockConflictError,
+	RowLockNotOwnedError,
+} from "@/application/services/RowConcurrencyService.js";
+import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
+
+const REVISION_PREFIX = "/api/concurrency/revisions/";
+
+function jsonResponse(
+	payload: Record<string, unknown>,
+	status = 200,
+): Response {
+	return new Response(JSON.stringify(payload), {
+		status,
+		headers: {
+			"Content-Type": "application/json",
+			"Cache-Control": "no-store",
+		},
+	});
+}
+
+function validationError(
+	message: string,
+	details?: Record<string, unknown>,
+): Response {
+	return jsonResponse(
+		{
+			success: false,
+			error: message,
+			code: "VALIDATION_ERROR",
+			...(details ? { details } : {}),
+		},
+		400,
+	);
+}
+
+function errorResponse(error: unknown): Response {
+	if (error instanceof RowLockConflictError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: {
+					nodeId: error.nodeId,
+					holderOwnerId: error.holderOwnerId,
+					expiresAt: error.expiresAt,
+				},
+			},
+			409,
+		);
+	}
+	if (error instanceof RowLockNotOwnedError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: {
+					nodeId: error.nodeId,
+					ownerId: error.ownerId,
+				},
+			},
+			409,
+		);
+	}
+	if (error instanceof ConcurrencyConflictError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: {
+					nodeId: error.nodeId,
+					expectedVersion: error.expectedVersion,
+					currentVersion: error.currentVersion,
+				},
+			},
+			409,
+		);
+	}
+	if (error instanceof RangeError) {
+		return validationError(error.message);
+	}
+	return jsonResponse(
+		{
+			success: false,
+			error: error instanceof Error ? error.message : String(error),
+			code: "INTERNAL_ERROR",
+		},
+		500,
+	);
+}
+
+async function parseJsonBody(
+	request: Request,
+): Promise<Record<string, unknown> | null> {
+	try {
+		const raw = (await request.json()) as unknown;
+		if (raw !== null && typeof raw === "object" && !Array.isArray(raw)) {
+			return raw as Record<string, unknown>;
+		}
+		return null;
+	} catch {
+		return null;
+	}
+}
+
+function readRequiredString(
+	body: Record<string, unknown>,
+	field: string,
+): string | null {
+	const raw = body[field];
+	if (typeof raw !== "string") {
+		return null;
+	}
+	const trimmed = raw.trim();
+	return trimmed.length > 0 ? trimmed : null;
+}
+
+function parseOptionalNumber(
+	body: Record<string, unknown>,
+	field: string,
+): { ok: true; value: number | undefined } | { ok: false } {
+	const raw = body[field];
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: undefined };
+	}
+	if (typeof raw !== "number") {
+		return { ok: false };
+	}
+	return { ok: true, value: raw };
+}
+
+function parseOptionalString(
+	body: Record<string, unknown>,
+	field: string,
+): { ok: true; value: string | undefined } | { ok: false } {
+	const raw = body[field];
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: undefined };
+	}
+	if (typeof raw !== "string") {
+		return { ok: false };
+	}
+	return { ok: true, value: raw };
+}
+
+export async function handleConcurrencyRoute(
+	request: Request,
+	url: URL,
+	target: RowConcurrencyService | ISqliteDatabase,
+): Promise<Response | null> {
+	const { pathname } = url;
+	if (
+		pathname !== "/api/concurrency" &&
+		!pathname.startsWith("/api/concurrency/")
+	) {
+		return null;
+	}
+
+	const service =
+		target instanceof RowConcurrencyService
+			? target
+			: new RowConcurrencyService(target);
+	const method = request.method.toUpperCase();
+
+	try {
+		service.ensureSchema();
+
+		if (method === "GET" && pathname === "/api/concurrency/locks") {
+			const tableId = url.searchParams.get("tableId")?.trim() || undefined;
+			const nowIso = url.searchParams.get("nowIso")?.trim() || undefined;
+			const locks = service.listActiveLocks({
+				...(tableId ? { tableId } : {}),
+				...(nowIso ? { nowIso } : {}),
+			});
+			return jsonResponse({ success: true, data: locks });
+		}
+
+		if (method === "POST" && pathname === "/api/concurrency/claim") {
+			const body = await parseJsonBody(request);
+			if (!body) {
+				return validationError(
+					"Request body must be valid JSON object.",
+				);
+			}
+			const nodeId = readRequiredString(body, "nodeId");
+			const tableId = readRequiredString(body, "tableId");
+			const ownerId = readRequiredString(body, "ownerId");
+			if (!nodeId || !tableId || !ownerId) {
+				return validationError(
+					"nodeId, tableId and ownerId are required.",
+				);
+			}
+			const ttlField = parseOptionalNumber(body, "ttlMs");
+			if (!ttlField.ok) {
+				return validationError("ttlMs must be a number.");
+			}
+			const noteField = parseOptionalString(body, "note");
+			if (!noteField.ok) {
+				return validationError("note must be a string.");
+			}
+			const lock = service.claimLock({
+				nodeId,
+				tableId,
+				ownerId,
+				ttlMs: ttlField.value,
+				note: noteField.value,
+			});
+			return jsonResponse({ success: true, data: lock });
+		}
+
+		if (method === "POST" && pathname === "/api/concurrency/heartbeat") {
+			const body = await parseJsonBody(request);
+			if (!body) {
+				return validationError(
+					"Request body must be valid JSON object.",
+				);
+			}
+			const nodeId = readRequiredString(body, "nodeId");
+			const ownerId = readRequiredString(body, "ownerId");
+			if (!nodeId || !ownerId) {
+				return validationError("nodeId and ownerId are required.");
+			}
+			const ttlField = parseOptionalNumber(body, "ttlMs");
+			if (!ttlField.ok) {
+				return validationError("ttlMs must be a number.");
+			}
+			const lock = service.heartbeatLock({
+				nodeId,
+				ownerId,
+				ttlMs: ttlField.value,
+			});
+			return jsonResponse({ success: true, data: lock });
+		}
+
+		if (method === "POST" && pathname === "/api/concurrency/release") {
+			const body = await parseJsonBody(request);
+			if (!body) {
+				return validationError(
+					"Request body must be valid JSON object.",
+				);
+			}
+			const nodeId = readRequiredString(body, "nodeId");
+			const ownerId = readRequiredString(body, "ownerId");
+			if (!nodeId || !ownerId) {
+				return validationError("nodeId and ownerId are required.");
+			}
+			const result = service.releaseLock({ nodeId, ownerId });
+			return jsonResponse({ success: true, data: result });
+		}
+
+		if (method === "GET" && pathname.startsWith(REVISION_PREFIX)) {
+			const encodedNodeId = pathname.slice(REVISION_PREFIX.length);
+			if (!encodedNodeId || encodedNodeId.includes("/")) {
+				return null;
+			}
+			let nodeId: string;
+			try {
+				nodeId = decodeURIComponent(encodedNodeId);
+			} catch {
+				return validationError("Invalid nodeId encoding.");
+			}
+			const revision = service.getNodeRevision(nodeId);
+			if (!revision) {
+				return jsonResponse(
+					{
+						success: false,
+						error: `Node revision not found: ${nodeId}`,
+						code: "NOT_FOUND",
+						details: { nodeId },
+					},
+					404,
+				);
+			}
+			return jsonResponse({ success: true, data: revision });
+		}
+
+		if (method === "GET" && pathname === "/api/concurrency/changes") {
+			const tableId = url.searchParams.get("tableId")?.trim() || undefined;
+			const sinceSeqRaw = url.searchParams.get("sinceSeq")?.trim();
+			const limitRaw = url.searchParams.get("limit")?.trim();
+			let sinceSeq: number | undefined;
+			let limit: number | undefined;
+			if (sinceSeqRaw) {
+				sinceSeq = Number(sinceSeqRaw);
+				if (!Number.isInteger(sinceSeq)) {
+					return validationError("sinceSeq must be an integer.");
+				}
+			}
+			if (limitRaw) {
+				limit = Number(limitRaw);
+				if (!Number.isInteger(limit)) {
+					return validationError("limit must be an integer.");
+				}
+			}
+			const changes = service.listChanges({
+				...(tableId ? { tableId } : {}),
+				...(sinceSeq !== undefined ? { sinceSeq } : {}),
+				...(limit !== undefined ? { limit } : {}),
+			});
+			return jsonResponse({ success: true, data: changes });
+		}
+
+		if (method === "POST" && pathname === "/api/concurrency/commit") {
+			const body = await parseJsonBody(request);
+			if (!body) {
+				return validationError(
+					"Request body must be valid JSON object.",
+				);
+			}
+			const nodeId = readRequiredString(body, "nodeId");
+			const tableId = readRequiredString(body, "tableId");
+			if (!nodeId || !tableId) {
+				return validationError("nodeId and tableId are required.");
+			}
+			const expectedVersionField = parseOptionalNumber(
+				body,
+				"expectedVersion",
+			);
+			if (!expectedVersionField.ok) {
+				return validationError("expectedVersion must be a number.");
+			}
+			const actorIdField = parseOptionalString(body, "actorId");
+			if (!actorIdField.ok) {
+				return validationError("actorId must be a string.");
+			}
+			const opField = parseOptionalString(body, "op");
+			if (!opField.ok) {
+				return validationError("op must be a string.");
+			}
+			const requireLockField = parseOptionalString(
+				body,
+				"requireLockByOwner",
+			);
+			if (!requireLockField.ok) {
+				return validationError(
+					"requireLockByOwner must be a string.",
+				);
+			}
+			let summary: Record<string, unknown> | undefined;
+			if (body.summary !== undefined && body.summary !== null) {
+				if (
+					typeof body.summary !== "object" ||
+					Array.isArray(body.summary)
+				) {
+					return validationError("summary must be a JSON object.");
+				}
+				summary = body.summary as Record<string, unknown>;
+			}
+			const result = service.commitWithVersionCheck({
+				nodeId,
+				tableId,
+				expectedVersion: expectedVersionField.value,
+				actorId: actorIdField.value,
+				op: opField.value,
+				summary,
+				requireLockByOwner: requireLockField.value,
+			});
+			return jsonResponse({ success: true, data: result });
+		}
+
+		return null;
+	} catch (error) {
+		return errorResponse(error);
+	}
+}
