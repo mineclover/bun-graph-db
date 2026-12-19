@@ -14,6 +14,7 @@ import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
+import { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
 import { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
@@ -35,6 +36,7 @@ import {
 } from "@/presentation/http/NodeHttpServer.js";
 import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
+import { handleWorkspaceRoute } from "@/presentation/http/routes/WorkspaceRoutes.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
@@ -293,12 +295,16 @@ export async function startStandaloneServer(
 		},
 	});
 	const { mcpServer, tableMcpMiddleware, apiRouter } = surface;
-	const rowConcurrencyService = new RowConcurrencyService(
-		await container.resolve<ISqliteDatabase>(
-			DatabaseTokens.DATABASE_CONNECTION,
-		),
+	const dbConnection = await container.resolve<ISqliteDatabase>(
+		DatabaseTokens.DATABASE_CONNECTION,
 	);
+	const rowConcurrencyService = new RowConcurrencyService(dbConnection);
 	rowConcurrencyService.ensureSchema();
+	const agentWorkspaceCrdtService = new AgentWorkspaceCrdtService(
+		dbConnection,
+		rowConcurrencyService,
+	);
+	agentWorkspaceCrdtService.ensureSchema();
 
 	let schemaHandlerPromise: Promise<OptionalRouteHandler> | undefined;
 	const getSchemaHandler = (): Promise<OptionalRouteHandler> => {
@@ -591,6 +597,28 @@ export async function startStandaloneServer(
 					request,
 					pathname,
 					concurrencyResponse,
+					startedAt,
+				);
+			}
+		}
+		if (pathname.startsWith("/api/workspace")) {
+			const workspaceResponse = await handleWorkspaceRoute(
+				request,
+				url,
+				agentWorkspaceCrdtService,
+			);
+			if (workspaceResponse) {
+				if (
+					workspaceResponse.ok &&
+					request.method.toUpperCase() === "POST"
+				) {
+					autoPersistence.markDirty();
+				}
+				return record(
+					metrics,
+					request,
+					pathname,
+					workspaceResponse,
 					startedAt,
 				);
 			}
