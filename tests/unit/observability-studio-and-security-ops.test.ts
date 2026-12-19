@@ -214,6 +214,29 @@ describe("Security Operations, Metrics Registry & Web Studio Inspector", () => {
 			);
 			expect(studioJs304.status).toBe(304);
 
+			const viewerRes = await node.fetch(
+				new Request("http://localhost/studio/occupancy?tableId=tasks"),
+			);
+			expect(viewerRes.status).toBe(200);
+			expect(viewerRes.headers.get("Content-Security-Policy")).toContain(
+				"script-src 'self'",
+			);
+			const viewerHtml = await viewerRes.text();
+			expect(viewerHtml).toContain('id="occupancy-viewer"');
+			expect(viewerHtml).toContain("/studio/occupancy.js");
+			expect(viewerHtml).toContain("/studio/occupancy.css");
+			const viewerJs = await node.fetch(
+				new Request("http://localhost/studio/occupancy.js"),
+			);
+			expect(viewerJs.status).toBe(200);
+			expect(viewerJs.headers.get("Content-Type")).toContain("text/javascript");
+			expect(await viewerJs.text()).toContain("/api/workspace/events");
+			const viewerCss = await node.fetch(
+				new Request("http://localhost/studio/occupancy.css"),
+			);
+			expect(viewerCss.status).toBe(200);
+			expect(viewerCss.headers.get("Content-Type")).toContain("text/css");
+
 			// Reader can query portable read-only diagram endpoints
 			const themesRes = await node.fetch(
 				new Request("http://localhost/api/diagrams/themes", {

@@ -27,6 +27,14 @@ const uiCssLayerPaths = [
 	resolve(uiStylesDir, "views.css"),
 ] as const;
 const studioEntryPath = resolve(repoRoot, "src/presentation/ui/studio-entry.ts");
+const occupancyEntryPath = resolve(
+	repoRoot,
+	"src/presentation/ui/occupancy/occupancy-entry.ts",
+);
+const occupancyCssPath = resolve(
+	repoRoot,
+	"src/presentation/ui/occupancy/occupancy.css",
+);
 const outputFilePath = resolve(repoRoot, "src/generated/embedded-assets.ts");
 
 function collectGraphqlFiles(dir: string): string[] {
@@ -45,12 +53,20 @@ function collectGraphqlFiles(dir: string): string[] {
 	return collected.sort((a, b) => a.localeCompare(b));
 }
 
-async function bundleStudioClientJs(): Promise<string> {
+interface BundledClients {
+	studio: string;
+	occupancy: string;
+}
+
+async function bundleClientJs(): Promise<BundledClients> {
 	const outDir = mkdtempSync(resolve(tmpdir(), "bun-graph-db-studio-"));
 	try {
 		await tsupBuild({
 			config: false,
-			entry: { "studio-entry": studioEntryPath },
+			entry: {
+				"studio-entry": studioEntryPath,
+				"occupancy-entry": occupancyEntryPath,
+			},
 			outDir,
 			format: ["esm"],
 			platform: "browser",
@@ -63,7 +79,10 @@ async function bundleStudioClientJs(): Promise<string> {
 			silent: true,
 			clean: true,
 		});
-		return readFileSync(resolve(outDir, "studio-entry.js"), "utf-8");
+		return {
+			studio: readFileSync(resolve(outDir, "studio-entry.js"), "utf-8"),
+			occupancy: readFileSync(resolve(outDir, "occupancy-entry.js"), "utf-8"),
+		};
 	} finally {
 		rmSync(outDir, { recursive: true, force: true });
 	}
@@ -74,7 +93,10 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 	const studioCss = uiCssLayerPaths
 		.map((filePath) => readFileSync(filePath, "utf-8"))
 		.join("\n");
-	const studioJs = await bundleStudioClientJs();
+	const clients = await bundleClientJs();
+	const studioJs = clients.studio;
+	const occupancyJs = clients.occupancy;
+	const occupancyCss = readFileSync(occupancyCssPath, "utf-8");
 	const schemaFiles = collectGraphqlFiles(graphqlSchemaRoot);
 	const documents: EmbeddedDocument[] = schemaFiles.map((filePath) => ({
 		path: relative(repoRoot, filePath).replace(/\\/g, "/"),
@@ -87,6 +109,10 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 	hasher.update(studioCss);
 	hasher.update("\n---STUDIO_JS---\n");
 	hasher.update(studioJs);
+	hasher.update("\n---OCCUPANCY_CSS---\n");
+	hasher.update(occupancyCss);
+	hasher.update("\n---OCCUPANCY_JS---\n");
+	hasher.update(occupancyJs);
 	for (const doc of documents) {
 		hasher.update("\n---GRAPHQL---\n");
 		hasher.update(doc.path);
@@ -118,6 +144,11 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 		"",
 		"// biome-ignore lint/suspicious/noTemplateCurlyInString: Auto-generated bundled Studio JS string",
 		`export const EMBEDDED_STUDIO_JS = ${JSON.stringify(studioJs)}`,
+		"",
+		`export const EMBEDDED_OCCUPANCY_CSS = ${JSON.stringify(occupancyCss)}`,
+		"",
+		"// biome-ignore lint/suspicious/noTemplateCurlyInString: Auto-generated bundled occupancy viewer JS string",
+		`export const EMBEDDED_OCCUPANCY_JS = ${JSON.stringify(occupancyJs)}`,
 		"",
 		"export const EMBEDDED_GRAPHQL_SDL_DOCUMENTS: readonly EmbeddedGraphqlSdlDocument[] = [",
 		docsLiteral,

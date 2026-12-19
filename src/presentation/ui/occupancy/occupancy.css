@@ -1,0 +1,554 @@
+:root {
+	--occ-bg: #f6f6f4;
+	--occ-surface: #ffffff;
+	--occ-text: #1f1f1e;
+	--occ-muted: #6b6b68;
+	--occ-border: rgba(0, 0, 0, 0.09);
+	--occ-border-strong: rgba(0, 0, 0, 0.18);
+	--occ-ok: #1d9e75;
+	--occ-warn: #ba7517;
+	--occ-block: #d33b3b;
+	--occ-lock: rgba(110, 110, 110, 0.22);
+	--occ-row-h: 28px;
+	color-scheme: light;
+}
+
+@media (prefers-color-scheme: dark) {
+	:root {
+		--occ-bg: #161615;
+		--occ-surface: #1f1f1e;
+		--occ-text: #ececea;
+		--occ-muted: #9a9a96;
+		--occ-border: rgba(255, 255, 255, 0.08);
+		--occ-border-strong: rgba(255, 255, 255, 0.18);
+		--occ-lock: rgba(200, 200, 200, 0.16);
+		color-scheme: dark;
+	}
+}
+
+* {
+	box-sizing: border-box;
+}
+
+html,
+body {
+	height: 100%;
+	margin: 0;
+}
+
+body {
+	background: var(--occ-bg);
+	color: var(--occ-text);
+	font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+.occ-app {
+	display: grid;
+	grid-template-rows: auto minmax(0, 1fr);
+	height: 100vh;
+}
+
+.occ-top {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 10px 16px;
+	padding: 10px 16px;
+	border-bottom: 1px solid var(--occ-border);
+	background: var(--occ-surface);
+}
+
+.occ-title {
+	font-size: 15px;
+	font-weight: 600;
+	margin: 0;
+}
+
+.occ-table-form,
+.occ-auth {
+	display: flex;
+	gap: 6px;
+}
+
+.occ-table-form select,
+.occ-table-form button,
+.occ-auth input,
+.occ-auth button {
+	font: inherit;
+	color: inherit;
+	background: var(--occ-bg);
+	border: 1px solid var(--occ-border-strong);
+	border-radius: 6px;
+	padding: 3px 8px;
+}
+
+.occ-status {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	color: var(--occ-muted);
+}
+
+.occ-status::before {
+	content: "";
+	width: 8px;
+	height: 8px;
+	border-radius: 50%;
+	background: var(--occ-muted);
+}
+
+.occ-status[data-state="live"]::before {
+	background: var(--occ-ok);
+	box-shadow: 0 0 0 3px color-mix(in srgb, var(--occ-ok) 25%, transparent);
+}
+
+.occ-status[data-state="offline"]::before {
+	background: var(--occ-block);
+}
+
+.occ-stats {
+	display: flex;
+	gap: 14px;
+	color: var(--occ-muted);
+}
+
+.occ-stats b {
+	color: var(--occ-text);
+	font-weight: 600;
+	font-variant-numeric: tabular-nums;
+}
+
+.occ-legend {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 4px 12px;
+	margin-left: auto;
+	color: var(--occ-muted);
+	font-size: 12px;
+}
+
+.occ-legend span {
+	display: inline-flex;
+	align-items: center;
+	gap: 5px;
+}
+
+.occ-legend i {
+	display: inline-block;
+	width: 14px;
+	height: 12px;
+	border-radius: 3px;
+}
+
+.occ-legend .lg-claim {
+	background: color-mix(in srgb, #7f77dd 28%, transparent);
+	box-shadow: inset 3px 0 0 #7f77dd;
+}
+
+.occ-legend .lg-plan {
+	outline: 1.5px dashed #7f77dd;
+	outline-offset: -1.5px;
+}
+
+.occ-legend .lg-lock {
+	background: repeating-linear-gradient(135deg, transparent 0 3px, var(--occ-lock) 3px 6px);
+	border: 1px solid var(--occ-border);
+}
+
+.occ-legend .lg-ok {
+	background: color-mix(in srgb, var(--occ-ok) 45%, transparent);
+}
+
+.occ-legend .lg-warn {
+	background: color-mix(in srgb, var(--occ-warn) 55%, transparent);
+}
+
+.occ-legend .lg-block {
+	background: color-mix(in srgb, var(--occ-block) 55%, transparent);
+}
+
+.occ-legend .lg-contested {
+	box-shadow: inset 0 0 0 1.5px var(--occ-block);
+}
+
+.occ-main {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) 300px;
+	min-height: 0;
+}
+
+.occ-grid {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr);
+	grid-template-rows: auto minmax(0, 1fr);
+	min-width: 0;
+	min-height: 0;
+	border-right: 1px solid var(--occ-border);
+}
+
+.occ-head {
+	min-width: 0;
+	overflow: hidden;
+	background: var(--occ-surface);
+	border-bottom: 1px solid var(--occ-border-strong);
+}
+
+.occ-head-row,
+.occ-row {
+	display: flex;
+	height: var(--occ-row-h);
+}
+
+.occ-hcell {
+	flex: none;
+	padding: 0 8px;
+	line-height: var(--occ-row-h);
+	font-weight: 600;
+	color: var(--occ-muted);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	border-right: 1px solid var(--occ-border);
+}
+
+.occ-scroll {
+	min-width: 0;
+	overflow: auto;
+	position: relative;
+	min-height: 0;
+}
+
+.occ-spacer {
+	position: relative;
+}
+
+.occ-rows {
+	position: absolute;
+	top: 0;
+	left: 0;
+	will-change: transform;
+}
+
+.occ-row {
+	border-bottom: 1px solid var(--occ-border);
+	background: var(--occ-surface);
+}
+
+.occ-row.is-locked {
+	background-image: repeating-linear-gradient(135deg, transparent 0 6px, var(--occ-lock) 6px 10px);
+}
+
+.occ-row.is-target {
+	outline: 2px solid var(--occ-text);
+	outline-offset: -2px;
+}
+
+.occ-cell {
+	position: relative;
+	flex: none;
+	padding: 0 8px;
+	line-height: var(--occ-row-h);
+	white-space: nowrap;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	border-right: 1px solid var(--occ-border);
+	cursor: default;
+}
+
+.occ-cell.is-id {
+	color: var(--occ-muted);
+	font-variant-numeric: tabular-nums;
+}
+
+.occ-cell.is-pending {
+	color: var(--occ-muted);
+}
+
+.occ-cell.is-claimed {
+	background: color-mix(in srgb, var(--agent) 24%, transparent);
+	box-shadow: inset 3px 0 0 var(--agent);
+	padding-right: 30px;
+}
+
+.occ-cell.is-planned {
+	outline: 1.5px dashed var(--plan-agent);
+	outline-offset: -2px;
+}
+
+.occ-cell.is-contested::after {
+	content: "";
+	position: absolute;
+	inset: 0;
+	box-shadow: inset 0 0 0 1.5px var(--occ-block);
+	pointer-events: none;
+}
+
+.occ-cell .occ-badge {
+	position: absolute;
+	right: 4px;
+	top: 5px;
+	height: 18px;
+	min-width: 18px;
+	padding: 0 4px;
+	border-radius: 9px;
+	background: var(--agent);
+	color: #fff;
+	font-size: 10px;
+	font-weight: 700;
+	line-height: 18px;
+	text-align: center;
+}
+
+.occ-cell.is-dimmed {
+	opacity: 0.35;
+}
+
+@keyframes occ-flash {
+	from {
+		background-color: var(--flash);
+	}
+	to {
+		background-color: transparent;
+	}
+}
+
+.occ-cell.flash-ok {
+	--flash: color-mix(in srgb, var(--occ-ok) 55%, transparent);
+	animation: occ-flash 1.8s ease-out both;
+}
+
+.occ-cell.flash-warned {
+	--flash: color-mix(in srgb, var(--occ-warn) 70%, transparent);
+	animation: occ-flash 1.8s ease-out both;
+}
+
+.occ-cell.flash-blocked {
+	--flash: color-mix(in srgb, var(--occ-block) 70%, transparent);
+	animation: occ-flash 1.8s ease-out both;
+}
+
+.occ-cell.is-claimed.flash-ok,
+.occ-cell.is-claimed.flash-warned,
+.occ-cell.is-claimed.flash-blocked {
+	animation-name: occ-flash-claimed;
+}
+
+@keyframes occ-flash-claimed {
+	from {
+		background-color: var(--flash);
+	}
+	to {
+		background-color: color-mix(in srgb, var(--agent) 24%, transparent);
+	}
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.occ-cell.flash-ok,
+	.occ-cell.flash-warned,
+	.occ-cell.flash-blocked {
+		animation-duration: 0.01s;
+	}
+}
+
+.occ-side {
+	display: grid;
+	grid-template-rows: auto auto minmax(0, 1fr);
+	min-height: 0;
+	background: var(--occ-surface);
+}
+
+.occ-side h2 {
+	margin: 0;
+	padding: 10px 12px 6px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--occ-muted);
+}
+
+.occ-minimap-wrap {
+	padding: 0 12px 8px;
+}
+
+.occ-minimap {
+	display: block;
+	width: 100%;
+	height: 220px;
+	border: 1px solid var(--occ-border);
+	border-radius: 6px;
+	background: var(--occ-bg);
+	cursor: pointer;
+}
+
+.occ-agents {
+	list-style: none;
+	margin: 0;
+	padding: 0 12px 8px;
+	max-height: 210px;
+	overflow: auto;
+}
+
+.occ-agent {
+	display: grid;
+	grid-template-columns: 12px minmax(0, 1fr) auto;
+	align-items: center;
+	gap: 8px;
+	padding: 4px 6px;
+	border-radius: 6px;
+	cursor: pointer;
+}
+
+.occ-agent:hover,
+.occ-agent.is-focus {
+	background: var(--occ-bg);
+}
+
+.occ-agent i {
+	width: 12px;
+	height: 12px;
+	border-radius: 3px;
+	background: var(--agent);
+}
+
+.occ-agent .name {
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-weight: 600;
+}
+
+.occ-agent .meta {
+	color: var(--occ-muted);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+}
+
+.occ-log-wrap {
+	display: grid;
+	grid-template-rows: auto minmax(0, 1fr);
+	min-height: 0;
+	border-top: 1px solid var(--occ-border);
+}
+
+.occ-log {
+	list-style: none;
+	margin: 0;
+	padding: 0 12px 12px;
+	overflow: auto;
+	font-size: 12px;
+}
+
+.occ-log li {
+	padding: 3px 0 3px 8px;
+	border-left: 3px solid var(--occ-border-strong);
+	margin-bottom: 3px;
+	cursor: pointer;
+	overflow-wrap: anywhere;
+}
+
+.occ-log li[data-tone="ok"] {
+	border-color: var(--occ-ok);
+}
+
+.occ-log li[data-tone="warn"] {
+	border-color: var(--occ-warn);
+}
+
+.occ-log li[data-tone="block"] {
+	border-color: var(--occ-block);
+}
+
+.occ-log time {
+	color: var(--occ-muted);
+	margin-right: 6px;
+	font-variant-numeric: tabular-nums;
+}
+
+.occ-tip {
+	position: fixed;
+	z-index: 10;
+	max-width: 320px;
+	padding: 8px 10px;
+	border-radius: 8px;
+	background: var(--occ-surface);
+	border: 1px solid var(--occ-border-strong);
+	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+	font-size: 12px;
+	pointer-events: none;
+}
+
+.occ-tip p {
+	margin: 0 0 2px;
+}
+
+.occ-empty {
+	padding: 40px;
+	color: var(--occ-muted);
+}
+
+@media (max-width: 1200px) {
+	.occ-main {
+		grid-template-columns: minmax(0, 1fr) 250px;
+	}
+}
+
+.occ-auth[hidden] {
+	display: none;
+}
+
+.occ-auth input {
+	width: 180px;
+}
+
+.occ-toggle,
+.occ-seg {
+	font: inherit;
+	font-size: 12px;
+	color: inherit;
+	background: var(--occ-bg);
+	border: 1px solid var(--occ-border-strong);
+	border-radius: 6px;
+	padding: 3px 9px;
+	cursor: pointer;
+	white-space: nowrap;
+}
+
+.occ-toggle[aria-pressed="true"],
+.occ-seg[aria-pressed="true"] {
+	color: var(--occ-surface);
+	background: var(--occ-text);
+	border-color: var(--occ-text);
+}
+
+.occ-segs {
+	display: inline-flex;
+}
+
+.occ-segs .occ-seg {
+	border-radius: 0;
+}
+
+.occ-segs .occ-seg:first-child {
+	border-radius: 6px 0 0 6px;
+}
+
+.occ-segs .occ-seg:last-child {
+	border-radius: 0 6px 6px 0;
+	margin-left: -1px;
+}
+
+.occ-log-head {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	padding: 8px 12px 6px;
+}
+
+.occ-log-head h2 {
+	padding: 0;
+	margin-right: auto;
+}
+
+.occ-scroll:focus-visible {
+	outline: 2px solid var(--occ-text);
+	outline-offset: -2px;
+}

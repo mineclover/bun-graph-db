@@ -8,12 +8,47 @@ import {
 	renderStudioJs,
 } from "@/presentation/studio/StudioHtml.js";
 import {
+	OCCUPANCY_VIEWER_CSS_PATH,
+	OCCUPANCY_VIEWER_JS_PATH,
+	OCCUPANCY_VIEWER_PATH,
+	renderOccupancyViewerCss,
+	renderOccupancyViewerHtml,
+	renderOccupancyViewerJs,
+} from "@/presentation/studio/OccupancyViewerHtml.js";
+import {
 	classifyHttpSurface,
 	type MetricsRegistry,
 } from "./MetricsRegistry.js";
 
 const STUDIO_CSP =
 	"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+
+/** A versioned embedded asset, revalidated by ETag. */
+function embeddedAsset(
+	request: Request,
+	etag: string,
+	body: string,
+	contentType: string,
+): Response {
+	if (matchesIfNoneMatch(request, etag)) {
+		return new Response(null, {
+			status: 304,
+			headers: {
+				ETag: etag,
+				"Cache-Control": "no-cache",
+				"X-Content-Type-Options": "nosniff",
+			},
+		});
+	}
+	return new Response(body, {
+		headers: {
+			"Content-Type": contentType,
+			"Cache-Control": "no-cache",
+			ETag: etag,
+			"X-Content-Type-Options": "nosniff",
+		},
+	});
+}
 
 function matchesIfNoneMatch(request: Request, etag: string): boolean {
 	const header = request.headers.get("If-None-Match");
@@ -94,7 +129,32 @@ export function handleOpsOrStudioRoute(
 		);
 	}
 
+	if (url.pathname === OCCUPANCY_VIEWER_PATH) {
+		return new Response(
+			renderOccupancyViewerHtml({ version: BUN_GRAPH_DB_API_VERSION }),
+			{ headers: studioHeaders },
+		);
+	}
+
 	const assetEtag = `"${EMBEDDED_ASSETS_VERSION_HASH}"`;
+
+	if (url.pathname === OCCUPANCY_VIEWER_CSS_PATH) {
+		return embeddedAsset(
+			request,
+			assetEtag,
+			renderOccupancyViewerCss(),
+			"text/css; charset=utf-8",
+		);
+	}
+
+	if (url.pathname === OCCUPANCY_VIEWER_JS_PATH) {
+		return embeddedAsset(
+			request,
+			assetEtag,
+			renderOccupancyViewerJs(),
+			"text/javascript; charset=utf-8",
+		);
+	}
 
 	if (url.pathname === "/studio.css") {
 		if (matchesIfNoneMatch(request, assetEtag)) {
