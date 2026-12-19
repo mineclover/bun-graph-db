@@ -1,15 +1,29 @@
 import {
 	RowConcurrencyService,
 	RowLockConflictError,
+	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const DEFAULT_CLAIM_TTL_MS = 60_000;
+const DEFAULT_PLAN_TTL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_HANDOFF_LIMIT = 50;
 const MAX_HANDOFF_LIMIT = 500;
 const WILDCARD_PROPERTY = "*";
-const DEFAULT_REGISTER_PROPERTY = "__workspace__";
+const LEGACY_PLAN_PREFIX = "legacy:";
 
+/** Highest Lamport value that still increments exactly in IEEE-754 doubles. */
+export const MAX_LAMPORT = Number.MAX_SAFE_INTEGER;
+/**
+ * Default bound on how far a merged register may run ahead of the local clock.
+ * Prevents a single snapshot from exhausting the Lamport space (clock poisoning)
+ * while leaving ample headroom for replicas that were offline for a long time.
+ */
+export const DEFAULT_MAX_MERGE_LAMPORT_SKEW = 2 ** 32;
+
+export const CRDT_SNAPSHOT_SCHEMA_VERSION = "bgdb-workspace-crdt/v2" as const;
+
+/** Phases an awareness register can carry. */
 export type WorkspacePhase =
 	| "planned"
 	| "claimed"
@@ -17,28 +31,50 @@ export type WorkspacePhase =
 	| "completed"
 	| "aborted";
 
+/** Claim lifecycle status; `expired` marks a lease that lapsed without completion. */
+export type WorkspaceClaimStatus =
+	| Exclude<WorkspacePhase, "planned">
+	| "expired";
+
+const REGISTER_PHASES: ReadonlySet<string> = new Set<WorkspacePhase>([
+	"planned",
+	"claimed",
+	"updating",
+	"completed",
+	"aborted",
+]);
+
+const ACTIVE_REGISTER_PHASES: ReadonlySet<string> = new Set<WorkspacePhase>([
+	"planned",
+	"claimed",
+	"updating",
+]);
+
+const LEGACY_REGISTER_TABLE = "agent_crdt_registers";
+const REGISTER_TABLE = "agent_crdt_intents";
+
 const WORKSPACE_SCHEMA_STATEMENTS = [
 	`CREATE TABLE IF NOT EXISTS agent_crdt_clock (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   clock INTEGER NOT NULL
 );`,
 	`INSERT OR IGNORE INTO agent_crdt_clock (id, clock) VALUES (1, 0);`,
-	`CREATE TABLE IF NOT EXISTS agent_crdt_registers (
+	`CREATE TABLE IF NOT EXISTS ${REGISTER_TABLE} (
   table_id TEXT NOT NULL,
   node_id TEXT NOT NULL,
-  property_key TEXT NOT NULL,
   agent_id TEXT NOT NULL,
-  plan_id TEXT,
+  plan_id TEXT NOT NULL,
   phase TEXT NOT NULL,
   target_properties_json TEXT NOT NULL,
   notice TEXT,
   value_json TEXT,
   lamport INTEGER NOT NULL,
   hlc_ts TEXT NOT NULL,
+  expires_at TEXT,
   deleted INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (table_id, node_id, property_key, agent_id)
+  PRIMARY KEY (table_id, node_id, agent_id, plan_id)
 );`,
-	`CREATE INDEX IF NOT EXISTS idx_agent_crdt_reg_node ON agent_crdt_registers(table_id, node_id, lamport DESC);`,
+	`CREATE INDEX IF NOT EXISTS idx_agent_crdt_intents_node ON ${REGISTER_TABLE}(table_id, node_id, lamport DESC);`,
 	`CREATE TABLE IF NOT EXISTS agent_workspace_claims (
   claim_id TEXT PRIMARY KEY,
   table_id TEXT NOT NULL,
@@ -100,9 +136,9 @@ export class WorkspaceClaimNotOwnedError extends Error {
 	readonly claimId: string;
 	readonly agentId: string;
 
-	constructor(claimId: string, agentId: string) {
+	constructor(claimId: string, agentId: string, reason?: string) {
 		super(
-			`Workspace claim '${claimId}' is not actively owned by '${agentId}'`,
+			`Workspace claim '${claimId}' is not actively owned by '${agentId}'${reason ? `: ${reason}` : ""}`,
 		);
 		this.name = "WorkspaceClaimNotOwnedError";
 		this.claimId = claimId;
@@ -121,18 +157,25 @@ export class WorkspaceClaimNotFoundError extends Error {
 	}
 }
 
+/**
+ * One awareness register. Keyed by `(tableId, nodeId, agentId, planId)`, so each
+ * register has exactly one logical writer (the agent executing that plan) and a
+ * plan's lifecycle (planned → claimed → updating → completed/aborted) overwrites
+ * the same register instead of leaving stale intents behind.
+ */
 export interface CrdtRegisterRecord {
 	tableId: string;
 	nodeId: string;
-	propertyKey: string;
 	agentId: string;
-	planId: string | null;
+	planId: string;
 	phase: WorkspacePhase;
 	targetProperties: string[];
 	notice: string | null;
 	value: Record<string, unknown> | null;
 	lamport: number;
 	hlcTs: string;
+	/** When an active phase stops being relevant; `null` for terminal phases. */
+	expiresAt: string | null;
 	deleted: boolean;
 }
 
@@ -143,7 +186,7 @@ export interface WorkspaceClaimRecord {
 	agentId: string;
 	planId: string;
 	properties: string[];
-	status: WorkspacePhase;
+	status: WorkspaceClaimStatus;
 	notice: string | null;
 	metadata: Record<string, unknown> | null;
 	handoffSummary: string | null;
@@ -156,7 +199,7 @@ export interface WorkspaceClaimRecord {
 }
 
 export interface CrdtSnapshot {
-	schemaVersion: "bgdb-workspace-crdt/v1";
+	schemaVersion: typeof CRDT_SNAPSHOT_SCHEMA_VERSION;
 	lamportClock: number;
 	exportedAt: string;
 	registers: CrdtRegisterRecord[];
@@ -172,10 +215,11 @@ export interface CrdtMergeResult {
 export interface CrdtPropertyConflict {
 	tableId: string;
 	nodeId: string;
+	/** The contested property (`*` when only whole-node intents collide). */
 	propertyKey: string;
 	agents: Array<{
 		agentId: string;
-		planId: string | null;
+		planId: string;
 		phase: WorkspacePhase;
 		lamport: number;
 		hlcTs: string;
@@ -202,13 +246,18 @@ export interface AnnouncePlanInput {
 	agentId: string;
 	planId: string;
 	properties?: string[];
-	propertyKey?: string;
+	/** How long the intent stays visible if never claimed. Defaults to 24h. */
+	ttlMs?: number;
 	notice?: string;
 	metadata?: Record<string, unknown>;
 	nowIso?: string;
 }
 
 export interface ClaimWorkspaceInput {
+	/**
+	 * Optional idempotency key. It may only name a new claim or the caller's own
+	 * active claim for the same table, node, and plan.
+	 */
 	claimId?: string;
 	tableId: string;
 	nodeId: string;
@@ -259,7 +308,27 @@ export interface AbortWorkspaceInput {
 	nowIso?: string;
 }
 
+export interface AgentWorkspaceCrdtServiceOptions {
+	/** See {@link DEFAULT_MAX_MERGE_LAMPORT_SKEW}. */
+	maxMergeLamportSkew?: number;
+}
+
 interface CrdtRegisterRow {
+	table_id: string;
+	node_id: string;
+	agent_id: string;
+	plan_id: string;
+	phase: string;
+	target_properties_json: string;
+	notice: string | null;
+	value_json: string | null;
+	lamport: number | bigint;
+	hlc_ts: string;
+	expires_at: string | null;
+	deleted: number | bigint;
+}
+
+interface LegacyRegisterRow {
 	table_id: string;
 	node_id: string;
 	property_key: string;
@@ -297,28 +366,38 @@ interface ClockRow {
 	clock: number | bigint;
 }
 
-function requireNonEmpty(value: string, field: string): string {
+function requireNonEmpty(value: unknown, field: string): string {
 	if (typeof value !== "string" || value.trim().length === 0) {
 		throw new RangeError(`${field} must be a non-empty string`);
 	}
 	return value.trim();
 }
 
+/** Parses any `Date.parse`-able timestamp and returns its canonical ISO-8601 form. */
+function canonicalIso(value: string, field: string): string {
+	const ms = Date.parse(value);
+	if (Number.isNaN(ms)) {
+		throw new RangeError(`${field} must be a valid timestamp: ${value}`);
+	}
+	return new Date(ms).toISOString();
+}
+
+/**
+ * Canonicalizes the caller clock so every stored timestamp shares one ISO format;
+ * register ordering compares `hlcTs` lexicographically and relies on it.
+ */
 function resolveNow(nowIso?: string): { nowIso: string; nowMs: number } {
 	if (nowIso === undefined) {
 		const now = new Date();
 		return { nowIso: now.toISOString(), nowMs: now.getTime() };
 	}
-	const nowMs = Date.parse(nowIso);
-	if (Number.isNaN(nowMs)) {
-		throw new RangeError(`Invalid nowIso timestamp: ${nowIso}`);
-	}
-	return { nowIso, nowMs };
+	const canonical = canonicalIso(nowIso, "nowIso");
+	return { nowIso: canonical, nowMs: Date.parse(canonical) };
 }
 
-function resolveTtlMs(ttlMs: number | undefined): number {
+function resolveTtlMs(ttlMs: number | undefined, fallback: number): number {
 	if (ttlMs === undefined) {
-		return DEFAULT_CLAIM_TTL_MS;
+		return fallback;
 	}
 	if (
 		typeof ttlMs !== "number" ||
@@ -331,7 +410,9 @@ function resolveTtlMs(ttlMs: number | undefined): number {
 	return ttlMs;
 }
 
-function normalizeProperties(properties: string[] | undefined): string[] {
+function normalizeProperties(
+	properties: readonly string[] | undefined,
+): string[] {
 	if (!properties || properties.length === 0) {
 		return [WILDCARD_PROPERTY];
 	}
@@ -370,17 +451,14 @@ function parseJsonObject(raw: string | null): Record<string, unknown> | null {
 	}
 	try {
 		const parsed = JSON.parse(raw) as unknown;
-		if (
-			parsed !== null &&
-			typeof parsed === "object" &&
-			!Array.isArray(parsed)
-		) {
-			return parsed as Record<string, unknown>;
-		}
-		return null;
+		return isPlainObject(parsed) ? parsed : null;
 	} catch {
 		return null;
 	}
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+	return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 function parseStringArray(raw: string | null): string[] {
@@ -399,9 +477,9 @@ function parseStringArray(raw: string | null): string[] {
 }
 
 function serializeOptionalObject(
-	obj: Record<string, unknown> | undefined,
+	obj: Record<string, unknown> | null | undefined,
 ): string | null {
-	if (obj === undefined) {
+	if (obj === undefined || obj === null) {
 		return null;
 	}
 	const serialized = JSON.stringify(obj);
@@ -417,11 +495,32 @@ function isActiveClaimStatus(status: string): boolean {
 	return status === "claimed" || status === "updating";
 }
 
+/** Status as observed at `nowMs`: an active claim whose lease lapsed reads as `expired`. */
+function effectiveClaimStatus(
+	row: WorkspaceClaimRow,
+	nowMs: number,
+): WorkspaceClaimStatus {
+	if (isActiveClaimStatus(row.status) && isExpired(row.expires_at, nowMs)) {
+		return "expired";
+	}
+	return row.status as WorkspaceClaimStatus;
+}
+
+/** Whether a register still represents in-flight intent or occupancy at `nowMs`. */
+export function isRegisterActive(
+	register: Pick<CrdtRegisterRecord, "phase" | "deleted" | "expiresAt">,
+	nowMs: number,
+): boolean {
+	if (register.deleted || !ACTIVE_REGISTER_PHASES.has(register.phase)) {
+		return false;
+	}
+	return register.expiresAt === null || !isExpired(register.expiresAt, nowMs);
+}
+
 function toRegisterRecord(row: CrdtRegisterRow): CrdtRegisterRecord {
 	return {
 		tableId: row.table_id,
 		nodeId: row.node_id,
-		propertyKey: row.property_key,
 		agentId: row.agent_id,
 		planId: row.plan_id,
 		phase: row.phase as WorkspacePhase,
@@ -430,11 +529,15 @@ function toRegisterRecord(row: CrdtRegisterRow): CrdtRegisterRecord {
 		value: parseJsonObject(row.value_json),
 		lamport: Number(row.lamport),
 		hlcTs: row.hlc_ts,
+		expiresAt: row.expires_at,
 		deleted: Number(row.deleted) !== 0,
 	};
 }
 
-function toClaimRecord(row: WorkspaceClaimRow): WorkspaceClaimRecord {
+function toClaimRecord(
+	row: WorkspaceClaimRow,
+	nowMs?: number,
+): WorkspaceClaimRecord {
 	return {
 		claimId: row.claim_id,
 		tableId: row.table_id,
@@ -442,7 +545,10 @@ function toClaimRecord(row: WorkspaceClaimRow): WorkspaceClaimRecord {
 		agentId: row.agent_id,
 		planId: row.plan_id,
 		properties: parseStringArray(row.properties_json),
-		status: row.status as WorkspacePhase,
+		status:
+			nowMs === undefined
+				? (row.status as WorkspaceClaimStatus)
+				: effectiveClaimStatus(row, nowMs),
 		notice: row.notice,
 		metadata: parseJsonObject(row.metadata_json),
 		handoffSummary: row.handoff_summary,
@@ -456,17 +562,44 @@ function toClaimRecord(row: WorkspaceClaimRow): WorkspaceClaimRecord {
 	};
 }
 
+/** Deterministic JSON with sorted object keys, used as the final LWW tie-breaker. */
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) {
+		return `[${value.map(canonicalJson).join(",")}]`;
+	}
+	if (isPlainObject(value)) {
+		const keys = Object.keys(value).sort();
+		return `{${keys
+			.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`)
+			.join(",")}}`;
+	}
+	return JSON.stringify(value) ?? "null";
+}
+
+function registerPayloadDigest(record: CrdtRegisterRecord): string {
+	return canonicalJson({
+		phase: record.phase,
+		targetProperties: record.targetProperties,
+		notice: record.notice,
+		value: record.value,
+		expiresAt: record.expiresAt,
+		deleted: record.deleted,
+	});
+}
+
 /**
- * Total-order LWW register comparison (CvRDT join order):
- * higher `lamport` wins, then lexicographically later `hlcTs`, then `agentId`.
- * Returns `> 0` if `candidate` strictly dominates `existing`, `0` if identical, `< 0` otherwise.
+ * Total order for the LWW register join (CvRDT): higher `lamport` wins, then the
+ * later canonical `hlcTs`, then `agentId`, and finally the canonical payload, so
+ * two distinct writes never compare equal and merge order can never matter.
+ * Returns `> 0` if `candidate` strictly dominates `existing`, `0` only when they
+ * are the same state, `< 0` otherwise.
  */
 export function compareCrdtVersions(
-	candidate: Pick<CrdtRegisterRecord, "lamport" | "hlcTs" | "agentId">,
-	existing: Pick<CrdtRegisterRecord, "lamport" | "hlcTs" | "agentId">,
+	candidate: CrdtRegisterRecord,
+	existing: CrdtRegisterRecord,
 ): number {
 	if (candidate.lamport !== existing.lamport) {
-		return candidate.lamport - existing.lamport;
+		return candidate.lamport > existing.lamport ? 1 : -1;
 	}
 	if (candidate.hlcTs !== existing.hlcTs) {
 		return candidate.hlcTs > existing.hlcTs ? 1 : -1;
@@ -474,21 +607,104 @@ export function compareCrdtVersions(
 	if (candidate.agentId !== existing.agentId) {
 		return candidate.agentId > existing.agentId ? 1 : -1;
 	}
-	return 0;
+	const a = registerPayloadDigest(candidate);
+	const b = registerPayloadDigest(existing);
+	if (a === b) {
+		return 0;
+	}
+	return a > b ? 1 : -1;
 }
 
 /**
- * Generates a compact, collision-resistant claim identifier without relying on `node:crypto`
- * so the service stays portable across Node, browsers, and Cloudflare Durable Objects.
+ * Generates an unguessable claim identifier. Uses Web Crypto (`globalThis.crypto`),
+ * available in Node, browsers, and Cloudflare Workers, so no `node:crypto` import
+ * is needed.
  */
-function generateClaimId(lamport: number, agentId: string): string {
-	const safeAgent = agentId
-		.replace(/[^A-Za-z0-9_-]/g, "")
-		.slice(0, 16) || "agent";
-	const rand = Math.floor(Math.random() * 0xffffff)
-		.toString(16)
-		.padStart(6, "0");
-	return `clm-${lamport}-${safeAgent}-${rand}`;
+function generateClaimId(): string {
+	const webCrypto = (globalThis as { crypto?: { randomUUID?: () => string } })
+		.crypto;
+	if (webCrypto?.randomUUID) {
+		return `clm-${webCrypto.randomUUID()}`;
+	}
+	const rand = () =>
+		Math.floor(Math.random() * 0x100000000)
+			.toString(16)
+			.padStart(8, "0");
+	return `clm-${rand()}${rand()}-${rand()}${rand()}`;
+}
+
+/** Validates one untrusted register from a remote snapshot and canonicalizes it. */
+function parseIncomingRegister(
+	raw: unknown,
+	index: number,
+	maxLamport: number,
+): CrdtRegisterRecord {
+	const at = `registers[${index}]`;
+	if (!isPlainObject(raw)) {
+		throw new RangeError(`${at} must be an object`);
+	}
+	const lamport = raw.lamport;
+	if (
+		typeof lamport !== "number" ||
+		!Number.isSafeInteger(lamport) ||
+		lamport < 0
+	) {
+		throw new RangeError(`${at}.lamport must be a non-negative safe integer`);
+	}
+	if (lamport > maxLamport) {
+		throw new RangeError(
+			`${at}.lamport ${lamport} exceeds the accepted bound ${maxLamport}`,
+		);
+	}
+	const phase = raw.phase;
+	if (typeof phase !== "string" || !REGISTER_PHASES.has(phase)) {
+		throw new RangeError(
+			`${at}.phase must be one of ${Array.from(REGISTER_PHASES).join(", ")}`,
+		);
+	}
+	const targetProperties = raw.targetProperties;
+	if (
+		!Array.isArray(targetProperties) ||
+		targetProperties.some((p) => typeof p !== "string")
+	) {
+		throw new RangeError(`${at}.targetProperties must be an array of strings`);
+	}
+	const notice = raw.notice ?? null;
+	if (notice !== null && typeof notice !== "string") {
+		throw new RangeError(`${at}.notice must be a string or null`);
+	}
+	const value = raw.value ?? null;
+	if (value !== null && !isPlainObject(value)) {
+		throw new RangeError(`${at}.value must be an object or null`);
+	}
+	const deleted = raw.deleted ?? false;
+	if (typeof deleted !== "boolean") {
+		throw new RangeError(`${at}.deleted must be a boolean`);
+	}
+	const expiresAtRaw = raw.expiresAt ?? null;
+	if (expiresAtRaw !== null && typeof expiresAtRaw !== "string") {
+		throw new RangeError(`${at}.expiresAt must be a timestamp string or null`);
+	}
+	return {
+		tableId: requireNonEmpty(raw.tableId, `${at}.tableId`),
+		nodeId: requireNonEmpty(raw.nodeId, `${at}.nodeId`),
+		agentId: requireNonEmpty(raw.agentId, `${at}.agentId`),
+		planId: requireNonEmpty(raw.planId, `${at}.planId`),
+		phase: phase as WorkspacePhase,
+		targetProperties: normalizeProperties(targetProperties as string[]),
+		notice,
+		value,
+		lamport,
+		hlcTs: canonicalIso(
+			requireNonEmpty(raw.hlcTs, `${at}.hlcTs`),
+			`${at}.hlcTs`,
+		),
+		expiresAt:
+			expiresAtRaw === null
+				? null
+				: canonicalIso(expiresAtRaw, `${at}.expiresAt`),
+		deleted,
+	};
 }
 
 /**
@@ -496,21 +712,35 @@ function generateClaimId(lamport: number, agentId: string): string {
  * `ISqliteDatabase` + `RowConcurrencyService`:
  *
  * 1. **Awareness plane (state-based CRDT LWW-Element-Map + Lamport clock)**:
- *    Agents non-blockingly broadcast planned work intents, expected property impacts,
- *    and post-update handoff notices that merge commutatively, associatively, and
- *    idempotently across replicas.
- * 2. **Occupancy plane (property-scoped advisory leases + unified row locks + CAS)**:
- *    Agents claim whole nodes (`*`) or specific property slices; disjoint property
- *    claims coexist while overlapping claims fail closed with `WORKSPACE_CLAIM_CONFLICT`.
+ *    One register per `(table, node, agent, plan)` carries that plan's phase,
+ *    target properties, notice, and expiry. Registers merge commutatively,
+ *    associatively, and idempotently across replicas; overlap warnings are
+ *    computed from target-property intersections among live registers.
+ * 2. **Occupancy plane (property-scoped leases + unified row locks + CAS)**:
+ *    Authoritative only within this database. Agents claim whole nodes (`*`) or
+ *    property slices; disjoint claims coexist while overlapping claims fail closed
+ *    with `WORKSPACE_CLAIM_CONFLICT`. A plan holds at most one active claim per node.
  */
 export class AgentWorkspaceCrdtService {
 	private schemaReady = false;
 	private readonly db: ISqliteDatabase;
 	private readonly concurrency: RowConcurrencyService;
+	private readonly maxMergeLamportSkew: number;
 
-	constructor(db: ISqliteDatabase, concurrency?: RowConcurrencyService) {
+	constructor(
+		db: ISqliteDatabase,
+		concurrency?: RowConcurrencyService,
+		options: AgentWorkspaceCrdtServiceOptions = {},
+	) {
 		this.db = db;
 		this.concurrency = concurrency ?? new RowConcurrencyService(db);
+		const skew = options.maxMergeLamportSkew ?? DEFAULT_MAX_MERGE_LAMPORT_SKEW;
+		if (!Number.isSafeInteger(skew) || skew < 0) {
+			throw new RangeError(
+				"maxMergeLamportSkew must be a non-negative safe integer",
+			);
+		}
+		this.maxMergeLamportSkew = skew;
 	}
 
 	ensureSchema(): void {
@@ -519,8 +749,13 @@ export class AgentWorkspaceCrdtService {
 			return;
 		}
 		this.db.transaction(() => {
+			const legacyExists = this.tableExists(LEGACY_REGISTER_TABLE);
+			const registersExisted = this.tableExists(REGISTER_TABLE);
 			for (const stmt of WORKSPACE_SCHEMA_STATEMENTS) {
 				this.db.exec(stmt);
+			}
+			if (legacyExists && !registersExisted) {
+				this.migrateLegacyRegisters();
 			}
 		})();
 		this.schemaReady = true;
@@ -528,91 +763,254 @@ export class AgentWorkspaceCrdtService {
 
 	getLamportClock(): number {
 		this.ensureSchema();
+		return this.readClock();
+	}
+
+	private tableExists(name: string): boolean {
+		const row = this.db
+			.query<{ name: string }, [string]>(
+				`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+			)
+			.get(name);
+		return Boolean(row);
+	}
+
+	/**
+	 * One-time upgrade from the v1 `(table, node, propertyKey, agent)` registers.
+	 * Rows are re-keyed by plan (rows without a plan get `legacy:<propertyKey>`),
+	 * active phases receive an expiry derived from their timestamp, and rows that
+	 * collapse onto the same new key are joined with the normal LWW order. The v1
+	 * table is left in place, untouched.
+	 */
+	private migrateLegacyRegisters(): void {
+		const rows = this.db
+			.query<LegacyRegisterRow, []>(`SELECT * FROM ${LEGACY_REGISTER_TABLE}`)
+			.all();
+		for (const row of rows) {
+			if (!REGISTER_PHASES.has(row.phase)) {
+				continue;
+			}
+			const hlcMs = Date.parse(row.hlc_ts);
+			if (Number.isNaN(hlcMs)) {
+				continue;
+			}
+			const phase = row.phase as WorkspacePhase;
+			const value = parseJsonObject(row.value_json);
+			let expiresAt: string | null = null;
+			if (phase === "planned") {
+				expiresAt = new Date(hlcMs + DEFAULT_PLAN_TTL_MS).toISOString();
+			} else if (phase === "claimed" || phase === "updating") {
+				const leaseExpiry =
+					typeof value?.expiresAt === "string"
+						? Date.parse(value.expiresAt)
+						: NaN;
+				expiresAt = new Date(
+					Number.isNaN(leaseExpiry)
+						? hlcMs + DEFAULT_CLAIM_TTL_MS
+						: leaseExpiry,
+				).toISOString();
+			}
+			const planId =
+				row.plan_id && row.plan_id.trim().length > 0
+					? row.plan_id
+					: `${LEGACY_PLAN_PREFIX}${row.property_key}`;
+			this.joinRegister({
+				tableId: row.table_id,
+				nodeId: row.node_id,
+				agentId: row.agent_id,
+				planId,
+				phase,
+				targetProperties: parseStringArray(row.target_properties_json),
+				notice: row.notice,
+				value,
+				lamport: Number(row.lamport),
+				hlcTs: new Date(hlcMs).toISOString(),
+				expiresAt,
+				deleted: Number(row.deleted) !== 0,
+			});
+		}
+	}
+
+	private readClock(): number {
 		const row = this.db
 			.query<ClockRow, []>(`SELECT clock FROM agent_crdt_clock WHERE id = 1`)
 			.get();
 		return row ? Number(row.clock) : 0;
 	}
 
-	private tickClock(observedLamport = 0): number {
-		const current = this.getLamportClock();
-		const next = Math.max(current, Math.trunc(observedLamport)) + 1;
+	private tickClock(): number {
+		const current = this.readClock();
+		if (current >= MAX_LAMPORT) {
+			throw new Error(
+				"Lamport clock exhausted: the workspace clock reached Number.MAX_SAFE_INTEGER",
+			);
+		}
+		const next = current + 1;
 		this.db.run(`UPDATE agent_crdt_clock SET clock = ? WHERE id = 1`, [next]);
 		return next;
 	}
 
 	private advanceClockTo(observedLamport: number): number {
-		const current = this.getLamportClock();
-		const next = Math.max(current, Math.trunc(observedLamport));
+		const current = this.readClock();
+		const next = Math.max(current, observedLamport);
 		if (next !== current) {
 			this.db.run(`UPDATE agent_crdt_clock SET clock = ? WHERE id = 1`, [next]);
 		}
 		return next;
 	}
 
-	private upsertLocalRegister(params: {
+	private readRegister(key: {
 		tableId: string;
 		nodeId: string;
-		propertyKey: string;
 		agentId: string;
-		planId: string | null;
-		phase: WorkspacePhase;
-		targetProperties: string[];
-		notice: string | null;
-		value: Record<string, unknown> | null;
-		hlcTs: string;
-		deleted?: boolean;
-		lamport: number;
-	}): CrdtRegisterRecord {
-		const record: CrdtRegisterRecord = {
-			tableId: params.tableId,
-			nodeId: params.nodeId,
-			propertyKey: params.propertyKey,
-			agentId: params.agentId,
-			planId: params.planId,
-			phase: params.phase,
-			targetProperties: params.targetProperties,
-			notice: params.notice,
-			value: params.value,
-			lamport: params.lamport,
-			hlcTs: params.hlcTs,
-			deleted: params.deleted === true,
-		};
+		planId: string;
+	}): CrdtRegisterRecord | null {
+		const row = this.db
+			.query<CrdtRegisterRow, [string, string, string, string]>(
+				`SELECT * FROM ${REGISTER_TABLE}
+				 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+			)
+			.get(key.tableId, key.nodeId, key.agentId, key.planId);
+		return row ? toRegisterRecord(row) : null;
+	}
+
+	private writeRegister(record: CrdtRegisterRecord): void {
 		this.db.run(
-			`INSERT INTO agent_crdt_registers (
-				table_id, node_id, property_key, agent_id, plan_id, phase,
-				target_properties_json, notice, value_json, lamport, hlc_ts, deleted
+			`INSERT INTO ${REGISTER_TABLE} (
+				table_id, node_id, agent_id, plan_id, phase, target_properties_json,
+				notice, value_json, lamport, hlc_ts, expires_at, deleted
 			 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(table_id, node_id, property_key, agent_id) DO UPDATE SET
-				plan_id = excluded.plan_id,
+			 ON CONFLICT(table_id, node_id, agent_id, plan_id) DO UPDATE SET
 				phase = excluded.phase,
 				target_properties_json = excluded.target_properties_json,
 				notice = excluded.notice,
 				value_json = excluded.value_json,
 				lamport = excluded.lamport,
 				hlc_ts = excluded.hlc_ts,
+				expires_at = excluded.expires_at,
 				deleted = excluded.deleted`,
 			[
 				record.tableId,
 				record.nodeId,
-				record.propertyKey,
 				record.agentId,
 				record.planId,
 				record.phase,
 				JSON.stringify(record.targetProperties),
 				record.notice,
-				record.value ? JSON.stringify(record.value) : null,
+				serializeOptionalObject(record.value),
 				record.lamport,
 				record.hlcTs,
+				record.expiresAt,
 				record.deleted ? 1 : 0,
 			],
 		);
+	}
+
+	/** LWW join of one register into local state; returns whether it was applied. */
+	private joinRegister(incoming: CrdtRegisterRecord): boolean {
+		const existing = this.readRegister(incoming);
+		if (existing && compareCrdtVersions(incoming, existing) <= 0) {
+			return false;
+		}
+		this.writeRegister(incoming);
+		return true;
+	}
+
+	/** Records a new local write for the agent's own `(table, node, agent, plan)` register. */
+	private publishLocalRegister(
+		params: Omit<CrdtRegisterRecord, "lamport" | "deleted"> & {
+			deleted?: boolean;
+		},
+	): CrdtRegisterRecord {
+		const record: CrdtRegisterRecord = {
+			...params,
+			deleted: params.deleted === true,
+			lamport: this.tickClock(),
+		};
+		this.writeRegister(record);
 		return record;
+	}
+
+	private readClaimRow(claimId: string): WorkspaceClaimRow | null {
+		return (
+			this.db
+				.query<WorkspaceClaimRow, [string]>(
+					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
+				)
+				.get(claimId) ?? null
+		);
+	}
+
+	private loadClaimRow(claimId: string): WorkspaceClaimRow {
+		const row = this.readClaimRow(claimId);
+		if (!row) {
+			throw new WorkspaceClaimNotFoundError(claimId);
+		}
+		return row;
+	}
+
+	private requireLiveOwnedClaim(
+		claimId: string,
+		agentId: string,
+		nowMs: number,
+	): WorkspaceClaimRow {
+		const row = this.readClaimRow(claimId);
+		if (!row) {
+			throw new WorkspaceClaimNotFoundError(claimId);
+		}
+		if (row.agent_id !== agentId) {
+			throw new WorkspaceClaimNotOwnedError(
+				claimId,
+				agentId,
+				"held by another agent",
+			);
+		}
+		if (!isActiveClaimStatus(row.status)) {
+			throw new WorkspaceClaimNotOwnedError(
+				claimId,
+				agentId,
+				`claim is ${row.status}`,
+			);
+		}
+		if (isExpired(row.expires_at, nowMs)) {
+			throw new WorkspaceClaimNotOwnedError(claimId, agentId, "lease expired");
+		}
+		return row;
+	}
+
+	/** Releases the whole-node row lock only if this agent still holds it. */
+	private releaseOwnedRowLock(nodeId: string, agentId: string): boolean {
+		try {
+			return this.concurrency.releaseLock({ nodeId, ownerId: agentId })
+				.released;
+		} catch (err) {
+			if (err instanceof RowLockNotOwnedError) {
+				return false;
+			}
+			throw err;
+		}
+	}
+
+	/**
+	 * Marks claims whose lease lapsed as `expired` so their record stops reading as
+	 * active. Awareness registers are not rewritten: they carry their own expiry,
+	 * which keeps every register single-writer.
+	 */
+	private markClaimsExpired(rows: WorkspaceClaimRow[], nowIso: string): void {
+		for (const row of rows) {
+			this.db.run(
+				`UPDATE agent_workspace_claims
+				 SET status = 'expired', updated_at = ?, released_at = ?
+				 WHERE claim_id = ? AND status IN ('claimed', 'updating')`,
+				[nowIso, nowIso, row.claim_id],
+			);
+		}
 	}
 
 	/**
 	 * Non-blocking broadcast announcing that an agent plans to modify a node or
-	 * set of properties based on a work plan. Never blocks other agents.
+	 * set of properties based on a work plan. Never blocks other agents. The intent
+	 * stays visible until `ttlMs` elapses or the plan's claim supersedes it.
 	 */
 	announcePlan(input: AnnouncePlanInput): CrdtRegisterRecord {
 		this.ensureSchema();
@@ -621,21 +1019,13 @@ export class AgentWorkspaceCrdtService {
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const planId = requireNonEmpty(input.planId, "planId");
 		const targetProperties = normalizeProperties(input.properties);
-		const propertyKey =
-			input.propertyKey && input.propertyKey.trim().length > 0
-				? input.propertyKey.trim()
-				: targetProperties.length === 1 &&
-						targetProperties[0] !== WILDCARD_PROPERTY
-					? targetProperties[0]!
-					: DEFAULT_REGISTER_PROPERTY;
-		const { nowIso } = resolveNow(input.nowIso);
+		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_PLAN_TTL_MS);
+		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
-		return this.db.transaction(() => {
-			const lamport = this.tickClock();
-			return this.upsertLocalRegister({
+		return this.db.transaction(() =>
+			this.publishLocalRegister({
 				tableId,
 				nodeId,
-				propertyKey,
 				agentId,
 				planId,
 				phase: "planned",
@@ -643,16 +1033,17 @@ export class AgentWorkspaceCrdtService {
 				notice: input.notice ?? null,
 				value: input.metadata ?? null,
 				hlcTs: nowIso,
-				deleted: false,
-				lamport,
-			});
-		})();
+				expiresAt: new Date(nowMs + ttlMs).toISOString(),
+			}),
+		)();
 	}
 
 	/**
 	 * Acquires an exclusive whole-node (`*`) or property-scoped workspace lease.
 	 * Disjoint property claims on the same node coexist; overlapping claims fail
-	 * closed with `WorkspaceClaimConflictError`.
+	 * closed with `WorkspaceClaimConflictError`. Claiming again under the same plan
+	 * refreshes that plan's single claim on the node and widens it to the union of
+	 * old and new properties.
 	 */
 	claimWorkspace(input: ClaimWorkspaceInput): ClaimWorkspaceResult {
 		this.ensureSchema();
@@ -660,30 +1051,81 @@ export class AgentWorkspaceCrdtService {
 		const nodeId = requireNonEmpty(input.nodeId, "nodeId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const planId = requireNonEmpty(input.planId, "planId");
-		const properties = normalizeProperties(input.properties);
-		const ttlMs = resolveTtlMs(input.ttlMs);
+		const requestedClaimId =
+			input.claimId === undefined
+				? undefined
+				: requireNonEmpty(input.claimId, "claimId");
+		const requestedProperties = normalizeProperties(input.properties);
+		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
-		const isWholeNode = properties.includes(WILDCARD_PROPERTY);
 
 		return this.db.transaction(() => {
-			// Check active property-scoped claims for overlap.
-			const existingRows = this.db
+			const activeRows = this.db
 				.query<WorkspaceClaimRow, [string, string]>(
 					`SELECT * FROM agent_workspace_claims
 					 WHERE table_id = ? AND node_id = ? AND status IN ('claimed', 'updating')`,
 				)
 				.all(tableId, nodeId);
+			this.markClaimsExpired(
+				activeRows.filter((row) => isExpired(row.expires_at, nowMs)),
+				nowIso,
+			);
+			const liveRows = activeRows.filter(
+				(row) => !isExpired(row.expires_at, nowMs),
+			);
+			const samePlanClaim =
+				liveRows.find(
+					(row) => row.agent_id === agentId && row.plan_id === planId,
+				) ?? null;
 
-			for (const row of existingRows) {
-				if (isExpired(row.expires_at, nowMs)) {
+			if (requestedClaimId !== undefined) {
+				const existing = this.readClaimRow(requestedClaimId);
+				if (existing) {
+					if (
+						existing.agent_id !== agentId ||
+						existing.table_id !== tableId ||
+						existing.node_id !== nodeId ||
+						existing.plan_id !== planId
+					) {
+						throw new WorkspaceClaimNotOwnedError(
+							requestedClaimId,
+							agentId,
+							"claimId belongs to a different agent, node, or plan",
+						);
+					}
+					if (samePlanClaim?.claim_id !== requestedClaimId) {
+						throw new WorkspaceClaimNotOwnedError(
+							requestedClaimId,
+							agentId,
+							`claim is ${effectiveClaimStatus(existing, nowMs)} and cannot be reopened`,
+						);
+					}
+				} else if (samePlanClaim) {
+					throw new RangeError(
+						`Plan '${planId}' already holds claim '${samePlanClaim.claim_id}' on '${nodeId}'; reuse that claimId or omit it`,
+					);
+				}
+			}
+
+			const claimId =
+				samePlanClaim?.claim_id ?? requestedClaimId ?? generateClaimId();
+			const properties = samePlanClaim
+				? normalizeProperties([
+						...parseStringArray(samePlanClaim.properties_json),
+						...requestedProperties,
+					])
+				: requestedProperties;
+			const isWholeNode = properties.includes(WILDCARD_PROPERTY);
+
+			for (const row of liveRows) {
+				if (row.claim_id === claimId) {
 					continue;
 				}
-				if (row.agent_id === agentId && row.plan_id === planId) {
-					continue;
-				}
-				const existingProps = parseStringArray(row.properties_json);
-				const overlap = findPropertyOverlap(properties, existingProps);
+				const overlap = findPropertyOverlap(
+					properties,
+					parseStringArray(row.properties_json),
+				);
 				if (overlap.length > 0) {
 					throw new WorkspaceClaimConflictError({
 						nodeId,
@@ -725,13 +1167,9 @@ export class AgentWorkspaceCrdtService {
 					throw err;
 				}
 			} else {
-				const activeRowLocks = this.concurrency.listActiveLocks({
-					tableId,
-					nowIso,
-				});
-				const blockingRowLock = activeRowLocks.find(
-					(lock) => lock.nodeId === nodeId && lock.ownerId !== agentId,
-				);
+				const blockingRowLock = this.concurrency
+					.listActiveLocks({ tableId, nowIso })
+					.find((lock) => lock.nodeId === nodeId && lock.ownerId !== agentId);
 				if (blockingRowLock) {
 					throw new WorkspaceClaimConflictError({
 						nodeId,
@@ -745,29 +1183,43 @@ export class AgentWorkspaceCrdtService {
 				}
 			}
 
-			const lamport = this.tickClock();
-			const claimId =
-				input.claimId && input.claimId.trim().length > 0
-					? input.claimId.trim()
-					: generateClaimId(lamport, agentId);
-			const metadataJson = serializeOptionalObject(input.metadata);
-			const notice = input.notice ?? null;
+			const status: WorkspacePhase =
+				samePlanClaim?.status === "updating" ? "updating" : "claimed";
+			const notice = input.notice ?? samePlanClaim?.notice ?? null;
+			const metadata =
+				input.metadata ?? parseJsonObject(samePlanClaim?.metadata_json ?? null);
+			const register = this.publishLocalRegister({
+				tableId,
+				nodeId,
+				agentId,
+				planId,
+				phase: status,
+				targetProperties: this.inFlightScope(
+					{ tableId, nodeId, agentId, planId },
+					properties,
+					nowMs,
+				),
+				notice,
+				value: { ...(metadata ?? {}), claimId },
+				hlcTs: nowIso,
+				expiresAt,
+			});
 
+			// Ownership was verified above, so the upsert can only refresh this plan's own claim.
 			this.db.run(
 				`INSERT INTO agent_workspace_claims (
 					claim_id, table_id, node_id, agent_id, plan_id, properties_json,
 					status, notice, metadata_json, handoff_summary, resulting_version,
 					lamport, acquired_at, expires_at, updated_at, released_at
-				 ) VALUES (?, ?, ?, ?, ?, ?, 'claimed', ?, ?, NULL, NULL, ?, ?, ?, ?, NULL)
+				 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL)
 				 ON CONFLICT(claim_id) DO UPDATE SET
 					properties_json = excluded.properties_json,
-					status = 'claimed',
+					status = excluded.status,
 					notice = excluded.notice,
 					metadata_json = excluded.metadata_json,
 					lamport = excluded.lamport,
 					expires_at = excluded.expires_at,
-					updated_at = excluded.updated_at,
-					released_at = NULL`,
+					updated_at = excluded.updated_at`,
 				[
 					claimId,
 					tableId,
@@ -775,59 +1227,33 @@ export class AgentWorkspaceCrdtService {
 					agentId,
 					planId,
 					JSON.stringify(properties),
+					status,
 					notice,
-					metadataJson,
-					lamport,
+					serializeOptionalObject(metadata),
+					register.lamport,
 					nowIso,
 					expiresAt,
 					nowIso,
 				],
 			);
 
-			const propKey =
-				properties.length === 1 && properties[0] !== WILDCARD_PROPERTY
-					? properties[0]!
-					: DEFAULT_REGISTER_PROPERTY;
-			this.upsertLocalRegister({
-				tableId,
-				nodeId,
-				propertyKey: propKey,
-				agentId,
-				planId,
-				phase: "claimed",
-				targetProperties: properties,
-				notice,
-				value: input.metadata ?? { claimId, expiresAt },
-				hlcTs: nowIso,
-				deleted: false,
-				lamport,
-			});
-
-			// Gather non-blocking planned intents from other agents on this node.
-			const plannedRows = this.db
+			const overlappingPlans = this.db
 				.query<CrdtRegisterRow, [string, string, string]>(
-					`SELECT * FROM agent_crdt_registers
-					 WHERE table_id = ? AND node_id = ? AND agent_id != ?
-					   AND phase = 'planned' AND deleted = 0
+					`SELECT * FROM ${REGISTER_TABLE}
+					 WHERE table_id = ? AND node_id = ? AND agent_id != ? AND phase = 'planned'
 					 ORDER BY lamport DESC`,
 				)
-				.all(tableId, nodeId, agentId);
-			const overlappingPlans = plannedRows
+				.all(tableId, nodeId, agentId)
 				.map(toRegisterRecord)
 				.filter(
 					(reg) =>
+						isRegisterActive(reg, nowMs) &&
 						findPropertyOverlap(properties, reg.targetProperties).length > 0,
 				);
 
-			const stored = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId)!;
-
 			return {
-				claim: toClaimRecord(stored),
-				lamportClock: lamport,
+				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				lamportClock: register.lamport,
 				rowLockAcquired,
 				overlappingPlans,
 			};
@@ -843,26 +1269,12 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
-		const ttlMs = resolveTtlMs(input.ttlMs);
+		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
 		return this.db.transaction(() => {
-			const row = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId);
-			if (!row) {
-				throw new WorkspaceClaimNotFoundError(claimId);
-			}
-			if (
-				row.agent_id !== agentId ||
-				!isActiveClaimStatus(row.status) ||
-				isExpired(row.expires_at, nowMs)
-			) {
-				throw new WorkspaceClaimNotOwnedError(claimId, agentId);
-			}
+			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const props = parseStringArray(row.properties_json);
 			if (props.includes(WILDCARD_PROPERTY)) {
 				this.concurrency.heartbeatLock({
@@ -872,19 +1284,67 @@ export class AgentWorkspaceCrdtService {
 					nowIso,
 				});
 			}
+			const register = this.publishLocalRegister({
+				...this.currentClaimRegister(row, nowMs),
+				hlcTs: nowIso,
+				expiresAt,
+			});
 			this.db.run(
 				`UPDATE agent_workspace_claims
-				 SET expires_at = ?, updated_at = ?
+				 SET expires_at = ?, updated_at = ?, lamport = ?
 				 WHERE claim_id = ?`,
-				[expiresAt, nowIso, claimId],
+				[expiresAt, nowIso, register.lamport, claimId],
 			);
-			const updated = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId)!;
-			return toClaimRecord(updated);
+			return toClaimRecord(this.loadClaimRow(claimId));
 		})();
+	}
+
+	/**
+	 * Awareness scope of an in-flight plan: the claimed properties plus whatever the
+	 * plan's live register already announced, so a partial claim never hides the
+	 * rest of the declared intent from peers before the plan completes.
+	 */
+	private inFlightScope(
+		key: { tableId: string; nodeId: string; agentId: string; planId: string },
+		claimedProperties: string[],
+		nowMs: number,
+	): string[] {
+		const existing = this.readRegister(key);
+		if (!existing || !isRegisterActive(existing, nowMs)) {
+			return claimedProperties;
+		}
+		return normalizeProperties([
+			...existing.targetProperties,
+			...claimedProperties,
+		]);
+	}
+
+	/** The register content that mirrors an active claim, reused when only its lease moves. */
+	private currentClaimRegister(
+		row: WorkspaceClaimRow,
+		nowMs: number,
+	): Omit<CrdtRegisterRecord, "lamport" | "deleted" | "hlcTs" | "expiresAt"> {
+		const key = {
+			tableId: row.table_id,
+			nodeId: row.node_id,
+			agentId: row.agent_id,
+			planId: row.plan_id,
+		};
+		const existing = this.readRegister(key);
+		return {
+			tableId: row.table_id,
+			nodeId: row.node_id,
+			agentId: row.agent_id,
+			planId: row.plan_id,
+			phase: row.status === "updating" ? "updating" : "claimed",
+			targetProperties: this.inFlightScope(
+				key,
+				parseStringArray(row.properties_json),
+				nowMs,
+			),
+			notice: row.notice,
+			value: existing?.value ?? { claimId: row.claim_id },
+		};
 	}
 
 	/**
@@ -902,31 +1362,27 @@ export class AgentWorkspaceCrdtService {
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const ttlMs =
-			input.ttlMs !== undefined ? resolveTtlMs(input.ttlMs) : undefined;
+			input.ttlMs !== undefined
+				? resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS)
+				: undefined;
 
 		return this.db.transaction(() => {
-			const row = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId);
-			if (!row) {
-				throw new WorkspaceClaimNotFoundError(claimId);
-			}
-			if (
-				row.agent_id !== agentId ||
-				!isActiveClaimStatus(row.status) ||
-				isExpired(row.expires_at, nowMs)
-			) {
-				throw new WorkspaceClaimNotOwnedError(claimId, agentId);
-			}
-
+			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const props = parseStringArray(row.properties_json);
 			const isWholeNode = props.includes(WILDCARD_PROPERTY);
 			const nextExpiresAt =
 				ttlMs !== undefined
 					? new Date(nowMs + ttlMs).toISOString()
 					: row.expires_at;
+			if (ttlMs !== undefined && isWholeNode) {
+				// Keep the row lock lease in step with the claim lease.
+				this.concurrency.heartbeatLock({
+					nodeId: row.node_id,
+					ownerId: agentId,
+					ttlMs,
+					nowIso,
+				});
+			}
 
 			let version: number | null =
 				row.resulting_version === null ? null : Number(row.resulting_version);
@@ -952,16 +1408,36 @@ export class AgentWorkspaceCrdtService {
 				seq = commitRes.seq;
 			}
 
-			const lamport = this.tickClock();
 			const nextNotice = input.notice ?? row.notice;
 			const mergedMetadata = {
 				...(parseJsonObject(row.metadata_json) ?? {}),
 				...(input.metadata ?? {}),
 			};
-			const metadataJson =
-				Object.keys(mergedMetadata).length > 0
-					? JSON.stringify(mergedMetadata)
-					: null;
+			const register = this.publishLocalRegister({
+				tableId: row.table_id,
+				nodeId: row.node_id,
+				agentId,
+				planId: row.plan_id,
+				phase: "updating",
+				targetProperties: this.inFlightScope(
+					{
+						tableId: row.table_id,
+						nodeId: row.node_id,
+						agentId,
+						planId: row.plan_id,
+					},
+					props,
+					nowMs,
+				),
+				notice: nextNotice,
+				value: {
+					...mergedMetadata,
+					claimId,
+					...(version !== null ? { version } : {}),
+				},
+				hlcTs: nowIso,
+				expiresAt: nextExpiresAt,
+			});
 
 			this.db.run(
 				`UPDATE agent_workspace_claims
@@ -975,48 +1451,22 @@ export class AgentWorkspaceCrdtService {
 				 WHERE claim_id = ?`,
 				[
 					nextNotice,
-					metadataJson,
+					Object.keys(mergedMetadata).length > 0
+						? JSON.stringify(mergedMetadata)
+						: null,
 					version,
-					lamport,
+					register.lamport,
 					nextExpiresAt,
 					nowIso,
 					claimId,
 				],
 			);
 
-			const propKey =
-				props.length === 1 && props[0] !== WILDCARD_PROPERTY
-					? props[0]!
-					: DEFAULT_REGISTER_PROPERTY;
-			this.upsertLocalRegister({
-				tableId: row.table_id,
-				nodeId: row.node_id,
-				propertyKey: propKey,
-				agentId,
-				planId: row.plan_id,
-				phase: "updating",
-				targetProperties: props,
-				notice: nextNotice,
-				value: {
-					...mergedMetadata,
-					claimId,
-					...(version !== null ? { version } : {}),
-				},
-				hlcTs: nowIso,
-				deleted: false,
-				lamport,
-			});
-
-			const updated = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId)!;
 			return {
-				claim: toClaimRecord(updated),
+				claim: toClaimRecord(this.loadClaimRow(claimId)),
 				version,
 				seq,
-				lamportClock: lamport,
+				lamportClock: register.lamport,
 			};
 		})();
 	}
@@ -1043,22 +1493,7 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
 		return this.db.transaction(() => {
-			const row = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId);
-			if (!row) {
-				throw new WorkspaceClaimNotFoundError(claimId);
-			}
-			if (
-				row.agent_id !== agentId ||
-				!isActiveClaimStatus(row.status) ||
-				isExpired(row.expires_at, nowMs)
-			) {
-				throw new WorkspaceClaimNotOwnedError(claimId, agentId);
-			}
-
+			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const claimedProps = parseStringArray(row.properties_json);
 			const updatedProps = input.updatedProperties
 				? normalizeProperties(input.updatedProperties)
@@ -1089,7 +1524,6 @@ export class AgentWorkspaceCrdtService {
 				seq = commitRes.seq;
 			}
 
-			const lamport = this.tickClock();
 			const notice = input.notice ?? handoffSummary;
 			const mergedMetadata = {
 				...(parseJsonObject(row.metadata_json) ?? {}),
@@ -1098,6 +1532,18 @@ export class AgentWorkspaceCrdtService {
 				updatedProperties: updatedProps,
 				...(version !== null ? { resultingVersion: version } : {}),
 			};
+			const register = this.publishLocalRegister({
+				tableId: row.table_id,
+				nodeId: row.node_id,
+				agentId,
+				planId: row.plan_id,
+				phase: "completed",
+				targetProperties: updatedProps,
+				notice,
+				value: { ...mergedMetadata, claimId },
+				hlcTs: nowIso,
+				expiresAt: null,
+			});
 
 			this.db.run(
 				`UPDATE agent_workspace_claims
@@ -1115,58 +1561,31 @@ export class AgentWorkspaceCrdtService {
 					JSON.stringify(mergedMetadata),
 					handoffSummary,
 					version,
-					lamport,
+					register.lamport,
 					nowIso,
 					nowIso,
 					claimId,
 				],
 			);
 
-			const propKey =
-				claimedProps.length === 1 && claimedProps[0] !== WILDCARD_PROPERTY
-					? claimedProps[0]!
-					: DEFAULT_REGISTER_PROPERTY;
-			this.upsertLocalRegister({
-				tableId: row.table_id,
-				nodeId: row.node_id,
-				propertyKey: propKey,
-				agentId,
-				planId: row.plan_id,
-				phase: "completed",
-				targetProperties: updatedProps,
-				notice,
-				value: mergedMetadata,
-				hlcTs: nowIso,
-				deleted: false,
-				lamport,
-			});
+			const rowLockReleased = isWholeNode
+				? this.releaseOwnedRowLock(row.node_id, agentId)
+				: false;
 
-			let rowLockReleased = false;
-			if (isWholeNode) {
-				rowLockReleased = this.concurrency.releaseLock({
-					nodeId: row.node_id,
-					ownerId: agentId,
-				}).released;
-			}
-
-			const updated = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId)!;
 			return {
-				claim: toClaimRecord(updated),
+				claim: toClaimRecord(this.loadClaimRow(claimId)),
 				version,
 				seq,
-				lamportClock: lamport,
+				lamportClock: register.lamport,
 				rowLockReleased,
 			};
 		})();
 	}
 
 	/**
-	 * Aborts an active claim, releases locks, and records an abort tombstone/notice
-	 * in the CRDT map so peer agents see that the planned change was cancelled.
+	 * Aborts the caller's claim (active or lapsed but not yet finished), releases
+	 * any row lock it still holds, and records an abort tombstone in the CRDT map
+	 * so peer agents see that the planned change was cancelled.
 	 */
 	abortWorkspace(input: AbortWorkspaceInput): {
 		claim: WorkspaceClaimRecord;
@@ -1179,20 +1598,39 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso } = resolveNow(input.nowIso);
 
 		return this.db.transaction(() => {
-			const row = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId);
+			const row = this.readClaimRow(claimId);
 			if (!row) {
 				throw new WorkspaceClaimNotFoundError(claimId);
 			}
-			if (row.agent_id !== agentId || !isActiveClaimStatus(row.status)) {
-				throw new WorkspaceClaimNotOwnedError(claimId, agentId);
+			if (row.agent_id !== agentId) {
+				throw new WorkspaceClaimNotOwnedError(
+					claimId,
+					agentId,
+					"held by another agent",
+				);
+			}
+			if (!isActiveClaimStatus(row.status) && row.status !== "expired") {
+				throw new WorkspaceClaimNotOwnedError(
+					claimId,
+					agentId,
+					`claim is ${row.status}`,
+				);
 			}
 			const props = parseStringArray(row.properties_json);
-			const lamport = this.tickClock();
 			const notice = input.reason ?? "Workspace claim aborted";
+			const register = this.publishLocalRegister({
+				tableId: row.table_id,
+				nodeId: row.node_id,
+				agentId,
+				planId: row.plan_id,
+				phase: "aborted",
+				targetProperties: props,
+				notice,
+				value: { claimId, reason: notice },
+				hlcTs: nowIso,
+				expiresAt: null,
+				deleted: true,
+			});
 			this.db.run(
 				`UPDATE agent_workspace_claims
 				 SET status = 'aborted',
@@ -1202,44 +1640,16 @@ export class AgentWorkspaceCrdtService {
 					 updated_at = ?,
 					 released_at = ?
 				 WHERE claim_id = ?`,
-				[notice, notice, lamport, nowIso, nowIso, claimId],
+				[notice, notice, register.lamport, nowIso, nowIso, claimId],
 			);
 
-			const propKey =
-				props.length === 1 && props[0] !== WILDCARD_PROPERTY
-					? props[0]!
-					: DEFAULT_REGISTER_PROPERTY;
-			this.upsertLocalRegister({
-				tableId: row.table_id,
-				nodeId: row.node_id,
-				propertyKey: propKey,
-				agentId,
-				planId: row.plan_id,
-				phase: "aborted",
-				targetProperties: props,
-				notice,
-				value: { claimId, reason: notice },
-				hlcTs: nowIso,
-				deleted: true,
-				lamport,
-			});
+			const rowLockReleased = props.includes(WILDCARD_PROPERTY)
+				? this.releaseOwnedRowLock(row.node_id, agentId)
+				: false;
 
-			let rowLockReleased = false;
-			if (props.includes(WILDCARD_PROPERTY)) {
-				rowLockReleased = this.concurrency.releaseLock({
-					nodeId: row.node_id,
-					ownerId: agentId,
-				}).released;
-			}
-
-			const updated = this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId)!;
 			return {
-				claim: toClaimRecord(updated),
-				lamportClock: lamport,
+				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				lamportClock: register.lamport,
 				rowLockReleased,
 			};
 		})();
@@ -1289,16 +1699,16 @@ export class AgentWorkspaceCrdtService {
 		return rows
 			.filter(
 				(row) =>
-					options.includeReleased === true ||
-					!isExpired(row.expires_at, nowMs),
+					options.includeReleased === true || !isExpired(row.expires_at, nowMs),
 			)
-			.map(toClaimRecord);
+			.map((row) => toClaimRecord(row, nowMs));
 	}
 
 	/**
 	 * Returns the consolidated agent-facing context brief for a table, node, or
-	 * specific property: active occupancy claims, non-blocking planned intents,
-	 * durable post-update handoffs, merged CRDT registers, and multi-agent conflicts.
+	 * specific property: live occupancy claims, live planned intents, finished or
+	 * lapsed claims as handoffs, all merged CRDT registers, and overlap conflicts
+	 * among live registers of different agents.
 	 */
 	inspectContext(options: {
 		tableId: string;
@@ -1320,219 +1730,196 @@ export class AgentWorkspaceCrdtService {
 					);
 		const { nowIso, nowMs } = resolveNow(options.nowIso);
 
-		const claimConds = ["table_id = ?"];
-		const claimParams: Array<string | number> = [tableId];
+		const conds = ["table_id = ?"];
+		const params: Array<string | number> = [tableId];
 		if (nodeId) {
-			claimConds.push("node_id = ?");
-			claimParams.push(nodeId);
+			conds.push("node_id = ?");
+			params.push(nodeId);
 		}
-		const allClaimRows = this.db
-			.query<WorkspaceClaimRow, Array<string | number>>(
-				`SELECT * FROM agent_workspace_claims
-				 WHERE ${claimConds.join(" AND ")}
-				 ORDER BY lamport DESC, updated_at DESC`,
-			)
-			.all(...claimParams);
+		const where = conds.join(" AND ");
 
 		const matchesProp = (props: string[]): boolean =>
 			property === null || findPropertyOverlap(props, [property]).length > 0;
 
-		const activeClaims = allClaimRows
-			.filter(
-				(row) =>
-					isActiveClaimStatus(row.status) && !isExpired(row.expires_at, nowMs),
+		const claims = this.db
+			.query<WorkspaceClaimRow, Array<string | number>>(
+				`SELECT * FROM agent_workspace_claims
+				 WHERE ${where}
+				 ORDER BY lamport DESC, updated_at DESC`,
 			)
-			.map(toClaimRecord)
+			.all(...params)
+			.map((row) => toClaimRecord(row, nowMs))
 			.filter((claim) => matchesProp(claim.properties));
 
-		const recentHandoffs = allClaimRows
-			.filter((row) => row.status === "completed" || row.status === "aborted")
-			.map(toClaimRecord)
-			.filter((claim) => matchesProp(claim.properties))
+		const activeClaims = claims.filter((claim) =>
+			isActiveClaimStatus(claim.status),
+		);
+		const recentHandoffs = claims
+			.filter((claim) => !isActiveClaimStatus(claim.status))
 			.slice(0, handoffLimit);
 
-		const regConds = ["table_id = ?"];
-		const regParams: Array<string | number> = [tableId];
-		if (nodeId) {
-			regConds.push("node_id = ?");
-			regParams.push(nodeId);
-		}
-		const regRows = this.db
+		const mergedRegisters = this.db
 			.query<CrdtRegisterRow, Array<string | number>>(
-				`SELECT * FROM agent_crdt_registers
-				 WHERE ${regConds.join(" AND ")}
+				`SELECT * FROM ${REGISTER_TABLE}
+				 WHERE ${where}
 				 ORDER BY lamport DESC, hlc_ts DESC, agent_id DESC`,
 			)
-			.all(...regParams);
-
-		const mergedRegisters = regRows
+			.all(...params)
 			.map(toRegisterRecord)
 			.filter((reg) => matchesProp(reg.targetProperties));
 
-		const plannedIntents = mergedRegisters.filter(
-			(reg) => !reg.deleted && reg.phase === "planned",
+		const liveRegisters = mergedRegisters.filter((reg) =>
+			isRegisterActive(reg, nowMs),
 		);
-
-		// Surface concurrent active awareness entries from 2+ distinct agents on the same (node, propertyKey).
-		const activeByKey = new Map<string, CrdtRegisterRecord[]>();
-		for (const reg of mergedRegisters) {
-			if (
-				reg.deleted ||
-				reg.phase === "completed" ||
-				reg.phase === "aborted"
-			) {
-				continue;
-			}
-			const key = `${reg.tableId}\0${reg.nodeId}\0${reg.propertyKey}`;
-			const bucket = activeByKey.get(key);
-			if (bucket) {
-				bucket.push(reg);
-			} else {
-				activeByKey.set(key, [reg]);
-			}
-		}
-
-		const conflicts: CrdtPropertyConflict[] = [];
-		for (const bucket of activeByKey.values()) {
-			const distinctAgents = new Set(bucket.map((r) => r.agentId));
-			if (distinctAgents.size < 2) {
-				continue;
-			}
-			const sample = bucket[0]!;
-			conflicts.push({
-				tableId: sample.tableId,
-				nodeId: sample.nodeId,
-				propertyKey: sample.propertyKey,
-				agents: bucket.map((r) => ({
-					agentId: r.agentId,
-					planId: r.planId,
-					phase: r.phase,
-					lamport: r.lamport,
-					hlcTs: r.hlcTs,
-					notice: r.notice,
-				})),
-			});
-		}
 
 		return {
 			tableId,
 			nodeId,
 			property,
-			lamportClock: this.getLamportClock(),
+			lamportClock: this.readClock(),
 			generatedAt: nowIso,
 			activeClaims,
-			plannedIntents,
+			plannedIntents: liveRegisters.filter((reg) => reg.phase === "planned"),
 			recentHandoffs,
 			mergedRegisters,
-			conflicts,
+			conflicts: detectPropertyConflicts(liveRegisters),
 		};
 	}
 
 	/** Exports the state-based CRDT LWW-Element-Map snapshot for replica sync. */
 	exportCrdtSnapshot(options: { tableId?: string } = {}): CrdtSnapshot {
 		this.ensureSchema();
+		const order =
+			"ORDER BY table_id ASC, node_id ASC, agent_id ASC, plan_id ASC";
 		const rows = options.tableId
 			? this.db
 					.query<CrdtRegisterRow, [string]>(
-						`SELECT * FROM agent_crdt_registers
-						 WHERE table_id = ?
-						 ORDER BY table_id ASC, node_id ASC, property_key ASC, agent_id ASC`,
+						`SELECT * FROM ${REGISTER_TABLE} WHERE table_id = ? ${order}`,
 					)
 					.all(options.tableId)
 			: this.db
 					.query<CrdtRegisterRow, []>(
-						`SELECT * FROM agent_crdt_registers
-						 ORDER BY table_id ASC, node_id ASC, property_key ASC, agent_id ASC`,
+						`SELECT * FROM ${REGISTER_TABLE} ${order}`,
 					)
 					.all();
 		return {
-			schemaVersion: "bgdb-workspace-crdt/v1",
-			lamportClock: this.getLamportClock(),
+			schemaVersion: CRDT_SNAPSHOT_SCHEMA_VERSION,
+			lamportClock: this.readClock(),
 			exportedAt: new Date().toISOString(),
 			registers: rows.map(toRegisterRecord),
 		};
 	}
 
 	/**
-	 * Merges a remote CRDT snapshot using LWW semilattice join (`compareCrdtVersions`).
-	 * Commutative, associative, and idempotent across any delivery order.
+	 * Merges a remote CRDT snapshot using the LWW semilattice join
+	 * (`compareCrdtVersions`): commutative, associative, and idempotent across any
+	 * delivery order. The snapshot is untrusted input: every register is validated
+	 * and Lamport values may not run more than `maxMergeLamportSkew` ahead of the
+	 * local clock. Any invalid register rejects the whole snapshot.
 	 */
-	mergeCrdtSnapshot(snapshot: CrdtSnapshot): CrdtMergeResult {
+	mergeCrdtSnapshot(snapshot: unknown): CrdtMergeResult {
 		this.ensureSchema();
 		if (
-			!snapshot ||
-			snapshot.schemaVersion !== "bgdb-workspace-crdt/v1" ||
+			!isPlainObject(snapshot) ||
+			snapshot.schemaVersion !== CRDT_SNAPSHOT_SCHEMA_VERSION ||
 			!Array.isArray(snapshot.registers)
 		) {
 			throw new RangeError(
-				"Invalid CRDT snapshot: expected schemaVersion 'bgdb-workspace-crdt/v1' and registers array",
+				`Invalid CRDT snapshot: expected schemaVersion '${CRDT_SNAPSHOT_SCHEMA_VERSION}' and a registers array`,
 			);
 		}
+		const registersRaw: unknown[] = snapshot.registers;
 
 		return this.db.transaction(() => {
+			const bound = Math.min(
+				MAX_LAMPORT,
+				this.readClock() + this.maxMergeLamportSkew,
+			);
+			const registers = registersRaw.map((raw, index) =>
+				parseIncomingRegister(raw, index, bound),
+			);
 			let applied = 0;
-			let skippedOlderOrEqual = 0;
-			let maxLamport = snapshot.lamportClock ?? 0;
-
-			for (const incoming of snapshot.registers) {
-				const tableId = requireNonEmpty(incoming.tableId, "register.tableId");
-				const nodeId = requireNonEmpty(incoming.nodeId, "register.nodeId");
-				const propertyKey = requireNonEmpty(
-					incoming.propertyKey,
-					"register.propertyKey",
-				);
-				const agentId = requireNonEmpty(incoming.agentId, "register.agentId");
-				if (
-					typeof incoming.lamport !== "number" ||
-					!Number.isInteger(incoming.lamport) ||
-					incoming.lamport < 0
-				) {
-					throw new RangeError(
-						"register.lamport must be a non-negative integer",
-					);
+			let maxLamport = 0;
+			for (const incoming of registers) {
+				maxLamport = Math.max(maxLamport, incoming.lamport);
+				if (this.joinRegister(incoming)) {
+					applied += 1;
 				}
-				if (incoming.lamport > maxLamport) {
-					maxLamport = incoming.lamport;
-				}
-				const existingRow = this.db
-					.query<CrdtRegisterRow, [string, string, string, string]>(
-						`SELECT * FROM agent_crdt_registers
-						 WHERE table_id = ? AND node_id = ? AND property_key = ? AND agent_id = ?`,
-					)
-					.get(tableId, nodeId, propertyKey, agentId);
-
-				if (existingRow) {
-					const existing = toRegisterRecord(existingRow);
-					if (compareCrdtVersions(incoming, existing) <= 0) {
-						skippedOlderOrEqual += 1;
-						continue;
-					}
-				}
-
-				this.upsertLocalRegister({
-					tableId,
-					nodeId,
-					propertyKey,
-					agentId,
-					planId: incoming.planId ?? null,
-					phase: incoming.phase,
-					targetProperties: normalizeProperties(incoming.targetProperties),
-					notice: incoming.notice ?? null,
-					value: incoming.value ?? null,
-					hlcTs: incoming.hlcTs,
-					deleted: incoming.deleted === true,
-					lamport: incoming.lamport,
-				});
-				applied += 1;
 			}
-
-			const lamportClock = this.advanceClockTo(maxLamport);
 			return {
-				received: snapshot.registers.length,
+				received: registers.length,
 				applied,
-				skippedOlderOrEqual,
-				lamportClock,
+				skippedOlderOrEqual: registers.length - applied,
+				lamportClock: this.advanceClockTo(maxLamport),
 			};
 		})();
 	}
+}
+
+/**
+ * Finds properties targeted by live registers of two or more distinct agents on
+ * the same node. A whole-node (`*`) register contends for every property on its
+ * node; two whole-node registers contend on `*`.
+ */
+function detectPropertyConflicts(
+	liveRegisters: CrdtRegisterRecord[],
+): CrdtPropertyConflict[] {
+	const byNode = new Map<string, CrdtRegisterRecord[]>();
+	for (const reg of liveRegisters) {
+		const key = `${reg.tableId}\0${reg.nodeId}`;
+		const bucket = byNode.get(key);
+		if (bucket) {
+			bucket.push(reg);
+		} else {
+			byNode.set(key, [reg]);
+		}
+	}
+
+	const conflicts: CrdtPropertyConflict[] = [];
+	for (const regs of byNode.values()) {
+		const wildcard = regs.filter((r) =>
+			r.targetProperties.includes(WILDCARD_PROPERTY),
+		);
+		const contenders = new Map<string, CrdtRegisterRecord[]>();
+		contenders.set(WILDCARD_PROPERTY, [...wildcard]);
+		for (const reg of regs) {
+			if (reg.targetProperties.includes(WILDCARD_PROPERTY)) {
+				continue;
+			}
+			for (const prop of reg.targetProperties) {
+				const bucket = contenders.get(prop) ?? [...wildcard];
+				bucket.push(reg);
+				contenders.set(prop, bucket);
+			}
+		}
+		const sorted = Array.from(contenders.entries()).sort(([a], [b]) =>
+			a < b ? -1 : a > b ? 1 : 0,
+		);
+		for (const [prop, bucket] of sorted) {
+			if (new Set(bucket.map((r) => r.agentId)).size < 2) {
+				continue;
+			}
+			const [sample] = bucket;
+			if (!sample) {
+				continue;
+			}
+			conflicts.push({
+				tableId: sample.tableId,
+				nodeId: sample.nodeId,
+				propertyKey: prop,
+				agents: bucket
+					.slice()
+					.sort((a, b) => b.lamport - a.lamport)
+					.map((r) => ({
+						agentId: r.agentId,
+						planId: r.planId,
+						phase: r.phase,
+						lamport: r.lamport,
+						hlcTs: r.hlcTs,
+						notice: r.notice,
+					})),
+			});
+		}
+	}
+	return conflicts;
 }

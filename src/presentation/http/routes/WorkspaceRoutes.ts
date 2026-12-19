@@ -1,11 +1,14 @@
 import {
 	AgentWorkspaceCrdtService,
-	type CrdtSnapshot,
 	WorkspaceClaimConflictError,
 	WorkspaceClaimNotFoundError,
 	WorkspaceClaimNotOwnedError,
 } from "@/application/services/AgentWorkspaceCrdtService.js";
-import { ConcurrencyConflictError } from "@/application/services/RowConcurrencyService.js";
+import {
+	ConcurrencyConflictError,
+	RowLockConflictError,
+	RowLockNotOwnedError,
+} from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -78,6 +81,32 @@ function errorResponse(error: unknown): Response {
 					expectedVersion: error.expectedVersion,
 					currentVersion: error.currentVersion,
 				},
+			},
+			409,
+		);
+	}
+	if (error instanceof RowLockConflictError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: {
+					nodeId: error.nodeId,
+					holderOwnerId: error.holderOwnerId,
+					expiresAt: error.expiresAt,
+				},
+			},
+			409,
+		);
+	}
+	if (error instanceof RowLockNotOwnedError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: { nodeId: error.nodeId, ownerId: error.ownerId },
 			},
 			409,
 		);
@@ -247,12 +276,12 @@ export async function handleWorkspaceRoute(
 				);
 			}
 			const properties = readOptionalStringArray(body, "properties");
-			const propertyKey = readOptionalString(body, "propertyKey");
+			const ttlMs = readOptionalNumber(body, "ttlMs");
 			const notice = readOptionalString(body, "notice");
 			const metadata = readOptionalObject(body, "metadata");
-			if (!properties.ok || !propertyKey.ok || !notice.ok || !metadata.ok) {
+			if (!properties.ok || !ttlMs.ok || !notice.ok || !metadata.ok) {
 				return validationError(
-					"Invalid types for properties, propertyKey, notice, or metadata.",
+					"Invalid types for properties, ttlMs, notice, or metadata.",
 				);
 			}
 			const record = service.announcePlan({
@@ -261,7 +290,7 @@ export async function handleWorkspaceRoute(
 				agentId,
 				planId,
 				properties: properties.value,
-				propertyKey: propertyKey.value,
+				ttlMs: ttlMs.value,
 				notice: notice.value,
 				metadata: metadata.value,
 			});
@@ -457,7 +486,7 @@ export async function handleWorkspaceRoute(
 			if (!body) {
 				return validationError("Request body must be valid JSON object.");
 			}
-			const result = service.mergeCrdtSnapshot(body as unknown as CrdtSnapshot);
+			const result = service.mergeCrdtSnapshot(body);
 			return jsonResponse({ success: true, data: result });
 		}
 
