@@ -80,6 +80,18 @@ node dist/index.js
 | `JSONL_AUTO_SAVE_ON_WRITE` | `false` | 쓰기 직후 전체 JSONL 자동 내보내기 여부 (SQLite 자체 내구성이 있으므로 기본 비활성) |
 | `DB_TEMP_STORE` | `MEMORY` | SQLite `PRAGMA temp_store` 설정 (`MEMORY` / `FILE` / `DEFAULT`) |
 | `DB_MMAP_SIZE_BYTES` | `67108864` (64 MiB) | 디스크 SQLite 파일용 `PRAGMA mmap_size` 바이트 크기 |
+| `BUN_GRAPH_DB_OCCUPANCY_MODE` | `advisory` | 점유 정책의 서버 하한(`advisory` / `enforce`). 아래 "점유 정책" 참조 |
+
+### 점유 정책 (`/api/concurrency`, `/api/workspace`)
+
+쓰기는 자신이 건드리는 속성 범위(`properties`, 생략 시 노드 전체 `*`)를 선언하고, 다른 주체가 그 범위에 가진 살아 있는 점유(워크스페이스 속성 claim, 다른 소유자의 행 락)는 위반(`violations`)으로 보고된다.
+
+- `advisory`(기본): 쓰기는 진행되고 응답의 `occupancy.violations`에 경고로 표시된다.
+- `enforce`: 위반이 있으면 쓰기를 거부하고 `409 OCCUPANCY_VIOLATION`(`details`에 보고서)을 반환한다.
+- 요청 본문의 `occupancy`는 그 호출만 `enforce`로 강화할 수 있고, 서버가 `enforce`이면 `advisory`로 완화할 수 없다.
+- `dryRun: true`(`POST /api/concurrency/claim`, `POST /api/concurrency/commit`)는 실제 호출과 같은 결과(성공 또는 같은 409)를 내되 아무것도 저장하지 않는다. `POST /api/concurrency/occupancy`는 위반 여부와 `allowed`만 조회하는 사전 점검이다.
+- 다른 소유자가 살아 있는 행 락을 가진 노드에 대한 `claim`은 모드와 관계없이 항상 `409 ROW_LOCK_CONFLICT`다.
+- 속성 범위를 준 커밋의 `expectedVersion`은 그 속성(또는 노드 전체 쓰기)이 해당 버전 이후 바뀌었을 때만 충돌한다. 따라서 서로 겹치지 않는 속성 claim은 같은 기준 버전에서 각각 커밋할 수 있다.
 
 ---
 
