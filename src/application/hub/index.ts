@@ -6,3 +6,4 @@
 export * from "./PathNormalization.js";
 export * from "./IgnoreMatcher.js";
 export * from "./PathIndexService.js";
+export * from "./PathOccupancyService.js";

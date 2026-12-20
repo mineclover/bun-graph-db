@@ -10,13 +10,14 @@ import type {
 } from "graphql";
 import { createYoga } from "graphql-yoga";
 import type { PathIndexService } from "@/application/hub/PathIndexService.js";
+import type { PathOccupancyService } from "@/application/hub/PathOccupancyService.js";
 import type { SpaceMirror } from "@/application/hub/SpaceMirror.js";
 import type { ILogger } from "@/application/ports/ILogger.js";
 import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
-import { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
+import type { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
 import type { NodeWriteContext } from "@/application/services/NodeWriteOccupancyGuard.js";
 import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import type { WorkspaceEventBus } from "@/application/services/WorkspaceEvents.js";
@@ -76,6 +77,15 @@ const MCP_BACKUP_TOOLS = new Set([
 	"restoreDatabase",
 	"exportJsonl",
 	"importJsonl",
+]);
+
+const HUB_MUTATING_POST_PATHS = new Set([
+	"/api/hub/spaces",
+	"/api/hub/plan",
+	"/api/hub/claim",
+	"/api/hub/heartbeat",
+	"/api/hub/complete",
+	"/api/hub/abort",
 ]);
 
 async function inspectMutatingMcpToolCall(
@@ -324,9 +334,8 @@ export async function startStandaloneServer(
 		CommonTokens.WORKSPACE_EVENT_BUS,
 	);
 	rowConcurrencyService.ensureSchema();
-	const agentWorkspaceCrdtService = new AgentWorkspaceCrdtService(
-		dbConnection,
-		rowConcurrencyService,
+	const agentWorkspaceCrdtService = await container.resolve<AgentWorkspaceCrdtService>(
+		CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
 	);
 	agentWorkspaceCrdtService.ensureSchema();
 	const workspaceBoard = new WorkspaceBoardService(
@@ -337,6 +346,9 @@ export async function startStandaloneServer(
 	);
 	const pathIndexService = await container.resolve<PathIndexService>(
 		CommonTokens.PATH_INDEX_SERVICE,
+	);
+	const pathOccupancyService = await container.resolve<PathOccupancyService>(
+		CommonTokens.PATH_OCCUPANCY_SERVICE,
 	);
 	const spaceMirror = await container.resolve<SpaceMirror>(
 		CommonTokens.SPACE_MIRROR_SERVICE,
@@ -688,12 +700,13 @@ export async function startStandaloneServer(
 				pathIndex: pathIndexService,
 				mirror: spaceMirror,
 				events: workspaceEvents,
+				occupancy: pathOccupancyService,
 			});
 			if (hubResponse) {
 				if (
 					hubResponse.ok &&
 					request.method.toUpperCase() === "POST" &&
-					pathname === "/api/hub/spaces"
+					HUB_MUTATING_POST_PATHS.has(pathname)
 				) {
 					autoPersistence.markDirty();
 				}

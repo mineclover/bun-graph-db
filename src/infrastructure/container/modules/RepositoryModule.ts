@@ -1,6 +1,10 @@
 // Import only non-problematic repositories at top level
-import { WorkspaceClaimOccupancyInspector } from '@/application/services/AgentWorkspaceCrdtService.js'
+import {
+  AgentWorkspaceCrdtService,
+  WorkspaceClaimOccupancyInspector,
+} from '@/application/services/AgentWorkspaceCrdtService.js'
 import { PathIndexService } from '@/application/hub/PathIndexService.js'
+import { PathOccupancyService } from '@/application/hub/PathOccupancyService.js'
 import {
   type NodeWriteContextSource,
   NodeWriteOccupancyGuard,
@@ -234,5 +238,36 @@ function registerOccupancyServices(container: DIContainer): void {
       })
     },
     [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.WORKSPACE_EVENT_BUS],
+  )
+
+  container.registerSingleton(
+    CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const concurrency = (await c.resolve(CommonTokens.ROW_CONCURRENCY_SERVICE)) as RowConcurrencyService
+      return new AgentWorkspaceCrdtService(connection, concurrency)
+    },
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE],
+  )
+
+  container.registerSingleton(
+    CommonTokens.PATH_OCCUPANCY_SERVICE,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const workspace = (await c.resolve(
+        CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+      )) as AgentWorkspaceCrdtService
+      const concurrency = (await c.resolve(CommonTokens.ROW_CONCURRENCY_SERVICE)) as RowConcurrencyService
+      const pathIndex = (await c.resolve(CommonTokens.PATH_INDEX_SERVICE)) as PathIndexService
+      const events = (await c.resolve(CommonTokens.WORKSPACE_EVENT_BUS)) as WorkspaceEventBus
+      return new PathOccupancyService(connection, workspace, concurrency, pathIndex, { events })
+    },
+    [
+      DatabaseTokens.DATABASE_CONNECTION,
+      CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+      CommonTokens.ROW_CONCURRENCY_SERVICE,
+      CommonTokens.PATH_INDEX_SERVICE,
+      CommonTokens.WORKSPACE_EVENT_BUS,
+    ],
   )
 }

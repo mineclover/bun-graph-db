@@ -20,10 +20,12 @@ export const CommonTokens = {
   NODE_WRITE_CONTEXT: Symbol.for('NodeWriteContext'),
   NODE_WRITE_OCCUPANCY_GUARD: Symbol.for('NodeWriteOccupancyGuard'),
   WORKSPACE_EVENT_BUS: Symbol.for('WorkspaceEventBus'),
+  AGENT_WORKSPACE_CRDT_SERVICE: Symbol.for('AgentWorkspaceCrdtService'),
 
   // Agent hub path index and filesystem mirror
   PATH_INDEX_SERVICE: Symbol.for('PathIndexService'),
   SPACE_MIRROR_SERVICE: Symbol.for('SpaceMirrorService'),
+  PATH_OCCUPANCY_SERVICE: Symbol.for('PathOccupancyService'),
 
   // Domain services
   EMBEDDING_PROVIDER: Symbol.for('EmbeddingProvider'),

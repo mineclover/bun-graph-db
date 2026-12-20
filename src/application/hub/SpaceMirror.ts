@@ -16,7 +16,7 @@ import {
 	statSync,
 	watch,
 } from "node:fs";
-import { dirname, join, sep } from "node:path";
+import { dirname, join, relative as relativePath, sep } from "node:path";
 import { IgnoreMatcher } from "./IgnoreMatcher.js";
 import {
 	HubValidationError,
@@ -480,6 +480,78 @@ export class SpaceMirror {
 				? this.pathIndex.requireSpace(spaceKeyOrSpace)
 				: spaceKeyOrSpace;
 		return resolveContainedPath(space.rootPath, rawPath ?? "");
+	}
+
+	/**
+	 * Finds the longest registered space root containing an absolute path,
+	 * converts it to a space-relative path, and verifies that real paths and
+	 * symlink components stay inside that root.
+	 */
+	resolveSpaceForValidatedPath(
+		absPath: string,
+	): { space: HubSpaceRecord; path: string } | null {
+		if (typeof absPath !== "string" || absPath.trim().length === 0) {
+			throw new HubValidationError("absPath must be a non-empty string");
+		}
+		if (absPath.includes("\0")) {
+			throw new HubValidationError("absPath must not contain null bytes");
+		}
+		if (!isAbsolutePathString(absPath)) {
+			throw new HubValidationError("absPath must be an absolute path");
+		}
+		let space = this.pathIndex.resolveSpaceForPath(absPath);
+		let relative = space
+			? this.pathIndex.resolveRelativePath(space, absPath)
+			: null;
+		if (!space || relative === null) {
+			const fallback = this.resolveViaExistingAncestor(absPath);
+			if (fallback) {
+				space = fallback.space;
+				relative = fallback.path;
+			}
+		}
+		if (!space || relative === null) {
+			return null;
+		}
+		resolveContainedPath(space.rootPath, relative);
+		return { space, path: normalizeRelativePath(relative) };
+	}
+
+	/**
+	 * Fallback for roots spelled differently from the incoming path (for
+	 * example an OS symlink such as `/var` versus `/private/var`): canonicalize
+	 * the nearest existing ancestor and match the reconstructed path.
+	 */
+	private resolveViaExistingAncestor(
+		absPath: string,
+	): { space: HubSpaceRecord; path: string } | null {
+		let current = absPath;
+		for (;;) {
+			let real: string | null = null;
+			try {
+				real = realpathSync(current);
+			} catch {
+				real = null;
+			}
+			if (real !== null) {
+				const remainder = relativePath(current, absPath);
+				const candidate =
+					remainder.length === 0 ? real : join(real, remainder);
+				const space = this.pathIndex.resolveSpaceForPath(candidate);
+				if (space) {
+					const relative = this.pathIndex.resolveRelativePath(space, candidate);
+					if (relative !== null) {
+						return { space, path: relative };
+					}
+				}
+				return null;
+			}
+			const parent = dirname(current);
+			if (parent === current) {
+				return null;
+			}
+			current = parent;
+		}
 	}
 
 	private runScan(space: HubSpaceRecord): HubScanSummary {

@@ -1390,7 +1390,9 @@ function classifyApiAccess(
 		if (relationId) relationIds.add(relationId);
 	}
 
-	const safeMethod = isRestReadOnlyOperation(method, pathname);
+	const safeMethod =
+		isRestReadOnlyOperation(method, pathname) ||
+		(upper === "POST" && pathname === "/api/hub/check");
 	const requestedTableIds = uniqueStrings([...tableIds]);
 	const requestedNodeIds = uniqueStrings([...nodeIds]);
 	const requestedRelationIds = uniqueStrings([...relationIds]);
