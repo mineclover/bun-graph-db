@@ -1,5 +1,6 @@
 // Import only non-problematic repositories at top level
 import { WorkspaceClaimOccupancyInspector } from '@/application/services/AgentWorkspaceCrdtService.js'
+import { PathIndexService } from '@/application/hub/PathIndexService.js'
 import {
   type NodeWriteContextSource,
   NodeWriteOccupancyGuard,
@@ -219,5 +220,19 @@ function registerOccupancyServices(container: DIContainer): void {
       return new NodeWriteOccupancyGuard(connection, concurrency, contexts, concurrency.getEventSink())
     },
     [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE, CommonTokens.NODE_WRITE_CONTEXT],
+  )
+
+  container.registerSingleton(
+    CommonTokens.PATH_INDEX_SERVICE,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const events = (await c.resolve(CommonTokens.WORKSPACE_EVENT_BUS)) as WorkspaceEventBus
+      const rawMode = typeof process !== 'undefined' ? process.env.BUN_GRAPH_DB_OCCUPANCY_MODE : undefined
+      return new PathIndexService(connection, {
+        occupancyMode: parseOccupancyMode(rawMode, 'BUN_GRAPH_DB_OCCUPANCY_MODE'),
+        events,
+      })
+    },
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.WORKSPACE_EVENT_BUS],
   )
 }

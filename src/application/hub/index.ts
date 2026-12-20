@@ -1,0 +1,8 @@
+/**
+ * Portable agent hub exports. The Node-only filesystem mirror is intentionally
+ * excluded so embedded and worker bundles can import this entry.
+ */
+
+export * from "./PathNormalization.js";
+export * from "./IgnoreMatcher.js";
+export * from "./PathIndexService.js";

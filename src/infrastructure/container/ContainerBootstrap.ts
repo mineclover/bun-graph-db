@@ -1,4 +1,6 @@
 import { getDatabasePath } from '@/config/database.js'
+import { SpaceMirror } from '@/application/hub/SpaceMirror.js'
+import type { PathIndexService } from '@/application/hub/PathIndexService.js'
 import { AsyncLocalNodeWriteContext } from '@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js'
 import { DIContainer } from './DIContainer.js'
 import {
@@ -41,6 +43,7 @@ export async function createContainer(): Promise<DIContainer> {
   registerCoreModule(container)
   registerDatabaseModule(container)
   registerRepositoryModule(container)
+  registerHubServices(container)
   registerRequestScopedNodeWrites(container)
   registerTablePackageModule(container)
   registerUseCaseModule(container)
@@ -92,6 +95,7 @@ export async function createTestContainer(): Promise<DIContainer> {
     type: 'sqlite' as const,
   }))
   registerRepositoryModule(container)
+  registerHubServices(container)
   registerRequestScopedNodeWrites(container)
   registerTablePackageModule(container)
   registerUseCaseModule(container)
@@ -106,4 +110,15 @@ export async function createTestContainer(): Promise<DIContainer> {
  */
 function registerRequestScopedNodeWrites(container: DIContainer): void {
   container.registerSingleton(CommonTokens.NODE_WRITE_CONTEXT, async () => new AsyncLocalNodeWriteContext())
+}
+
+function registerHubServices(container: DIContainer): void {
+  container.registerSingleton(
+    CommonTokens.SPACE_MIRROR_SERVICE,
+    async (c) => {
+      const pathIndex = (await c.resolve(CommonTokens.PATH_INDEX_SERVICE)) as PathIndexService
+      return new SpaceMirror(pathIndex)
+    },
+    [CommonTokens.PATH_INDEX_SERVICE],
+  )
 }

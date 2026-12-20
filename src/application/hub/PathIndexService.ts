@@ -1,0 +1,1568 @@
+/**
+ * Portable path index for the agent hub: one table per space, one node per
+ * normalized relative path, `parentOf` edges for the directory tree, and node
+ * attributes for mirror metadata. No Node built-ins are used.
+ */
+
+import {
+	isOccupancyMode,
+	type OccupancyMode,
+	resolveOccupancyMode,
+} from "@/application/services/OccupancyPolicy.js";
+import {
+	SILENT_WORKSPACE_EVENTS,
+	type WorkspaceEventPayload,
+	type WorkspaceEventSink,
+	type WorkspacePathEvent,
+	type WorkspaceWriteEvent,
+} from "@/application/services/WorkspaceEvents.js";
+import {
+	getMaxBindParams,
+	type ISqliteDatabase,
+} from "@/infrastructure/database/sqlite/SqlitePort.js";
+import {
+	baseNameOf,
+	escapeSqlLike,
+	HubValidationError,
+	isAbsolutePathString,
+	isDescendantOrSelf,
+	normalizeAbsolutePathForComparison,
+	normalizeRelativePath,
+	parentRelativePath,
+	pathDepth,
+	PathOutsideSpaceError,
+	relativeFromRoot,
+} from "./PathNormalization.js";
+
+export type HubSpaceMode = OccupancyMode;
+
+export interface HubSpaceRecord {
+	tableId: string;
+	identifier: string;
+	rootPath: string;
+	mode: HubSpaceMode;
+	ignoreGlobs: string[];
+	createdAt: string;
+}
+
+export type PathNodeKind = "dir" | "file" | "pending";
+
+export interface PathIndexNode {
+	id: string;
+	path: string;
+	name: string;
+	parentPath: string | null;
+	kind: PathNodeKind;
+	size: number;
+	mtime: number;
+	contentHash: string;
+	lastWriter: string | null;
+	lastWriteAt: string | null;
+	depth: number;
+	childCount: number;
+}
+
+export type PathNode = PathIndexNode;
+
+export interface MirrorChange {
+	op: "created" | "modified" | "deleted" | "moved";
+	path: string;
+	fromPath?: string;
+	kind?: PathNodeKind;
+	size?: number;
+	mtime?: number;
+	contentHash?: string;
+	lastWriter?: string | null;
+	lastWriteAt?: string | null;
+}
+
+export type PathMirrorChange = MirrorChange;
+
+export interface ApplyMirrorOptions {
+	/** Publish path/write events after the batch commits. Defaults to true. */
+	emitEvents?: boolean;
+	/**
+	 * Non-pending indexed paths not present in this set are pruned. Pending
+	 * nodes and their ancestor directories are never deleted.
+	 */
+	pruneMissingExcept?: ReadonlySet<string> | readonly string[];
+}
+
+export interface ApplyMirrorResult {
+	created: number;
+	modified: number;
+	deleted: number;
+	moved: number;
+	pruned: number;
+}
+
+export interface CreateSpaceInput {
+	identifier: string;
+	rootPath: string;
+	mode?: HubSpaceMode;
+	ignoreGlobs?: readonly string[];
+	/** Optional non-canonical spelling of rootPath used for in-process lookup. */
+	sourceRootPath?: string;
+}
+
+export interface ListTreeInput {
+	space: HubSpaceRecord | string;
+	path?: string;
+	depth?: number;
+}
+
+export interface ListTreeResult {
+	space: HubSpaceRecord;
+	path: string;
+	depth: number;
+	root: PathIndexNode;
+	nodes: PathIndexNode[];
+}
+
+export interface HubScanSummary {
+	id: string;
+	space: string;
+	status: "completed" | "failed";
+	files: number;
+	dirs: number;
+	skipped: number;
+	durationMs: number;
+	startedAt: string;
+	finishedAt: string;
+}
+
+export interface RegisterHubSpaceInput {
+	identifier: string;
+	rootPath: string;
+	mode?: HubSpaceMode;
+	ignoreGlobs?: readonly string[];
+	autoWatch?: boolean;
+}
+
+export interface RegisterAndScanSpaceResult {
+	space: HubSpaceRecord;
+	scanJobId: string;
+	scan: HubScanSummary;
+}
+
+export class SpaceAlreadyExistsError extends Error {
+	readonly code = "SPACE_ALREADY_EXISTS" as const;
+	readonly statusCode = 409;
+	readonly identifier: string | null;
+	readonly rootPath: string | null;
+
+	constructor(
+		message: string,
+		details: { identifier?: string; rootPath?: string } = {},
+	) {
+		super(message);
+		this.name = "SpaceAlreadyExistsError";
+		this.identifier = details.identifier ?? null;
+		this.rootPath = details.rootPath ?? null;
+	}
+}
+
+export class SpaceNotFoundError extends Error {
+	readonly code = "SPACE_NOT_FOUND" as const;
+	readonly statusCode = 404;
+	readonly spaceKey: string;
+
+	constructor(spaceKey: string) {
+		super(`Hub space not found: '${spaceKey}'`);
+		this.name = "SpaceNotFoundError";
+		this.spaceKey = spaceKey;
+	}
+}
+
+export class PathNotFoundError extends Error {
+	readonly code = "PATH_NOT_FOUND" as const;
+	readonly statusCode = 404;
+	readonly path: string;
+	readonly spaceKey: string | null;
+
+	constructor(path: string, spaceKey: string | null = null) {
+		super(`Path not indexed: '${path}'`);
+		this.name = "PathNotFoundError";
+		this.path = path;
+		this.spaceKey = spaceKey;
+	}
+}
+
+export interface PathIndexServiceOptions {
+	/** Service-wide occupancy floor; a space can only tighten it to enforce. */
+	occupancyMode?: OccupancyMode;
+	/** Receives path and watcher write events once their transaction commits. */
+	events?: WorkspaceEventSink;
+}
+
+interface SpaceRow {
+	table_id: number | bigint | string;
+	identifier: string;
+	root_path: string;
+	mode: string;
+	ignore_globs: string;
+	created_at: string;
+}
+
+interface TableRow {
+	id: number | bigint | string;
+	identifier: string;
+}
+
+interface ResolvedTable {
+	id: string;
+	numericId: number;
+	identifier: string;
+}
+
+interface RawNodeRow {
+	id: number | bigint | string;
+	content: string;
+}
+
+interface RawSubtreeRow {
+	id: number | bigint | string;
+	content: string;
+	kind: string | null;
+}
+
+interface SpaceAttributeIds {
+	kind: number;
+	size: number;
+	mtime: number;
+	contentHash: number;
+	lastWriter: number;
+	lastWriteAt: number;
+}
+
+interface NodeInfo {
+	id: number;
+	kind: PathNodeKind;
+	size: number;
+	mtime: number;
+	contentHash: string;
+}
+
+interface NodeAttrs {
+	kind?: string;
+	size?: string;
+	mtime?: string;
+	contentHash?: string;
+	lastWriter?: string;
+	lastWriteAt?: string;
+}
+
+const ATTRIBUTE_DEFINITIONS: readonly {
+	identifier: keyof SpaceAttributeIds;
+	typeIdentifier: "string" | "integer";
+}[] = [
+	{ identifier: "kind", typeIdentifier: "string" },
+	{ identifier: "size", typeIdentifier: "integer" },
+	{ identifier: "mtime", typeIdentifier: "integer" },
+	{ identifier: "contentHash", typeIdentifier: "string" },
+	{ identifier: "lastWriter", typeIdentifier: "string" },
+	{ identifier: "lastWriteAt", typeIdentifier: "string" },
+];
+
+const ATTRIBUTE_IDENTIFIERS = [
+	"kind",
+	"size",
+	"mtime",
+	"contentHash",
+	"lastWriter",
+	"lastWriteAt",
+] as const;
+
+const HUB_SPACE_DDL = `CREATE TABLE IF NOT EXISTS hub_spaces (
+  table_id     INTEGER PRIMARY KEY REFERENCES tables(id) ON DELETE CASCADE,
+  root_path    TEXT NOT NULL UNIQUE,
+  mode         TEXT NOT NULL DEFAULT 'advisory' CHECK (mode IN ('advisory','enforce')),
+  ignore_globs TEXT NOT NULL DEFAULT '[]',
+  created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);`;
+
+function isPathNodeKind(value: unknown): value is PathNodeKind {
+	return value === "dir" || value === "file" || value === "pending";
+}
+
+function parseIgnoreGlobs(raw: string): string[] {
+	try {
+		const parsed = JSON.parse(raw) as unknown;
+		if (Array.isArray(parsed)) {
+			return parsed.filter((item): item is string => typeof item === "string");
+		}
+	} catch {
+		// Fall through to the default.
+	}
+	return [];
+}
+
+function parseNumberValue(raw: string | undefined, fallback = 0): number {
+	if (raw === undefined) return fallback;
+	const parsed = Number(raw);
+	return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseNodeKind(
+	raw: string | undefined,
+	fallback: PathNodeKind,
+): PathNodeKind {
+	return isPathNodeKind(raw) ? raw : fallback;
+}
+
+function comparePaths(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function toNumericId(id: number | bigint | string): number {
+	return typeof id === "number" ? id : Number(id);
+}
+
+function resolveProps(
+	existing: NodeInfo | null,
+	change: MirrorChange,
+	defaultKind: PathNodeKind,
+): { kind: PathNodeKind; size: number; mtime: number; contentHash: string } {
+	if (change.kind !== undefined && !isPathNodeKind(change.kind)) {
+		throw new HubValidationError(`Invalid path node kind: '${String(change.kind)}'`);
+	}
+	const kind =
+		change.kind ??
+		(existing && existing.kind !== "pending" ? existing.kind : defaultKind);
+	if (change.size !== undefined && typeof change.size !== "number") {
+		throw new HubValidationError("size must be a number");
+	}
+	if (change.mtime !== undefined && typeof change.mtime !== "number") {
+		throw new HubValidationError("mtime must be a number");
+	}
+	if (change.contentHash !== undefined && typeof change.contentHash !== "string") {
+		throw new HubValidationError("contentHash must be a string");
+	}
+	return {
+		kind,
+		size: change.size ?? existing?.size ?? 0,
+		mtime: change.mtime ?? existing?.mtime ?? 0,
+		contentHash: change.contentHash ?? existing?.contentHash ?? "",
+	};
+}
+
+function validateOptionalString(
+	value: unknown,
+	field: string,
+): string | null | undefined {
+	if (value === undefined) return undefined;
+	if (value === null) return null;
+	if (typeof value !== "string") {
+		throw new HubValidationError(`${field} must be a string or null`);
+	}
+	return value;
+}
+
+export class PathIndexService {
+	private readonly db: ISqliteDatabase;
+	private readonly occupancyMode: OccupancyMode;
+	private readonly events: WorkspaceEventSink;
+	private schemaReady = false;
+	private readonly rootAliases = new Map<string, string[]>();
+
+	constructor(db: ISqliteDatabase, options: PathIndexServiceOptions = {}) {
+		this.db = db;
+		const mode = options.occupancyMode ?? "advisory";
+		if (!isOccupancyMode(mode)) {
+			throw new RangeError("occupancyMode must be 'advisory' or 'enforce'");
+		}
+		this.occupancyMode = mode;
+		this.events = options.events ?? SILENT_WORKSPACE_EVENTS;
+	}
+
+	ensureSchema(): void {
+		if (this.schemaReady) return;
+		this.db.transaction(() => {
+			this.db.exec(HUB_SPACE_DDL);
+			this.db.run(
+				`INSERT OR IGNORE INTO relation_types (identifier, description, category)
+				 VALUES ('parentOf', 'Parent-child relationship', 'hierarchy')`,
+			);
+		})();
+		this.schemaReady = true;
+	}
+
+	private rowToSpace(row: SpaceRow): HubSpaceRecord {
+		const mode = row.mode === "enforce" ? "enforce" : "advisory";
+		return {
+			tableId: String(row.table_id),
+			identifier: row.identifier,
+			rootPath: row.root_path,
+			mode,
+			ignoreGlobs: parseIgnoreGlobs(row.ignore_globs),
+			createdAt: row.created_at,
+		};
+	}
+
+	listSpaces(): HubSpaceRecord[] {
+		this.ensureSchema();
+		const rows = this.db
+			.query<SpaceRow, []>(
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.created_at
+				 FROM hub_spaces hs
+				 JOIN tables t ON t.id = hs.table_id
+				 ORDER BY hs.table_id ASC`,
+			)
+			.all();
+		return rows.map((row) => this.rowToSpace(row));
+	}
+
+	getSpace(spaceKey: string): HubSpaceRecord | null {
+		this.ensureSchema();
+		if (typeof spaceKey !== "string" || spaceKey.trim().length === 0) {
+			return null;
+		}
+		const key = spaceKey.trim();
+		const row = this.db
+			.query<SpaceRow, [string, string]>(
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.created_at
+				 FROM hub_spaces hs
+				 JOIN tables t ON t.id = hs.table_id
+				 WHERE CAST(hs.table_id AS TEXT) = ? OR t.identifier = ?
+				 LIMIT 1`,
+			)
+			.get(key, key);
+		return row ? this.rowToSpace(row) : null;
+	}
+
+	requireSpace(spaceKey: string): HubSpaceRecord {
+		const space = this.getSpace(spaceKey);
+		if (!space) {
+			throw new SpaceNotFoundError(String(spaceKey));
+		}
+		return space;
+	}
+
+	findSpaceByRootPath(rootPath: string): HubSpaceRecord | null {
+		this.ensureSchema();
+		if (typeof rootPath !== "string" || rootPath.trim().length === 0) {
+			return null;
+		}
+		let targetNormalized: string;
+		try {
+			targetNormalized = normalizeAbsolutePathForComparison(rootPath.trim());
+		} catch {
+			return null;
+		}
+		for (const space of this.listSpaces()) {
+			const roots = [
+				space.rootPath,
+				...(this.rootAliases.get(space.tableId) ?? []),
+			];
+			for (const rootPath of roots) {
+				try {
+					if (normalizeAbsolutePathForComparison(rootPath) === targetNormalized) {
+						return space;
+					}
+				} catch {
+					// Ignore malformed stored paths when scanning for a match.
+				}
+			}
+		}
+		return null;
+	}
+
+	resolveSpaceForPath(absPath: string): HubSpaceRecord | null {
+		this.ensureSchema();
+		if (
+			typeof absPath !== "string" ||
+			absPath.length === 0 ||
+			absPath.includes("\0") ||
+			!isAbsolutePathString(absPath)
+		) {
+			return null;
+		}
+		let best: HubSpaceRecord | null = null;
+		let bestLength = -1;
+		for (const space of this.listSpaces()) {
+			const roots = [
+				space.rootPath,
+				...(this.rootAliases.get(space.tableId) ?? []),
+			];
+			let matchedLength = -1;
+			for (const rootPath of roots) {
+				try {
+					relativeFromRoot(rootPath, absPath);
+				} catch (error) {
+					if (error instanceof PathOutsideSpaceError) continue;
+					throw error;
+				}
+				let rootLength: number;
+				try {
+					rootLength = normalizeAbsolutePathForComparison(rootPath).length;
+				} catch {
+					rootLength = rootPath.length;
+				}
+				if (rootLength > matchedLength) matchedLength = rootLength;
+			}
+			if (matchedLength > bestLength) {
+				best = space;
+				bestLength = matchedLength;
+			}
+		}
+		return best;
+	}
+
+	getEffectiveMode(space: HubSpaceRecord | string): HubSpaceMode {
+		const record = typeof space === "string" ? this.requireSpace(space) : space;
+		return resolveOccupancyMode(this.occupancyMode, record.mode);
+	}
+
+	createSpace(input: CreateSpaceInput): HubSpaceRecord {
+		this.ensureSchema();
+		if (typeof input?.identifier !== "string" || input.identifier.trim().length === 0) {
+			throw new HubValidationError("identifier must be a non-empty string");
+		}
+		const identifier = input.identifier.trim();
+		if (typeof input.rootPath !== "string" || input.rootPath.trim().length === 0) {
+			throw new HubValidationError("rootPath must be a non-empty string");
+		}
+		const rootPath = input.rootPath.trim();
+		if (rootPath.includes("\0")) {
+			throw new HubValidationError("rootPath must not contain null bytes");
+		}
+		const mode = input.mode ?? "advisory";
+		if (!isOccupancyMode(mode)) {
+			throw new HubValidationError("mode must be one of: advisory, enforce");
+		}
+		const rawGlobs = input.ignoreGlobs ?? [];
+		if (!Array.isArray(rawGlobs) || rawGlobs.some((glob) => typeof glob !== "string")) {
+			throw new HubValidationError("ignoreGlobs must be an array of strings");
+		}
+		const ignoreGlobs = [...rawGlobs];
+
+		return this.db.transaction(() => {
+			const existingTable = this.db
+				.query<{ id: number | bigint | string }, [string]>(
+					`SELECT id FROM tables WHERE identifier = ? LIMIT 1`,
+				)
+				.get(identifier);
+			if (existingTable) {
+				throw new SpaceAlreadyExistsError(
+					`Hub space or table with identifier '${identifier}' already exists`,
+					{ identifier, rootPath },
+				);
+			}
+			const existingRoot = this.db
+				.query<{ table_id: number | bigint | string }, [string]>(
+					`SELECT table_id FROM hub_spaces WHERE root_path = ? LIMIT 1`,
+				)
+				.get(rootPath);
+			if (existingRoot) {
+				throw new SpaceAlreadyExistsError(
+					`Hub space for rootPath '${rootPath}' already exists`,
+					{ identifier, rootPath },
+				);
+			}
+
+			const typeRows = this.db
+				.query<{ id: number | bigint | string; identifier: string }, []>(
+					`SELECT id, identifier FROM attribute_types
+					 WHERE identifier IN ('string', 'integer')`,
+				)
+				.all();
+			const typeIds = new Map(
+				typeRows.map((row) => [row.identifier, Number(row.id)] as const),
+			);
+			const stringTypeId = typeIds.get("string");
+			const integerTypeId = typeIds.get("integer");
+			if (stringTypeId === undefined || integerTypeId === undefined) {
+				throw new HubValidationError(
+					"Built-in string and integer attribute types are required",
+				);
+			}
+
+			const tableResult = this.db.run(
+				`INSERT INTO tables (identifier, description) VALUES (?, ?)`,
+				[identifier, null],
+			);
+			const tableIdNum = Number(tableResult.lastInsertRowid);
+			const tableId = String(tableIdNum);
+
+			const attributeIds = new Map<string, number>();
+			for (const definition of ATTRIBUTE_DEFINITIONS) {
+				const typeId = definition.typeIdentifier === "string" ? stringTypeId : integerTypeId;
+				const result = this.db.run(
+					`INSERT INTO attributes (table_id, identifier, attribute_type_id, is_required)
+					 VALUES (?, ?, ?, 0)`,
+					[tableIdNum, definition.identifier, typeId],
+				);
+				attributeIds.set(definition.identifier, Number(result.lastInsertRowid));
+			}
+
+			this.db.run(
+				`INSERT INTO hub_spaces (table_id, root_path, mode, ignore_globs)
+				 VALUES (?, ?, ?, ?)`,
+				[tableIdNum, rootPath, mode, JSON.stringify(ignoreGlobs)],
+			);
+			if (
+				typeof input.sourceRootPath === "string" &&
+				input.sourceRootPath.trim().length > 0 &&
+				input.sourceRootPath.trim() !== rootPath
+			) {
+				this.rootAliases.set(tableId, [input.sourceRootPath.trim()]);
+			}
+
+			const rootResult = this.db.run(
+				`INSERT INTO nodes (table_id, content, title) VALUES (?, '', '')`,
+				[tableIdNum],
+			);
+			const rootId = Number(rootResult.lastInsertRowid);
+			const kindId = attributeIds.get("kind");
+			const sizeId = attributeIds.get("size");
+			const mtimeId = attributeIds.get("mtime");
+			const hashId = attributeIds.get("contentHash");
+			if (
+				kindId === undefined ||
+				sizeId === undefined ||
+				mtimeId === undefined ||
+				hashId === undefined
+			) {
+				throw new HubValidationError("Failed to create hub space attributes");
+			}
+			this.db.run(
+				`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES (?, ?, ?)`,
+				[rootId, kindId, "dir"],
+			);
+			this.db.run(
+				`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES (?, ?, ?)`,
+				[rootId, sizeId, "0"],
+			);
+			this.db.run(
+				`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES (?, ?, ?)`,
+				[rootId, mtimeId, "0"],
+			);
+			this.db.run(
+				`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES (?, ?, ?)`,
+				[rootId, hashId, ""],
+			);
+
+			return this.requireSpace(tableId);
+		})();
+	}
+
+	private resolveTable(tableKey: string): ResolvedTable | null {
+		if (typeof tableKey !== "string" || tableKey.trim().length === 0) return null;
+		const key = tableKey.trim();
+		let row = this.db
+			.query<TableRow, [string]>(
+				`SELECT id, identifier FROM tables WHERE identifier = ? LIMIT 1`,
+			)
+			.get(key);
+		if (!row) {
+			row = this.db
+				.query<TableRow, [string]>(
+					`SELECT id, identifier FROM tables WHERE CAST(id AS TEXT) = ? LIMIT 1`,
+				)
+				.get(key);
+		}
+		if (!row) return null;
+		return {
+			id: String(row.id),
+			numericId: Number(row.id),
+			identifier: row.identifier,
+		};
+	}
+
+	private loadAttributeIds(tableId: string): SpaceAttributeIds {
+		const rows = this.db
+			.query<{ id: number | bigint | string; identifier: string }, Array<string>>(
+				`SELECT id, identifier FROM attributes
+				 WHERE table_id = ? AND identifier IN (${ATTRIBUTE_IDENTIFIERS.map(() => "?").join(", ")})
+				 LIMIT 32`,
+			)
+			.all(tableId, ...ATTRIBUTE_IDENTIFIERS);
+		const map = new Map(
+			rows.map((row) => [row.identifier, Number(row.id)] as const),
+		);
+		const get = (identifier: keyof SpaceAttributeIds): number => {
+			const value = map.get(identifier);
+			if (value === undefined) {
+				throw new HubValidationError(
+					`Table '${tableId}' is not a hub space (missing '${identifier}' attribute)`,
+				);
+			}
+			return value;
+		};
+		return {
+			kind: get("kind"),
+			size: get("size"),
+			mtime: get("mtime"),
+			contentHash: get("contentHash"),
+			lastWriter: get("lastWriter"),
+			lastWriteAt: get("lastWriteAt"),
+		};
+	}
+
+	private loadAttrsByNodeIds(
+		tableId: string,
+		nodeIds: number[],
+	): Map<number, NodeAttrs> {
+		const result = new Map<number, NodeAttrs>();
+		if (nodeIds.length === 0) return result;
+		const chunkSize = Math.max(1, getMaxBindParams(this.db, 2));
+		for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+			const chunk = nodeIds.slice(offset, offset + chunkSize);
+			const placeholders = chunk.map(() => "?").join(", ");
+			const rows = this.db
+				.query<{ node_id: number | bigint | string; identifier: string; value: string }, Array<string | number>>(
+					`SELECT na.node_id, a.identifier, na.value
+					 FROM node_attributes na
+					 JOIN attributes a ON a.id = na.attribute_id
+					 WHERE a.table_id = ? AND na.node_id IN (${placeholders})`,
+				)
+				.all(tableId, ...chunk);
+			for (const row of rows) {
+				const nodeId = toNumericId(row.node_id);
+				const attrs = result.get(nodeId) ?? {};
+				if (
+					row.identifier === "kind" ||
+					row.identifier === "size" ||
+					row.identifier === "mtime" ||
+					row.identifier === "contentHash" ||
+					row.identifier === "lastWriter" ||
+					row.identifier === "lastWriteAt"
+				) {
+					attrs[row.identifier] = row.value;
+				}
+				result.set(nodeId, attrs);
+			}
+		}
+		return result;
+	}
+
+	private computeChildCounts(paths: readonly string[]): Map<string, number> {
+		const counts = new Map<string, number>();
+		for (const path of paths) {
+			counts.set(path, counts.get(path) ?? 0);
+		}
+		for (const path of paths) {
+			if (path === "") continue;
+			const parent = parentRelativePath(path);
+			if (parent === null) continue;
+			counts.set(parent, (counts.get(parent) ?? 0) + 1);
+		}
+		return counts;
+	}
+
+	private countChildren(nodeId: number): number {
+		const row = this.db
+			.query<{ count: number | bigint }, [number]>(
+				`SELECT COUNT(*) AS count
+				 FROM node_relations nr
+				 JOIN relation_types rt ON rt.id = nr.relation_type_id
+				 WHERE nr.source_node_id = ? AND rt.identifier = 'parentOf'`,
+			)
+			.get(nodeId);
+		return Number(row?.count ?? 0);
+	}
+
+	private hydrateNodes(
+		tableId: string,
+		rawRows: readonly RawNodeRow[],
+		options: {
+			depthBase?: number;
+			childCounts?: Map<string, number>;
+			sqlChildCounts?: boolean;
+		} = {},
+	): PathIndexNode[] {
+		if (rawRows.length === 0) return [];
+		const attributemap = this.loadAttrsByNodeIds(
+			tableId,
+			rawRows.map((row) => toNumericId(row.id)),
+		);
+		const counts =
+			options.childCounts ??
+			this.computeChildCounts(rawRows.map((row) => row.content));
+		const depthBase = options.depthBase ?? 0;
+		return rawRows.map((row) => {
+			const idNum = toNumericId(row.id);
+			const attrs = attributemap.get(idNum) ?? {};
+			const path = row.content;
+			const kind = parseNodeKind(
+				attrs.kind,
+				path === "" ? "dir" : "file",
+			);
+			return {
+				id: String(row.id),
+				path,
+				name: baseNameOf(path),
+				parentPath: parentRelativePath(path),
+				kind,
+				size: parseNumberValue(attrs.size),
+				mtime: parseNumberValue(attrs.mtime),
+				contentHash: attrs.contentHash ?? "",
+				lastWriter: attrs.lastWriter ?? null,
+				lastWriteAt: attrs.lastWriteAt ?? null,
+				depth: pathDepth(path) - depthBase,
+				childCount: options.sqlChildCounts
+					? this.countChildren(idNum)
+					: (counts.get(path) ?? 0),
+			};
+		});
+	}
+
+	private querySubtreeRows(tableId: string, relPath: string): RawNodeRow[] {
+		if (relPath === "") {
+			return this.db
+				.query<RawNodeRow, [string]>(
+					`SELECT id, content FROM nodes WHERE table_id = ? ORDER BY content ASC`,
+				)
+				.all(tableId);
+		}
+		return this.db
+			.query<RawNodeRow, [string, string, string]>(
+				`SELECT id, content FROM nodes
+				 WHERE table_id = ? AND (content = ? OR content LIKE ? ESCAPE '\\')
+				 ORDER BY content ASC`,
+			)
+			.all(tableId, relPath, `${escapeSqlLike(relPath)}/%`);
+	}
+
+	getNodeByPath(tableId: string, relPath: string): PathIndexNode | null {
+		this.ensureSchema();
+		const table = this.resolveTable(tableId);
+		if (!table) return null;
+		const normalized = normalizeRelativePath(relPath);
+		const raw = this.db
+			.query<RawNodeRow, [string, string]>(
+				`SELECT id, content FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`,
+			)
+			.get(table.id, normalized);
+		if (!raw) return null;
+		const hydrated = this.hydrateNodes(table.id, [raw], {
+			sqlChildCounts: true,
+		});
+		return hydrated[0] ?? null;
+	}
+
+	getAncestors(tableId: string, relPath: string): PathIndexNode[] {
+		this.ensureSchema();
+		const table = this.resolveTable(tableId);
+		if (!table) return [];
+		const normalized = normalizeRelativePath(relPath);
+		if (normalized === "") return [];
+		const chain: string[] = [];
+		let current = parentRelativePath(normalized);
+		while (current !== null) {
+			chain.push(current);
+			current = parentRelativePath(current);
+		}
+		chain.reverse();
+		const rawRows: RawNodeRow[] = [];
+		for (const prefix of chain) {
+			const row = this.db
+				.query<RawNodeRow, [string, string]>(
+					`SELECT id, content FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`,
+				)
+				.get(table.id, prefix);
+			if (row) rawRows.push(row);
+		}
+		return this.hydrateNodes(table.id, rawRows, { sqlChildCounts: true });
+	}
+
+	getDescendants(
+		tableId: string,
+		relPath: string,
+		options: {
+			depth?: number;
+			maxDepth?: number;
+			includeSelf?: boolean;
+		} = {},
+	): PathIndexNode[] {
+		this.ensureSchema();
+		const table = this.resolveTable(tableId);
+		if (!table) return [];
+		const normalized = normalizeRelativePath(relPath);
+		const depthLimit = options.depth ?? options.maxDepth;
+		const rawRows = this.querySubtreeRows(table.id, normalized);
+		const baseDepth = pathDepth(normalized);
+		const hydrated = this.hydrateNodes(table.id, rawRows);
+		return hydrated
+			.filter((node) => {
+				if (options.includeSelf === false && node.path === normalized) return false;
+				if (depthLimit !== undefined && node.depth - baseDepth > depthLimit) {
+					return false;
+				}
+				return true;
+			})
+			.sort((a, b) => comparePaths(a.path, b.path));
+	}
+
+	listIndexedPaths(tableId: string): PathIndexNode[] {
+		this.ensureSchema();
+		const table = this.resolveTable(tableId);
+		if (!table) return [];
+		const rawRows = this.querySubtreeRows(table.id, "");
+		return this.hydrateNodes(table.id, rawRows);
+	}
+
+	listTree(input: ListTreeInput): ListTreeResult {
+		this.ensureSchema();
+		const space =
+			typeof input.space === "string" ? this.requireSpace(input.space) : input.space;
+		const targetPath = normalizeRelativePath(input.path ?? "");
+		if (
+			input.depth !== undefined &&
+			(typeof input.depth !== "number" ||
+				!Number.isInteger(input.depth) ||
+				input.depth < 0)
+		) {
+			throw new HubValidationError("depth must be a non-negative integer");
+		}
+		const rawRows = this.querySubtreeRows(space.tableId, targetPath);
+		const targetRow = rawRows.find((row) => row.content === targetPath);
+		if (!targetRow) {
+			throw new PathNotFoundError(targetPath, space.identifier);
+		}
+		const baseDepth = pathDepth(targetPath);
+		const childCounts = this.computeChildCounts(rawRows.map((row) => row.content));
+		const allNodes = this.hydrateNodes(space.tableId, rawRows, {
+			depthBase: baseDepth,
+			childCounts,
+		}).sort((a, b) => comparePaths(a.path, b.path));
+		const maxDepth = input.depth ?? Number.POSITIVE_INFINITY;
+		const nodes = allNodes.filter((node) => node.depth <= maxDepth);
+		const root = nodes.find((node) => node.path === targetPath);
+		if (!root) {
+			throw new PathNotFoundError(targetPath, space.identifier);
+		}
+		const effectiveDepth =
+			input.depth ?? nodes.reduce((max, node) => Math.max(max, node.depth), 0);
+		return {
+			space,
+			path: targetPath,
+			depth: effectiveDepth,
+			root,
+			nodes,
+		};
+	}
+
+	applyMirrorChanges(
+		tableId: string,
+		changes: readonly MirrorChange[],
+		options: ApplyMirrorOptions = {},
+	): ApplyMirrorResult {
+		this.ensureSchema();
+		const table = this.resolveTable(tableId);
+		if (!table) {
+			throw new SpaceNotFoundError(String(tableId));
+		}
+		const emitEvents = options.emitEvents !== false;
+
+		return this.events.atomically(() => {
+			const outcome = this.db.transaction(() => {
+				const result: ApplyMirrorResult = {
+					created: 0,
+					modified: 0,
+					deleted: 0,
+					moved: 0,
+					pruned: 0,
+				};
+				const pendingEvents: WorkspaceEventPayload[] = [];
+				const attributeIds = this.loadAttributeIds(table.id);
+				const relationTypeRow = this.db
+					.query<{ id: number | bigint | string }, []>(
+						`SELECT id FROM relation_types WHERE identifier = 'parentOf' LIMIT 1`,
+					)
+					.get();
+				if (!relationTypeRow) {
+					throw new HubValidationError("parentOf relation type is missing");
+				}
+				const relationTypeId = Number(relationTypeRow.id);
+
+				const selectNodeStmt = this.db.query<{ id: number | bigint | string }, [number, string]>(
+					`SELECT id FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`,
+				);
+				const selectAttrsStmt = this.db.query<
+					{ identifier: string; value: string },
+					[number]
+				>(
+					`SELECT a.identifier, na.value
+					 FROM node_attributes na
+					 JOIN attributes a ON a.id = na.attribute_id
+					 WHERE na.node_id = ?`,
+				);
+				const insertNodeStmt = this.db.query<unknown, [number, string, string]>(
+					`INSERT INTO nodes (table_id, content, title) VALUES (?, ?, ?)`,
+				);
+				const insertNodeAttrsStmt = this.db.query<
+					unknown,
+					[
+						number,
+						number,
+						string,
+						number,
+						number,
+						string,
+						number,
+						number,
+						string,
+						number,
+						number,
+						string,
+					]
+				>(
+					`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES
+					 (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+				);
+				const upsertAttrStmt = this.db.query<unknown, [number, number, string]>(
+					`INSERT INTO node_attributes (node_id, attribute_id, value)
+					 VALUES (?, ?, ?)
+					 ON CONFLICT(node_id, attribute_id) DO UPDATE SET
+					 value = excluded.value,
+					 updated_at = CURRENT_TIMESTAMP`,
+				);
+				const deleteAttrStmt = this.db.query<unknown, [number, number]>(
+					`DELETE FROM node_attributes WHERE node_id = ? AND attribute_id = ?`,
+				);
+				const updateTitleStmt = this.db.query<unknown, [string, number]>(
+					`UPDATE nodes SET title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+				);
+				const insertEdgeStmt = this.db.query<unknown, [number, number, number, number]>(
+					`INSERT OR IGNORE INTO node_relations (
+						table_id, source_node_id, source_external_id,
+						target_node_id, target_external_id, relation_type_id
+					 ) VALUES (?, ?, 'internal', ?, 'internal', ?)`,
+				);
+				const deleteTargetEdgesStmt = this.db.query<unknown, [number, number, number]>(
+					`DELETE FROM node_relations
+					 WHERE table_id = ? AND target_node_id = ? AND relation_type_id = ?`,
+				);
+				const deleteNodeStmt = this.db.query<unknown, [number]>(
+					`DELETE FROM nodes WHERE id = ?`,
+				);
+				const updateMovedRootStmt = this.db.query<unknown, [string, string, number]>(
+					`UPDATE nodes SET content = ?, title = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+				);
+				const updateMovedDescendantsStmt = this.db.query<
+					unknown,
+					[string, string, number, string]
+				>(
+					`UPDATE nodes
+					 SET content = ? || substr(content, length(?) + 1),
+					     updated_at = CURRENT_TIMESTAMP
+					 WHERE table_id = ? AND content LIKE ? ESCAPE '\\'`,
+				);
+				const selectSubtreeWithKindStmt = this.db.query<RawSubtreeRow, [number, string, string]>(
+					`SELECT n.id, n.content, na.value AS kind
+					 FROM nodes n
+					 LEFT JOIN attributes a
+					   ON a.table_id = n.table_id AND a.identifier = 'kind'
+					 LEFT JOIN node_attributes na
+					   ON na.node_id = n.id AND na.attribute_id = a.id
+					 WHERE n.table_id = ? AND (n.content = ? OR n.content LIKE ? ESCAPE '\\')`,
+				);
+				const selectAllWithKindStmt = this.db.query<RawSubtreeRow, [number]>(
+					`SELECT n.id, n.content, na.value AS kind
+					 FROM nodes n
+					 LEFT JOIN attributes a
+					   ON a.table_id = n.table_id AND a.identifier = 'kind'
+					 LEFT JOIN node_attributes na
+					   ON na.node_id = n.id AND na.attribute_id = a.id
+					 WHERE n.table_id = ?`,
+				);
+
+				const pathCache = new Map<string, NodeInfo | null>();
+				let allExistingLoaded = false;
+				{
+					const countRow = this.db
+						.query<{ count: number | bigint }, [number]>(
+							`SELECT COUNT(*) AS count FROM nodes WHERE table_id = ?`,
+						)
+						.get(table.numericId);
+					const existingCount = Number(countRow?.count ?? 0);
+					if (
+						existingCount === 0 ||
+						existingCount <= Math.max(1_000, changes.length * 2)
+					) {
+						if (existingCount > 0) {
+							const rows = this.db
+								.query<{ id: number | bigint | string; content: string }, [number]>(
+									`SELECT id, content FROM nodes WHERE table_id = ?`,
+								)
+								.all(table.numericId);
+							const attrMap = this.loadAttrsByNodeIds(
+								table.id,
+								rows.map((row) => toNumericId(row.id)),
+							);
+							for (const row of rows) {
+								const id = toNumericId(row.id);
+								const attrs = attrMap.get(id) ?? {};
+								pathCache.set(row.content, {
+									id,
+									kind: parseNodeKind(
+										attrs.kind,
+										row.content === "" ? "dir" : "pending",
+									),
+									size: parseNumberValue(attrs.size),
+									mtime: parseNumberValue(attrs.mtime),
+									contentHash: attrs.contentHash ?? "",
+								});
+							}
+						}
+						allExistingLoaded = true;
+					}
+				}
+
+				const setAttr = (nodeId: number, attributeId: number, value: string): void => {
+					upsertAttrStmt.run(nodeId, attributeId, value);
+				};
+
+				const lookupNode = (path: string): NodeInfo | null => {
+					if (pathCache.has(path)) return pathCache.get(path) ?? null;
+					if (allExistingLoaded) return null;
+					const row = selectNodeStmt.get(table.numericId, path);
+					if (!row) {
+						pathCache.set(path, null);
+						return null;
+					}
+					const id = toNumericId(row.id);
+					const attrRows = selectAttrsStmt.all(id);
+					const attrs: NodeAttrs = {};
+					for (const attr of attrRows) {
+						if (
+							attr.identifier === "kind" ||
+							attr.identifier === "size" ||
+							attr.identifier === "mtime" ||
+							attr.identifier === "contentHash"
+						) {
+							attrs[attr.identifier] = attr.value;
+						}
+					}
+					const info: NodeInfo = {
+						id,
+						kind: parseNodeKind(attrs.kind, path === "" ? "dir" : "pending"),
+						size: parseNumberValue(attrs.size),
+						mtime: parseNumberValue(attrs.mtime),
+						contentHash: attrs.contentHash ?? "",
+					};
+					pathCache.set(path, info);
+					return info;
+				};
+
+				const writeProps = (
+					nodeId: number,
+					props: { kind: PathNodeKind; size: number; mtime: number; contentHash: string },
+				): void => {
+					setAttr(nodeId, attributeIds.kind, props.kind);
+					setAttr(nodeId, attributeIds.size, String(props.size));
+					setAttr(nodeId, attributeIds.mtime, String(props.mtime));
+					setAttr(nodeId, attributeIds.contentHash, props.contentHash);
+				};
+
+				const writeOptionalAttrs = (nodeId: number, change: MirrorChange): void => {
+					const lastWriter = validateOptionalString(change.lastWriter, "lastWriter");
+					if (lastWriter === null) {
+						deleteAttrStmt.run(nodeId, attributeIds.lastWriter);
+					} else if (lastWriter !== undefined) {
+						setAttr(nodeId, attributeIds.lastWriter, lastWriter);
+					}
+					const lastWriteAt = validateOptionalString(change.lastWriteAt, "lastWriteAt");
+					if (lastWriteAt === null) {
+						deleteAttrStmt.run(nodeId, attributeIds.lastWriteAt);
+					} else if (lastWriteAt !== undefined) {
+						setAttr(nodeId, attributeIds.lastWriteAt, lastWriteAt);
+					}
+				};
+
+				const insertNode = (
+					path: string,
+					kind: PathNodeKind,
+					props: { kind: PathNodeKind; size: number; mtime: number; contentHash: string },
+				): NodeInfo => {
+					const insertResult = insertNodeStmt.run(
+						table.numericId,
+						path,
+						path === "" ? "" : baseNameOf(path),
+					);
+					const id = Number(insertResult.lastInsertRowid);
+					insertNodeAttrsStmt.run(
+						id,
+						attributeIds.kind,
+						kind,
+						id,
+						attributeIds.size,
+						String(props.size),
+						id,
+						attributeIds.mtime,
+						String(props.mtime),
+						id,
+						attributeIds.contentHash,
+						props.contentHash,
+					);
+					const info: NodeInfo = {
+						id,
+						kind,
+						size: props.size,
+						mtime: props.mtime,
+						contentHash: props.contentHash,
+					};
+					pathCache.set(path, info);
+					return info;
+				};
+
+				const ensureDirNode = (path: string): NodeInfo => {
+					const existing = lookupNode(path);
+					if (existing) {
+						if (existing.kind !== "dir") {
+							existing.kind = "dir";
+							setAttr(existing.id, attributeIds.kind, "dir");
+							if (path !== "") {
+								const parentPath = parentRelativePath(path) ?? "";
+								const parent = ensureDirNode(parentPath);
+								insertEdgeStmt.run(table.numericId, parent.id, existing.id, relationTypeId);
+							}
+						}
+						return existing;
+					}
+					if (path === "") {
+						const info = insertNode("", "dir", {
+							kind: "dir",
+							size: 0,
+							mtime: 0,
+							contentHash: "",
+						});
+						return info;
+					}
+					const parentPath = parentRelativePath(path) ?? "";
+					const parent = ensureDirNode(parentPath);
+					const info = insertNode(path, "dir", {
+						kind: "dir",
+						size: 0,
+						mtime: 0,
+						contentHash: "",
+					});
+					insertEdgeStmt.run(table.numericId, parent.id, info.id, relationTypeId);
+					return info;
+				};
+
+				const ensureParent = (parentPath: string | null): NodeInfo | null =>
+					parentPath === null ? null : ensureDirNode(parentPath);
+
+				const deleteNodeById = (id: number, path: string): void => {
+					deleteNodeStmt.run(id);
+					pathCache.delete(path);
+				};
+
+				const deleteSubtreeAll = (path: string): void => {
+					const rows = selectSubtreeWithKindStmt.all(
+						table.numericId,
+						path,
+						`${escapeSqlLike(path)}/%`,
+					);
+					for (const row of rows) {
+						deleteNodeById(toNumericId(row.id), row.content);
+					}
+				};
+
+				const applyCreated = (change: MirrorChange): void => {
+					const path = normalizeRelativePath(change.path);
+					const parentPath = parentRelativePath(path);
+					const existing = lookupNode(path);
+					const props = resolveProps(
+						existing,
+						change,
+						path === "" ? "dir" : "file",
+					);
+					let info: NodeInfo;
+					if (existing) {
+						info = {
+							id: existing.id,
+							kind: props.kind,
+							size: props.size,
+							mtime: props.mtime,
+							contentHash: props.contentHash,
+						};
+						pathCache.set(path, info);
+						updateTitleStmt.run(path === "" ? "" : baseNameOf(path), info.id);
+						writeProps(info.id, props);
+						writeOptionalAttrs(info.id, change);
+					} else {
+						info = insertNode(path, props.kind, props);
+						writeOptionalAttrs(info.id, change);
+					}
+					if (parentPath !== null) {
+						const parent = ensureParent(parentPath);
+						if (parent) {
+							insertEdgeStmt.run(
+								table.numericId,
+								parent.id,
+								info.id,
+								relationTypeId,
+							);
+						}
+					}
+					result.created += 1;
+					if (emitEvents) {
+						pendingEvents.push({
+							type: "path",
+							tableId: table.id,
+							tableIdentifier: table.identifier,
+							op: "created",
+							path,
+							kind: info.kind,
+						});
+					}
+				};
+
+				const applyModified = (change: MirrorChange): void => {
+					const path = normalizeRelativePath(change.path);
+					const parentPath = parentRelativePath(path);
+					const existing = lookupNode(path);
+					const props = resolveProps(
+						existing,
+						change,
+						path === "" ? "dir" : "file",
+					);
+					let info: NodeInfo;
+					if (existing) {
+						info = {
+							id: existing.id,
+							kind: props.kind,
+							size: props.size,
+							mtime: props.mtime,
+							contentHash: props.contentHash,
+						};
+						pathCache.set(path, info);
+						updateTitleStmt.run(path === "" ? "" : baseNameOf(path), info.id);
+						writeProps(info.id, props);
+						writeOptionalAttrs(info.id, change);
+					} else {
+						info = insertNode(path, props.kind, props);
+						writeOptionalAttrs(info.id, change);
+					}
+					if (parentPath !== null) {
+						const parent = ensureParent(parentPath);
+						if (parent) {
+							insertEdgeStmt.run(
+								table.numericId,
+								parent.id,
+								info.id,
+								relationTypeId,
+							);
+						}
+					}
+					result.modified += 1;
+					if (emitEvents) {
+						const writeEvent: WorkspaceWriteEvent = {
+							type: "write",
+							tableId: table.id,
+							tableIdentifier: table.identifier,
+							nodeId: String(info.id),
+							actorId: null,
+							properties: ["*"],
+							outcome: "ok",
+							mode: null,
+							holders: [],
+							source: "watcher",
+							path,
+						};
+						pendingEvents.push(writeEvent);
+					}
+				};
+
+				const applyDeleted = (change: MirrorChange): void => {
+					const path = normalizeRelativePath(change.path);
+					const existing = lookupNode(path);
+					if (!existing || existing.kind === "pending") {
+						pathCache.delete(path);
+						return;
+					}
+					const rows = selectSubtreeWithKindStmt.all(
+						table.numericId,
+						path,
+						`${escapeSqlLike(path)}/%`,
+					);
+					for (const row of rows) {
+						if (parseNodeKind(row.kind ?? undefined, "file") === "pending") {
+							continue;
+						}
+						deleteNodeById(toNumericId(row.id), row.content);
+					}
+					result.deleted += 1;
+					if (emitEvents) {
+						const event: WorkspacePathEvent = {
+							type: "path",
+							tableId: table.id,
+							tableIdentifier: table.identifier,
+							op: "deleted",
+							path,
+							kind: existing.kind,
+						};
+						pendingEvents.push(event);
+					}
+				};
+
+				const applyMoved = (change: MirrorChange): void => {
+					if (typeof change.fromPath !== "string") {
+						throw new HubValidationError("moved change requires fromPath");
+					}
+					const fromPath = normalizeRelativePath(change.fromPath);
+					const toPath = normalizeRelativePath(change.path);
+					if (fromPath === toPath) return;
+					if (fromPath === "" || isDescendantOrSelf(fromPath, toPath)) {
+						throw new HubValidationError(
+							`Cannot move path '${fromPath}' into itself ('${toPath}')`,
+						);
+					}
+					if (isDescendantOrSelf(toPath, fromPath)) {
+						throw new HubValidationError(
+							`Cannot replace ancestor path '${toPath}' with '${fromPath}'`,
+						);
+					}
+					const source = lookupNode(fromPath);
+					if (!source) {
+						throw new PathNotFoundError(fromPath, table.identifier);
+					}
+					const destinationParent = parentRelativePath(toPath);
+					const parent = ensureParent(destinationParent);
+					if (lookupNode(toPath)) {
+						deleteSubtreeAll(toPath);
+					}
+					const props = resolveProps(
+						source.kind === "pending" ? null : source,
+						change,
+						source.kind === "pending" ? "file" : source.kind,
+					);
+					const movedKind = props.kind;
+					updateMovedRootStmt.run(toPath, baseNameOf(toPath), source.id);
+					if (source.kind === "dir") {
+						updateMovedDescendantsStmt.run(
+							toPath,
+							fromPath,
+							table.numericId,
+							`${escapeSqlLike(fromPath)}/%`,
+						);
+					}
+					writeProps(source.id, props);
+					writeOptionalAttrs(source.id, change);
+					deleteTargetEdgesStmt.run(table.numericId, source.id, relationTypeId);
+					if (parent) {
+						insertEdgeStmt.run(
+							table.numericId,
+							parent.id,
+							source.id,
+							relationTypeId,
+						);
+					}
+					for (const cachedPath of [...pathCache.keys()]) {
+						if (
+							cachedPath === fromPath ||
+							cachedPath.startsWith(`${fromPath}/`) ||
+							cachedPath === toPath ||
+							cachedPath.startsWith(`${toPath}/`)
+						) {
+							pathCache.delete(cachedPath);
+						}
+					}
+					pathCache.set(toPath, {
+						id: source.id,
+						kind: movedKind,
+						size: props.size,
+						mtime: props.mtime,
+						contentHash: props.contentHash,
+					});
+					result.moved += 1;
+					if (emitEvents) {
+						const event: WorkspacePathEvent = {
+							type: "path",
+							tableId: table.id,
+							tableIdentifier: table.identifier,
+							op: "moved",
+							path: toPath,
+							fromPath,
+							kind: movedKind,
+						};
+						pendingEvents.push(event);
+					}
+				};
+
+				for (const change of changes) {
+					if (!change || typeof change !== "object") {
+						throw new HubValidationError("Mirror change must be an object");
+					}
+					switch (change.op) {
+						case "created":
+							applyCreated(change);
+							break;
+						case "modified":
+							applyModified(change);
+							break;
+						case "deleted":
+							applyDeleted(change);
+							break;
+						case "moved":
+							applyMoved(change);
+							break;
+						default:
+							throw new HubValidationError(
+								`Unsupported mirror change op: '${String((change as { op?: unknown }).op)}'`,
+							);
+					}
+				}
+
+				if (options.pruneMissingExcept !== undefined) {
+					const keep = new Set<string>([""]);
+					const addWithAncestors = (rawPath: string): void => {
+						const normalized = normalizeRelativePath(rawPath);
+						if (normalized === "") return;
+						let current: string | null = normalized;
+						while (current !== null && current !== "") {
+							keep.add(current);
+							current = parentRelativePath(current);
+						}
+					};
+					for (const keepPath of options.pruneMissingExcept) {
+						addWithAncestors(String(keepPath));
+					}
+					const allRows = selectAllWithKindStmt.all(table.numericId);
+					for (const row of allRows) {
+						const kind = parseNodeKind(row.kind ?? undefined, "file");
+						if (kind === "pending") {
+							addWithAncestors(row.content);
+						}
+					}
+					const stale = allRows
+						.filter((row) => {
+							if (row.content === "" || keep.has(row.content)) return false;
+							return parseNodeKind(row.kind ?? undefined, "file") !== "pending";
+						})
+						.sort((a, b) => {
+							const depthDiff = pathDepth(b.content) - pathDepth(a.content);
+							return depthDiff !== 0 ? depthDiff : comparePaths(a.content, b.content);
+						});
+					for (const row of stale) {
+						const kind = parseNodeKind(row.kind ?? undefined, "file");
+						deleteNodeById(toNumericId(row.id), row.content);
+						result.pruned += 1;
+						if (emitEvents) {
+							pendingEvents.push({
+								type: "path",
+								tableId: table.id,
+								tableIdentifier: table.identifier,
+								op: "deleted",
+								path: row.content,
+								kind,
+							});
+						}
+					}
+				}
+
+				return { result, pendingEvents };
+			})();
+
+			if (emitEvents) {
+				for (const event of outcome.pendingEvents) {
+					this.events.publish(event);
+				}
+			}
+			return outcome.result;
+		});
+	}
+}

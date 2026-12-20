@@ -1347,7 +1347,11 @@ function classifyApiAccess(
 	relationIds: string[];
 	requiresGlobalScope: boolean;
 } {
-	if (isRestAdminRoute(method, pathname)) {
+	const upper = method.toUpperCase();
+	if (
+		isRestAdminRoute(method, pathname) ||
+		(pathname === "/api/hub/spaces" && upper !== "GET")
+	) {
 		return {
 			action: "admin",
 			tableIds: [],
@@ -1362,6 +1366,14 @@ function classifyApiAccess(
 	url.searchParams.forEach((value, key) => {
 		collectTableIds(value, tableIds, key);
 	});
+	if (pathname.startsWith("/api/hub/")) {
+		const spaceQuery = url.searchParams.get("space")?.trim();
+		if (spaceQuery) tableIds.add(spaceQuery);
+		if (isRecord(body) && typeof body.space === "string") {
+			const spaceBody = body.space.trim();
+			if (spaceBody) tableIds.add(spaceBody);
+		}
+	}
 	const nodeIds = new Set<string>(collectNodeIds(body));
 	const pathNodeId = extractRestNodePathParam(pathname);
 	if (pathNodeId) nodeIds.add(pathNodeId);

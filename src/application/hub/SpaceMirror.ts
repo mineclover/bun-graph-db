@@ -1,0 +1,1038 @@
+/**
+ * Node-only filesystem mirror for hub spaces: canonical root validation,
+ * contained-path checks, initial scans, and recursive fs.watch reconciliation.
+ * This is the only hub module that uses Node built-ins.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import {
+	type Dirent,
+	type FSWatcher,
+	lstatSync,
+	readFileSync,
+	readdirSync,
+	realpathSync,
+	type Stats,
+	statSync,
+	watch,
+} from "node:fs";
+import { dirname, join, sep } from "node:path";
+import { IgnoreMatcher } from "./IgnoreMatcher.js";
+import {
+	HubValidationError,
+	isAbsolutePathString,
+	baseNameOf,
+	normalizeAbsolutePathForComparison,
+	normalizeRelativePath,
+	parentRelativePath,
+	pathDepth,
+	PathOutsideSpaceError,
+	relativeFromRoot,
+} from "./PathNormalization.js";
+import type {
+	HubScanSummary,
+	HubSpaceRecord,
+	MirrorChange,
+	PathIndexService,
+	PathIndexNode,
+	RegisterAndScanSpaceResult,
+	RegisterHubSpaceInput,
+} from "./PathIndexService.js";
+
+export interface SpaceMirrorOptions {
+	/** Quiet period after the last fs.watch event before reconciling. */
+	debounceMs?: number;
+	/** Files larger than this are indexed without a SHA-256 content hash. */
+	maxHashBytes?: number;
+}
+
+interface DiskEntry {
+	path: string;
+	kind: "dir" | "file";
+	size: number;
+	mtime: number;
+	contentHash: string;
+}
+
+interface TreeSnapshot {
+	entries: Map<string, DiskEntry>;
+	files: number;
+	dirs: number;
+	skipped: number;
+}
+
+interface WatchedSpace {
+	space: HubSpaceRecord;
+	rootRealPath: string;
+	watcher: FSWatcher;
+	timer: ReturnType<typeof setTimeout> | undefined;
+	pendingPaths: Set<string>;
+	needsFullReconcile: boolean;
+}
+
+function comparePaths(a: string, b: string): number {
+	return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isWithin(root: string, candidate: string): boolean {
+	if (candidate === root) return true;
+	const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+	return candidate.startsWith(prefix);
+}
+
+function absolutePathForRelative(rootRealPath: string, relPath: string): string {
+	if (relPath === "") return rootRealPath;
+	return join(rootRealPath, ...relPath.split("/"));
+}
+
+function isMissingPathError(error: unknown): boolean {
+	if (typeof error !== "object" || error === null) return false;
+	const code = (error as { code?: unknown }).code;
+	return code === "ENOENT" || code === "ENOTDIR";
+}
+
+function fileNameToRelativePath(filename: string | Buffer | null): string | null {
+	if (!filename) return null;
+	const raw = typeof filename === "string" ? filename : filename.toString("utf8");
+	try {
+		return normalizeRelativePath(raw);
+	} catch {
+		return null;
+	}
+}
+
+/**
+ * Resolves a space root to its canonical real path and verifies it is a
+ * directory; anything else is a validation error.
+ */
+export function resolveCanonicalRoot(rootPath: string): string {
+	if (typeof rootPath !== "string" || rootPath.trim().length === 0) {
+		throw new HubValidationError("rootPath must be a non-empty string");
+	}
+	if (rootPath.includes("\0")) {
+		throw new HubValidationError("rootPath must not contain null bytes");
+	}
+	if (!isAbsolutePathString(rootPath)) {
+		throw new HubValidationError("rootPath must be an absolute path");
+	}
+	let canonical: string;
+	try {
+		canonical = realpathSync(rootPath);
+	} catch {
+		throw new HubValidationError(`Space root does not exist: '${rootPath}'`);
+	}
+	try {
+		if (!statSync(canonical).isDirectory()) {
+			throw new HubValidationError(
+				`Space root is not a directory: '${rootPath}'`,
+			);
+		}
+	} catch (error) {
+		if (error instanceof HubValidationError) throw error;
+		throw new HubValidationError(`Space root is not accessible: '${rootPath}'`);
+	}
+	return canonical;
+}
+
+/**
+ * Resolves a relative or absolute path to a lexical absolute path contained in
+ * the canonical root. Rejects null bytes, `..` escapes, sibling prefixes, and
+ * symlinks (including directory components) that resolve outside the root.
+ */
+export function resolveContainedPath(
+	rootRealPath: string,
+	inputPath: string,
+): string {
+	if (typeof rootRealPath !== "string" || rootRealPath.trim().length === 0) {
+		throw new HubValidationError("rootRealPath must be a non-empty string");
+	}
+	if (typeof inputPath !== "string") {
+		throw new HubValidationError("path must be a string");
+	}
+	if (inputPath.includes("\0")) {
+		throw new HubValidationError("path must not contain null bytes");
+	}
+	let canonicalRoot: string;
+	try {
+		canonicalRoot = realpathSync(rootRealPath);
+	} catch {
+		throw new HubValidationError(`Space root does not exist: '${rootRealPath}'`);
+	}
+	let candidateAbs: string;
+	if (isAbsolutePathString(inputPath)) {
+		let relative: string | null = null;
+		const rootSpellings = [canonicalRoot];
+		try {
+			const normalizedRoot = normalizeAbsolutePathForComparison(rootRealPath);
+			if (normalizedRoot !== canonicalRoot) rootSpellings.push(normalizedRoot);
+		} catch {
+			// Keep the canonical spelling only.
+		}
+		for (const rootSpelling of rootSpellings) {
+			try {
+				relative = relativeFromRoot(rootSpelling, inputPath);
+				break;
+			} catch (error) {
+				if (!(error instanceof PathOutsideSpaceError)) throw error;
+			}
+		}
+		if (relative === null) {
+			throw new PathOutsideSpaceError(
+				`Path '${inputPath}' is outside space root '${canonicalRoot}'`,
+			);
+		}
+		candidateAbs =
+			relative === ""
+				? canonicalRoot
+				: join(canonicalRoot, ...relative.split("/"));
+	} else {
+		const normalized = normalizeRelativePath(inputPath);
+		candidateAbs =
+			normalized === ""
+				? canonicalRoot
+				: join(canonicalRoot, ...normalized.split("/"));
+	}
+
+	let current = candidateAbs;
+	for (;;) {
+		try {
+			const real = realpathSync(current);
+			if (!isWithin(canonicalRoot, real)) {
+				throw new PathOutsideSpaceError(
+					`Path resolves outside the space root: '${inputPath}'`,
+				);
+			}
+			break;
+		} catch (error) {
+			if (error instanceof PathOutsideSpaceError) throw error;
+			try {
+				const stat = lstatSync(current);
+				if (stat.isSymbolicLink()) {
+					throw new PathOutsideSpaceError(
+						`Symlink escapes the space root or is broken: '${inputPath}'`,
+					);
+				}
+			} catch (lstatError) {
+				if (lstatError instanceof PathOutsideSpaceError) throw lstatError;
+			}
+			const parent = dirname(current);
+			if (parent === current) {
+				throw new PathOutsideSpaceError(
+					`Path resolves outside the space root: '${inputPath}'`,
+				);
+			}
+			current = parent;
+		}
+	}
+	return candidateAbs;
+}
+
+function hashFile(absPath: string): string {
+	try {
+		return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+	} catch {
+		return "";
+	}
+}
+
+function loadGitignore(dirAbs: string, baseRelDir: string, matcher: IgnoreMatcher): void {
+	const ignorePath = join(dirAbs, ".gitignore");
+	try {
+		const stat = lstatSync(ignorePath);
+		if (!stat.isFile() || stat.isSymbolicLink()) return;
+		const lines = readFileSync(ignorePath, "utf8").split(/\r?\n/);
+		matcher.addRules(baseRelDir, lines);
+	} catch {
+		// Missing or unreadable .gitignore is simply ignored.
+	}
+}
+
+function buildTreeSnapshot(
+	space: HubSpaceRecord,
+	rootRealPath: string,
+	maxHashBytes: number,
+): TreeSnapshot {
+	const matcher = new IgnoreMatcher({ ignoreGlobs: space.ignoreGlobs });
+	const entries = new Map<string, DiskEntry>();
+	let files = 0;
+	let dirs = 0;
+	let skipped = 0;
+
+	const stack: Array<{ abs: string; rel: string }> = [
+		{ abs: rootRealPath, rel: "" },
+	];
+
+	while (stack.length > 0) {
+		const current = stack.pop();
+		if (!current) break;
+		loadGitignore(current.abs, current.rel, matcher);
+
+		let dirents: Dirent[];
+		try {
+			dirents = readdirSync(current.abs, { withFileTypes: true });
+		} catch {
+			skipped += 1;
+			continue;
+		}
+		dirents.sort((a, b) => comparePaths(a.name, b.name));
+		const childDirs: Array<{ abs: string; rel: string }> = [];
+		for (const dirent of dirents) {
+			const rel = current.rel === "" ? dirent.name : `${current.rel}/${dirent.name}`;
+			const abs = join(current.abs, dirent.name);
+			const isSymlink = dirent.isSymbolicLink();
+			const isDirectory = !isSymlink && dirent.isDirectory();
+			if (matcher.isIgnored(rel, isDirectory)) {
+				skipped += 1;
+				continue;
+			}
+			if (isSymlink) {
+				skipped += 1;
+				continue;
+			}
+			if (isDirectory) {
+				let mtime = 0;
+				try {
+					mtime = Math.trunc(lstatSync(abs).mtimeMs);
+				} catch {
+					skipped += 1;
+					continue;
+				}
+				entries.set(rel, {
+					path: rel,
+					kind: "dir",
+					size: 0,
+					mtime,
+					contentHash: "",
+				});
+				dirs += 1;
+				childDirs.push({ abs, rel });
+				continue;
+			}
+			if (dirent.isFile()) {
+				let stat: Stats;
+				try {
+					stat = lstatSync(abs);
+				} catch {
+					skipped += 1;
+					continue;
+				}
+				if (!stat.isFile()) {
+					skipped += 1;
+					continue;
+				}
+				const size = stat.size;
+				const mtime = Math.trunc(stat.mtimeMs);
+				const contentHash = size <= maxHashBytes ? hashFile(abs) : "";
+				entries.set(rel, {
+					path: rel,
+					kind: "file",
+					size,
+					mtime,
+					contentHash,
+				});
+				files += 1;
+				continue;
+			}
+			skipped += 1;
+		}
+		// LIFO stack: push in reverse so directories are visited in sorted order.
+		for (let index = childDirs.length - 1; index >= 0; index -= 1) {
+			const child = childDirs[index];
+			if (child) stack.push(child);
+		}
+	}
+	return { entries, files, dirs, skipped };
+}
+
+function pairMovedFileChanges(
+	deleted: readonly MirrorChange[],
+	created: readonly MirrorChange[],
+): {
+	moved: MirrorChange[];
+	deleted: MirrorChange[];
+	created: MirrorChange[];
+} {
+	const usedDeleted = new Set<number>();
+	const usedCreated = new Set<number>();
+	const moved: MirrorChange[] = [];
+	const createdOrdered = created
+		.map((change, index) => ({ change, index }))
+		.sort((a, b) => comparePaths(a.change.path, b.change.path));
+	for (const { change: createdChange, index: createdIndex } of createdOrdered) {
+		if (
+			createdChange.kind !== "file" ||
+			(createdChange.size ?? 0) <= 0 ||
+			!createdChange.contentHash
+		) {
+			continue;
+		}
+		const matchIndex = deleted.findIndex((deletedChange, deletedIndex) => {
+			if (usedDeleted.has(deletedIndex)) return false;
+			if (deletedChange.kind !== "file") return false;
+			if ((deletedChange.size ?? 0) <= 0) return false;
+			if (deletedChange.contentHash !== createdChange.contentHash) return false;
+			if (
+				deletedChange.size !== undefined &&
+				createdChange.size !== undefined &&
+				deletedChange.size !== createdChange.size
+			) {
+				return false;
+			}
+			return true;
+		});
+		if (matchIndex < 0) continue;
+		const deletedChange = deleted[matchIndex];
+		if (!deletedChange) continue;
+		usedDeleted.add(matchIndex);
+		usedCreated.add(createdIndex);
+		moved.push({
+			op: "moved",
+			fromPath: deletedChange.path,
+			path: createdChange.path,
+			kind: "file",
+			size: createdChange.size,
+			mtime: createdChange.mtime,
+			contentHash: createdChange.contentHash,
+		});
+	}
+	return {
+		moved,
+		deleted: deleted.filter((_, index) => !usedDeleted.has(index)),
+		created: created.filter((_, index) => !usedCreated.has(index)),
+	};
+}
+
+export class SpaceMirror {
+	private readonly pathIndex: PathIndexService;
+	private readonly debounceMs: number;
+	private readonly maxHashBytes: number;
+	private readonly watchers = new Map<string, WatchedSpace>();
+
+	constructor(pathIndex: PathIndexService, options: SpaceMirrorOptions = {}) {
+		this.pathIndex = pathIndex;
+		const debounceMs = options.debounceMs ?? 80;
+		const maxHashBytes = options.maxHashBytes ?? 16 * 1024 * 1024;
+		if (
+			typeof debounceMs !== "number" ||
+			!Number.isFinite(debounceMs) ||
+			debounceMs < 0
+		) {
+			throw new RangeError("debounceMs must be a non-negative finite number");
+		}
+		if (
+			typeof maxHashBytes !== "number" ||
+			!Number.isFinite(maxHashBytes) ||
+			maxHashBytes < 0
+		) {
+			throw new RangeError("maxHashBytes must be a non-negative finite number");
+		}
+		this.debounceMs = debounceMs;
+		this.maxHashBytes = maxHashBytes;
+	}
+
+	static resolveCanonicalRoot(rootPath: string): string {
+		return resolveCanonicalRoot(rootPath);
+	}
+
+	static resolveContainedPath(rootRealPath: string, inputPath: string): string {
+		return resolveContainedPath(rootRealPath, inputPath);
+	}
+
+	resolveCanonicalRoot(rootPath: string): string {
+		return resolveCanonicalRoot(rootPath);
+	}
+
+	resolveContainedPath(rootRealPath: string, inputPath: string): string {
+		return resolveContainedPath(rootRealPath, inputPath);
+	}
+
+	registerAndScanSpace(input: RegisterHubSpaceInput): RegisterAndScanSpaceResult {
+		const canonicalRoot = resolveCanonicalRoot(input.rootPath);
+		const space = this.pathIndex.createSpace({
+			identifier: input.identifier,
+			rootPath: canonicalRoot,
+			sourceRootPath: input.rootPath.trim(),
+			mode: input.mode,
+			ignoreGlobs: input.ignoreGlobs,
+		});
+		const scan = this.runScan(space);
+		if (input.autoWatch !== false) {
+			this.startWatching(space.identifier);
+		}
+		return {
+			space,
+			scanJobId: scan.id,
+			scan,
+		};
+	}
+
+	initialScan(spaceKey: string): HubScanSummary {
+		const space = this.pathIndex.requireSpace(spaceKey);
+		return this.runScan(space);
+	}
+
+	resolveValidatedTreePath(
+		spaceKeyOrSpace: string | HubSpaceRecord,
+		rawPath: string,
+	): string {
+		const space =
+			typeof spaceKeyOrSpace === "string"
+				? this.pathIndex.requireSpace(spaceKeyOrSpace)
+				: spaceKeyOrSpace;
+		return resolveContainedPath(space.rootPath, rawPath ?? "");
+	}
+
+	private runScan(space: HubSpaceRecord): HubScanSummary {
+		const startedMs = Date.now();
+		const startedAtDate = new Date(startedMs);
+		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const rootMtime = Math.trunc(lstatSync(rootRealPath).mtimeMs);
+		const snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
+		const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
+		const changes = this.diffSnapshot(space, snapshot, existingNodes, {
+			includeRoot: true,
+			rootMtime,
+		});
+		const keep = new Set<string>([""]);
+		for (const path of snapshot.entries.keys()) keep.add(path);
+		this.pathIndex.applyMirrorChanges(space.tableId, changes, {
+			emitEvents: false,
+			pruneMissingExcept: keep,
+		});
+		const finishedMs = Date.now();
+		return {
+			id: `scan-${randomUUID()}`,
+			space: space.identifier,
+			status: "completed",
+			files: snapshot.files,
+			dirs: snapshot.dirs,
+			skipped: snapshot.skipped,
+			durationMs: Math.max(0, finishedMs - startedMs),
+			startedAt: startedAtDate.toISOString(),
+			finishedAt: new Date(finishedMs).toISOString(),
+		};
+	}
+
+	private reconcileSpace(space: HubSpaceRecord, emitEvents: boolean): void {
+		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
+		const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
+		const changes = this.diffSnapshot(space, snapshot, existingNodes, {
+			includeRoot: false,
+			rootMtime: 0,
+			markWatcherEdits: emitEvents,
+		});
+		if (changes.length === 0) return;
+		this.pathIndex.applyMirrorChanges(space.tableId, changes, {
+			emitEvents,
+		});
+	}
+
+	private reconcilePaths(
+		space: HubSpaceRecord,
+		rootRealPath: string,
+		rawCandidatePaths: readonly string[],
+		emitEvents: boolean,
+	): void {
+		const candidates = new Set<string>();
+		for (const rawPath of rawCandidatePaths) {
+			if (typeof rawPath !== "string") continue;
+			let normalized: string;
+			try {
+				normalized = normalizeRelativePath(rawPath);
+			} catch {
+				continue;
+			}
+			if (normalized === "") continue;
+			if (normalized.split("/").includes(".git")) continue;
+			candidates.add(normalized);
+		}
+		if (candidates.size === 0) return;
+
+		const matcher = new IgnoreMatcher({ ignoreGlobs: space.ignoreGlobs });
+		const ancestorDirs = new Set<string>([""]);
+		for (const relPath of candidates) {
+			let parent = parentRelativePath(relPath);
+			while (parent !== null) {
+				ancestorDirs.add(parent);
+				parent = parentRelativePath(parent);
+			}
+		}
+		const orderedAncestors = [...ancestorDirs].sort((a, b) => {
+			const depthDiff = pathDepth(a) - pathDepth(b);
+			return depthDiff !== 0 ? depthDiff : comparePaths(a, b);
+		});
+		for (const dirRelPath of orderedAncestors) {
+			loadGitignore(
+				absolutePathForRelative(rootRealPath, dirRelPath),
+				dirRelPath,
+				matcher,
+			);
+		}
+
+		const created = new Map<string, MirrorChange>();
+		const modified = new Map<string, MirrorChange>();
+		const deleted = new Map<string, MirrorChange>();
+
+		const queueDeletedNode = (node: PathIndexNode): void => {
+			if (node.path === "" || node.kind === "pending") return;
+			deleted.set(node.path, {
+				op: "deleted",
+				path: node.path,
+				kind: node.kind,
+				size: node.size,
+				mtime: node.mtime,
+				contentHash: node.contentHash,
+			});
+		};
+		const queueDeletedWithDescendants = (node: PathIndexNode): void => {
+			queueDeletedNode(node);
+			if (node.kind !== "dir") return;
+			for (const descendant of this.pathIndex.getDescendants(
+				space.tableId,
+				node.path,
+			)) {
+				if (descendant.path === node.path || descendant.path === "") continue;
+				queueDeletedNode(descendant);
+			}
+		};
+		const queueFileState = (
+			relPath: string,
+			absPath: string,
+			stat: Stats,
+		): void => {
+			const size = stat.size;
+			const mtime = Math.trunc(stat.mtimeMs);
+			const contentHash = size <= this.maxHashBytes ? hashFile(absPath) : "";
+			const existing = this.pathIndex.getNodeByPath(space.tableId, relPath);
+			if (!existing || existing.kind === "pending" || existing.kind !== "file") {
+				created.set(relPath, {
+					op: "created",
+					path: relPath,
+					kind: "file",
+					size,
+					mtime,
+					contentHash,
+				});
+				return;
+			}
+			const changed =
+				existing.size !== size ||
+				existing.contentHash !== contentHash ||
+				(contentHash === "" &&
+					existing.contentHash === "" &&
+					existing.mtime !== mtime);
+			if (changed) {
+				modified.set(relPath, {
+					op: "modified",
+					path: relPath,
+					kind: "file",
+					size,
+					mtime,
+					contentHash,
+					lastWriter: "unknown",
+				});
+			}
+		};
+
+		const visitedDirs = new Set<string>();
+		const walkDirectory = (startRelPath: string, startAbsPath: string): void => {
+			const stack: Array<{ abs: string; rel: string }> = [
+				{ abs: startAbsPath, rel: startRelPath },
+			];
+			while (stack.length > 0) {
+				const current = stack.pop();
+				if (!current) break;
+				if (visitedDirs.has(current.rel)) continue;
+				visitedDirs.add(current.rel);
+				loadGitignore(current.abs, current.rel, matcher);
+				let dirents: Dirent[];
+				try {
+					dirents = readdirSync(current.abs, { withFileTypes: true });
+				} catch {
+					continue;
+				}
+				dirents.sort((a, b) => comparePaths(a.name, b.name));
+				const childDirs: Array<{ abs: string; rel: string }> = [];
+				for (const dirent of dirents) {
+					const rel =
+						current.rel === ""
+							? dirent.name
+							: `${current.rel}/${dirent.name}`;
+					if (rel.split("/").includes(".git")) continue;
+					const abs = join(current.abs, dirent.name);
+					let stat: Stats;
+					try {
+						stat = lstatSync(abs);
+					} catch {
+						continue;
+					}
+					const isSymlink = stat.isSymbolicLink();
+					const isDirectory = !isSymlink && stat.isDirectory();
+					if (matcher.isIgnored(rel, isDirectory)) {
+						const existing = this.pathIndex.getNodeByPath(space.tableId, rel);
+						if (existing && existing.kind !== "pending") {
+							if (existing.kind === "dir") {
+								queueDeletedWithDescendants(existing);
+							} else {
+								queueDeletedNode(existing);
+							}
+						}
+						continue;
+					}
+					if (isSymlink) continue;
+					if (isDirectory) {
+						const existing = this.pathIndex.getNodeByPath(space.tableId, rel);
+						if (existing?.kind !== "dir") {
+							created.set(rel, {
+								op: "created",
+								path: rel,
+								kind: "dir",
+								size: 0,
+								mtime: Math.trunc(stat.mtimeMs),
+								contentHash: "",
+							});
+						}
+						childDirs.push({ abs, rel });
+						continue;
+					}
+					if (stat.isFile()) {
+						queueFileState(rel, abs, stat);
+					}
+				}
+				for (let index = childDirs.length - 1; index >= 0; index -= 1) {
+					const child = childDirs[index];
+					if (child) stack.push(child);
+				}
+			}
+		};
+
+		for (const relPath of [...candidates].sort(comparePaths)) {
+			const absPath = absolutePathForRelative(rootRealPath, relPath);
+			let stat: Stats | null = null;
+			let missing = false;
+			try {
+				stat = lstatSync(absPath);
+			} catch (error) {
+				if (isMissingPathError(error)) {
+					missing = true;
+				} else {
+					continue;
+				}
+			}
+			let indexed: PathIndexNode | null | undefined;
+			const getIndexed = (): PathIndexNode | null => {
+				if (indexed === undefined) {
+					indexed = this.pathIndex.getNodeByPath(space.tableId, relPath);
+				}
+				return indexed;
+			};
+			const isDirectoryForIgnore = stat
+				? !stat.isSymbolicLink() && stat.isDirectory()
+				: getIndexed()?.kind === "dir";
+			if (matcher.isIgnored(relPath, isDirectoryForIgnore)) {
+				const existing = getIndexed();
+				if (existing && existing.kind !== "pending") {
+					if (existing.kind === "dir") {
+						queueDeletedWithDescendants(existing);
+					} else {
+						queueDeletedNode(existing);
+					}
+				}
+				continue;
+			}
+			if (missing) {
+				const existing = getIndexed();
+				if (!existing || existing.kind === "pending") continue;
+				queueDeletedWithDescendants(existing);
+				continue;
+			}
+			if (!stat) continue;
+			if (stat.isSymbolicLink()) continue;
+			if (stat.isFile()) {
+				queueFileState(relPath, absPath, stat);
+				continue;
+			}
+			if (stat.isDirectory()) {
+				const existing = getIndexed();
+				if (existing?.kind !== "dir") {
+					created.set(relPath, {
+						op: "created",
+						path: relPath,
+						kind: "dir",
+						size: 0,
+						mtime: Math.trunc(stat.mtimeMs),
+						contentHash: "",
+					});
+					walkDirectory(relPath, absPath);
+				}
+			}
+		}
+
+		const paired = pairMovedFileChanges(
+			[...deleted.values()],
+			[...created.values()],
+		);
+		const deletedSorted = [...paired.deleted].sort((a, b) => {
+			const depthDiff = pathDepth(b.path) - pathDepth(a.path);
+			return depthDiff !== 0 ? depthDiff : comparePaths(a.path, b.path);
+		});
+		const createdSorted = [...paired.created].sort((a, b) => {
+			const depthDiff = pathDepth(a.path) - pathDepth(b.path);
+			return depthDiff !== 0 ? depthDiff : comparePaths(a.path, b.path);
+		});
+		const modifiedSorted = [...modified.values()].sort((a, b) =>
+			comparePaths(a.path, b.path),
+		);
+		const changes: MirrorChange[] = [
+			...paired.moved,
+			...deletedSorted,
+			...createdSorted,
+			...modifiedSorted,
+		];
+		if (changes.length === 0) return;
+		this.pathIndex.applyMirrorChanges(space.tableId, changes, { emitEvents });
+	}
+
+	private diffSnapshot(
+		_space: HubSpaceRecord,
+		snapshot: TreeSnapshot,
+		existingNodes: readonly {
+			path: string;
+			kind: "dir" | "file" | "pending";
+			size: number;
+			mtime: number;
+			contentHash: string;
+		}[],
+		options: {
+			includeRoot: boolean;
+			rootMtime: number;
+			markWatcherEdits?: boolean;
+		},
+	): MirrorChange[] {
+		const existingByPath = new Map(existingNodes.map((node) => [node.path, node]));
+		const created: MirrorChange[] = [];
+		const modified: MirrorChange[] = [];
+		const deleted: MirrorChange[] = [];
+
+		for (const entry of snapshot.entries.values()) {
+			const existing = existingByPath.get(entry.path);
+			if (!existing || existing.kind === "pending") {
+				created.push({
+					op: "created",
+					path: entry.path,
+					kind: entry.kind,
+					size: entry.size,
+					mtime: entry.mtime,
+					contentHash: entry.contentHash,
+				});
+				continue;
+			}
+			if (existing.kind !== entry.kind) {
+				created.push({
+					op: "created",
+					path: entry.path,
+					kind: entry.kind,
+					size: entry.size,
+					mtime: entry.mtime,
+					contentHash: entry.contentHash,
+				});
+				continue;
+			}
+			if (entry.kind === "file") {
+				const changed =
+					existing.size !== entry.size ||
+					existing.contentHash !== entry.contentHash ||
+					(entry.contentHash === "" &&
+						existing.contentHash === "" &&
+						existing.mtime !== entry.mtime);
+				if (changed) {
+					modified.push({
+						op: "modified",
+						path: entry.path,
+						kind: entry.kind,
+						size: entry.size,
+						mtime: entry.mtime,
+						contentHash: entry.contentHash,
+						...(options.markWatcherEdits
+							? { lastWriter: "unknown" }
+							: {}),
+					});
+				}
+			}
+		}
+
+		for (const existing of existingNodes) {
+			if (existing.path === "") continue;
+			if (existing.kind === "pending") continue;
+			if (snapshot.entries.has(existing.path)) continue;
+			deleted.push({
+				op: "deleted",
+				path: existing.path,
+				kind: existing.kind,
+				size: existing.size,
+				mtime: existing.mtime,
+				contentHash: existing.contentHash,
+			});
+		}
+
+		const paired = pairMovedFileChanges(deleted, created);
+		const deletedSorted = [...paired.deleted].sort((a, b) => {
+			const depthDiff = pathDepth(b.path) - pathDepth(a.path);
+			return depthDiff !== 0 ? depthDiff : comparePaths(a.path, b.path);
+		});
+		const createdSorted = [...paired.created].sort((a, b) => {
+			const depthDiff = pathDepth(a.path) - pathDepth(b.path);
+			return depthDiff !== 0 ? depthDiff : comparePaths(a.path, b.path);
+		});
+		const modifiedSorted = [...modified].sort((a, b) =>
+			comparePaths(a.path, b.path),
+		);
+		const changes: MirrorChange[] = [
+			...paired.moved,
+			...deletedSorted,
+			...createdSorted,
+			...modifiedSorted,
+		];
+		if (options.includeRoot) {
+			changes.unshift({
+				op: "modified",
+				path: "",
+				kind: "dir",
+				size: 0,
+				mtime: options.rootMtime,
+				contentHash: "",
+			});
+		}
+		return changes;
+	}
+
+	private findWatcher(spaceKey: string): WatchedSpace | null {
+		const direct = this.watchers.get(spaceKey);
+		if (direct) return direct;
+		for (const state of this.watchers.values()) {
+			if (
+				state.space.identifier === spaceKey ||
+				state.space.tableId === spaceKey
+			) {
+				return state;
+			}
+		}
+		return null;
+	}
+
+	startWatching(spaceKey: string): void {
+		const space = this.pathIndex.requireSpace(spaceKey);
+		const existing = this.findWatcher(space.identifier);
+		if (existing) {
+			this.stopWatching(existing.space.identifier);
+		}
+		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const state: WatchedSpace = {
+			space,
+			rootRealPath,
+			timer: undefined,
+			pendingPaths: new Set<string>(),
+			needsFullReconcile: false,
+			watcher: watch(rootRealPath, { recursive: true }, (_eventType, filename) => {
+				if (this.watchers.get(space.identifier) !== state) return;
+				if (!filename) {
+					state.needsFullReconcile = true;
+				} else {
+					const relPath = fileNameToRelativePath(filename);
+					if (relPath === null) return;
+					if (relPath.split("/").includes(".git")) return;
+					if (baseNameOf(relPath) === ".gitignore") {
+						state.needsFullReconcile = true;
+					} else {
+						state.pendingPaths.add(relPath);
+					}
+				}
+				this.scheduleWatchedFlush(state);
+			}),
+		};
+		state.watcher.on("error", () => {
+			// Keep the process alive; the next explicit startWatching replaces it.
+		});
+		this.watchers.set(space.identifier, state);
+	}
+
+	private scheduleWatchedFlush(state: WatchedSpace): void {
+		if (state.timer !== undefined) clearTimeout(state.timer);
+		state.timer = setTimeout(() => {
+			state.timer = undefined;
+			if (this.watchers.get(state.space.identifier) !== state) return;
+			const pendingPaths = [...state.pendingPaths];
+			const needsFullReconcile = state.needsFullReconcile;
+			state.pendingPaths.clear();
+			state.needsFullReconcile = false;
+			try {
+				if (needsFullReconcile) {
+					this.reconcileSpace(state.space, true);
+				} else if (pendingPaths.length > 0) {
+					this.reconcilePaths(
+						state.space,
+						state.rootRealPath,
+						pendingPaths,
+						true,
+					);
+				}
+			} catch {
+				// A transient filesystem change during reconciliation is left for
+				// the next event; direct calls still surface errors.
+			}
+		}, this.debounceMs);
+	}
+
+	stopWatching(spaceKey: string): void {
+		const state = this.findWatcher(spaceKey);
+		if (!state) return;
+		if (state.timer !== undefined) {
+			clearTimeout(state.timer);
+			state.timer = undefined;
+		}
+		try {
+			state.watcher.close();
+		} catch {
+			// Already closed.
+		}
+		this.watchers.delete(state.space.identifier);
+	}
+
+	flush(spaceKey: string): void {
+		const state = this.findWatcher(spaceKey);
+		if (state) {
+			if (state.timer !== undefined) {
+				clearTimeout(state.timer);
+				state.timer = undefined;
+			}
+			const pendingPaths = [...state.pendingPaths];
+			const needsFullReconcile = state.needsFullReconcile;
+			state.pendingPaths.clear();
+			state.needsFullReconcile = false;
+			if (needsFullReconcile || pendingPaths.length === 0) {
+				this.reconcileSpace(state.space, true);
+			} else {
+				this.reconcilePaths(
+					state.space,
+					state.rootRealPath,
+					pendingPaths,
+					true,
+				);
+			}
+			return;
+		}
+		const space = this.pathIndex.requireSpace(spaceKey);
+		this.reconcileSpace(space, true);
+	}
+
+	close(): void {
+		for (const identifier of [...this.watchers.keys()]) {
+			this.stopWatching(identifier);
+		}
+	}
+
+	dispose(): void {
+		this.close();
+	}
+}

@@ -9,6 +9,8 @@ import type {
 	OperationDefinitionNode,
 } from "graphql";
 import { createYoga } from "graphql-yoga";
+import type { PathIndexService } from "@/application/hub/PathIndexService.js";
+import type { SpaceMirror } from "@/application/hub/SpaceMirror.js";
 import type { ILogger } from "@/application/ports/ILogger.js";
 import {
 	AccessControl,
@@ -51,6 +53,7 @@ import { handleWorkspaceRoute } from "@/presentation/http/routes/WorkspaceRoutes
 import { handleWorkspaceEventStream } from "@/presentation/http/routes/WorkspaceEventStream.js";
 import { handleWorkspaceBoardRoute } from "@/presentation/http/routes/WorkspaceBoardRoutes.js";
 import { handleDiagramRoute } from "@/presentation/http/routes/DiagramRoutes.js";
+import { handleHubRoute } from "@/presentation/http/routes/HubRoutes.js";
 import { handleKeyIssuanceRoute } from "@/presentation/http/routes/KeyIssuanceRoutes.js";
 import {
 	handleOpsOrStudioRoute,
@@ -332,6 +335,24 @@ export async function startStandaloneServer(
 		rowConcurrencyService,
 		() => workspaceEvents.lastEventId(),
 	);
+	const pathIndexService = await container.resolve<PathIndexService>(
+		CommonTokens.PATH_INDEX_SERVICE,
+	);
+	const spaceMirror = await container.resolve<SpaceMirror>(
+		CommonTokens.SPACE_MIRROR_SERVICE,
+	);
+	pathIndexService.ensureSchema();
+	for (const space of pathIndexService.listSpaces()) {
+		try {
+			spaceMirror.startWatching(space.identifier);
+		} catch (error) {
+			logger.warn(
+				`⚠️ Hub space '${space.identifier}' watcher skipped: ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		}
+	}
 
 	let schemaHandlerPromise: Promise<OptionalRouteHandler> | undefined;
 	const getSchemaHandler = (): Promise<OptionalRouteHandler> => {
@@ -660,6 +681,23 @@ export async function startStandaloneServer(
 					concurrencyResponse,
 					startedAt,
 				);
+			}
+		}
+		if (pathname.startsWith("/api/hub")) {
+			const hubResponse = await handleHubRoute(request, url, {
+				pathIndex: pathIndexService,
+				mirror: spaceMirror,
+				events: workspaceEvents,
+			});
+			if (hubResponse) {
+				if (
+					hubResponse.ok &&
+					request.method.toUpperCase() === "POST" &&
+					pathname === "/api/hub/spaces"
+				) {
+					autoPersistence.markDirty();
+				}
+				return record(metrics, request, pathname, hubResponse, startedAt);
 			}
 		}
 		if (pathname.startsWith("/api/workspace")) {
