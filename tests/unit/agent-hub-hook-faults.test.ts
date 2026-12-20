@@ -833,3 +833,93 @@ describe("QA-11 pre-commit batching and fail-open", () => {
 		60_000,
 	);
 });
+
+describe("R-03 pre-commit auth and malformed response handling", () => {
+	it("denies HTTP 401/scoped denials, warns on array 200 responses, and fails open on 404 SPACE_NOT_FOUND", async () => {
+		let mode: "unauthorized" | "array" | "scoped_denial" | "space_not_found" =
+			"unauthorized";
+		const { url, requests } = await startFaultServer((_request, url) => {
+			if (url.pathname === "/api/hub/check") {
+				if (mode === "unauthorized") {
+					return jsonResponse(
+						{
+							success: false,
+							error: "Authentication required",
+							code: "authentication_required",
+						},
+						401,
+					);
+				}
+				if (mode === "array") {
+					return jsonResponse([]);
+				}
+				if (mode === "scoped_denial") {
+					return jsonResponse(
+						{ success: false, error: "Not found", code: "not_found" },
+						404,
+					);
+				}
+				return jsonResponse(
+					{
+						success: false,
+						error: "Hub space not found: '/tmp/outside'",
+						code: "SPACE_NOT_FOUND",
+					},
+					404,
+				);
+			}
+			if (url.pathname === "/api/hub/hook-telemetry") {
+				return jsonResponse({ success: true, data: { recorded: 1 } });
+			}
+			return jsonResponse({ success: false, error: "Not found" }, 404);
+		});
+		const gitRoot = await initGitRepo();
+		write(gitRoot, "src/file.ts", "export const value = 1;\n");
+		const add = await runProcess("git", ["add", "-A", "--", "."], {
+			cwd: gitRoot,
+			env: cleanEnv({}),
+		});
+		expect(add.status).toBe(0);
+		const runPreCommit = () =>
+			runProcess(process.execPath, [PRE_COMMIT_PATH], {
+				cwd: gitRoot,
+				env: cleanEnv({
+					AGENT_HUB_URL: url,
+					AGENT_HUB_ID: "commit-agent",
+				}),
+			});
+
+		mode = "unauthorized";
+		const unauthorized = await runPreCommit();
+		expect(unauthorized.status).toBe(1);
+		expect(unauthorized.stderr).toContain("DENY");
+		expect(unauthorized.stderr).toContain("HTTP 401");
+		expect(unauthorized.stderr).toContain("authentication_required");
+
+		mode = "scoped_denial";
+		const scopedDenial = await runPreCommit();
+		expect(scopedDenial.status).toBe(1);
+		expect(scopedDenial.stderr).toContain("DENY");
+		expect(scopedDenial.stderr).toContain("HTTP 404");
+		expect(scopedDenial.stderr).toContain("not_found");
+
+		mode = "array";
+		const arrayStart = requests.length;
+		const arrayResponse = await runPreCommit();
+		expect(arrayResponse.status).toBe(0);
+		expect(arrayResponse.stderr).toContain(
+			"Invalid Agent Hub check response",
+		);
+		expect(
+			requests
+				.slice(arrayStart)
+				.filter((request) => request.pathname === "/api/hub/check"),
+		).toHaveLength(1);
+
+		mode = "space_not_found";
+		const spaceNotFound = await runPreCommit();
+		expect(spaceNotFound.status).toBe(0);
+		expect(spaceNotFound.stderr).toContain("HTTP 404");
+		expect(spaceNotFound.stderr).toContain("SPACE_NOT_FOUND");
+	});
+});

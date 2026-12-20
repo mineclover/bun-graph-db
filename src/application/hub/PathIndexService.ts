@@ -208,6 +208,7 @@ interface SpaceRow {
 	table_id: number | bigint | string;
 	identifier: string;
 	root_path: string;
+	source_root_path: string | null;
 	mode: string;
 	ignore_globs: string;
 	require_lease: number | bigint | null;
@@ -315,6 +316,7 @@ const LEGACY_ATTRIBUTE_IDENTIFIER_MIGRATIONS: readonly (readonly [
 const HUB_SPACE_DDL = `CREATE TABLE IF NOT EXISTS hub_spaces (
   table_id     INTEGER PRIMARY KEY REFERENCES tables(id) ON DELETE CASCADE,
   root_path    TEXT NOT NULL UNIQUE,
+  source_root_path TEXT,
   mode         TEXT NOT NULL DEFAULT 'advisory' CHECK (mode IN ('advisory','enforce')),
   ignore_globs TEXT NOT NULL DEFAULT '[]',
   require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1)),
@@ -427,6 +429,11 @@ export class PathIndexService {
 					`ALTER TABLE hub_spaces ADD COLUMN require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1))`,
 				);
 			}
+			if (!columns.some((column) => column.name === "source_root_path")) {
+				this.db.exec(
+					`ALTER TABLE hub_spaces ADD COLUMN source_root_path TEXT`,
+				);
+			}
 			this.migrateLegacyAttributeIdentifiers();
 			this.db.run(
 				`INSERT OR IGNORE INTO relation_types (identifier, description, category)
@@ -434,6 +441,35 @@ export class PathIndexService {
 			);
 		})();
 		this.schemaReady = true;
+		this.loadRootAliases();
+	}
+
+	/**
+	 * Reloads persisted non-canonical root spellings so OS aliases such as
+	 * `/tmp` versus `/private/tmp` keep resolving after a service restart.
+	 */
+	private loadRootAliases(): void {
+		const rows = this.db
+			.query<
+				{
+					table_id: number | bigint | string;
+					root_path: string;
+					source_root_path: string | null;
+				},
+				[]
+			>(
+				`SELECT table_id, root_path, source_root_path
+				 FROM hub_spaces
+				 ORDER BY table_id ASC`,
+			)
+			.all();
+		this.rootAliases.clear();
+		for (const row of rows) {
+			if (typeof row.source_root_path !== "string") continue;
+			const alias = row.source_root_path.trim();
+			if (alias.length === 0 || alias === row.root_path) continue;
+			this.rootAliases.set(String(row.table_id), [alias]);
+		}
 	}
 
 	/**
@@ -485,9 +521,10 @@ export class PathIndexService {
 
 	listSpaces(): HubSpaceRecord[] {
 		this.ensureSchema();
+		this.loadRootAliases();
 		const rows = this.db
 			.query<SpaceRow, []>(
-				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.source_root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
 				 FROM hub_spaces hs
 				 JOIN tables t ON t.id = hs.table_id
 				 ORDER BY hs.table_id ASC`,
@@ -504,7 +541,7 @@ export class PathIndexService {
 		const key = spaceKey.trim();
 		const row = this.db
 			.query<SpaceRow, [string, string]>(
-				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.source_root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
 				 FROM hub_spaces hs
 				 JOIN tables t ON t.id = hs.table_id
 				 WHERE CAST(hs.table_id AS TEXT) = ? OR t.identifier = ?
@@ -602,6 +639,7 @@ export class PathIndexService {
 		absPath: string,
 	): string | null {
 		this.ensureSchema();
+		this.loadRootAliases();
 		const record = typeof space === "string" ? this.requireSpace(space) : space;
 		if (
 			typeof absPath !== "string" ||
@@ -670,6 +708,12 @@ export class PathIndexService {
 		if (typeof requireLease !== "boolean") {
 			throw new HubValidationError("requireLease must be a boolean");
 		}
+		const sourceRootPath =
+			typeof input.sourceRootPath === "string" &&
+			input.sourceRootPath.trim().length > 0 &&
+			input.sourceRootPath.trim() !== rootPath
+				? input.sourceRootPath.trim()
+				: null;
 
 		return this.db.transaction(() => {
 			const existingTable = this.db
@@ -731,22 +775,19 @@ export class PathIndexService {
 			}
 
 			this.db.run(
-				`INSERT INTO hub_spaces (table_id, root_path, mode, ignore_globs, require_lease)
-				 VALUES (?, ?, ?, ?, ?)`,
+				`INSERT INTO hub_spaces (table_id, root_path, source_root_path, mode, ignore_globs, require_lease)
+				 VALUES (?, ?, ?, ?, ?, ?)`,
 				[
 					tableIdNum,
 					rootPath,
+					sourceRootPath,
 					mode,
 					JSON.stringify(ignoreGlobs),
 					requireLease ? 1 : 0,
 				],
 			);
-			if (
-				typeof input.sourceRootPath === "string" &&
-				input.sourceRootPath.trim().length > 0 &&
-				input.sourceRootPath.trim() !== rootPath
-			) {
-				this.rootAliases.set(tableId, [input.sourceRootPath.trim()]);
+			if (sourceRootPath !== null) {
+				this.rootAliases.set(tableId, [sourceRootPath]);
 			}
 
 			const rootResult = this.db.run(

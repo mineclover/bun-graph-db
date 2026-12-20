@@ -4,7 +4,8 @@ import { writeSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 
 const DEFAULT_TIMEOUT_MS = 1500;
-const DENY_HTTP_STATUSES = new Set([400, 403]);
+const DENY_HTTP_STATUSES = new Set([400, 401, 403]);
+const VALID_DECISIONS = new Set(["allow", "warn", "deny"]);
 
 function writeErr(text) {
 	writeSync(2, text);
@@ -74,6 +75,20 @@ function describeHttpError(response, payload, fallback) {
 	return `${fallback}: HTTP ${response.status}${code ? ` ${code}` : ""}${error ? ` (${error})` : ""}`;
 }
 
+function isDeniedResponse(status, payload) {
+	if (DENY_HTTP_STATUSES.has(status)) return true;
+	const code =
+		payload &&
+		typeof payload === "object" &&
+		!Array.isArray(payload) &&
+		typeof payload.code === "string"
+			? payload.code
+			: undefined;
+	if (code === "PATH_OUTSIDE_SPACE") return true;
+	if (status === 404) return code !== "SPACE_NOT_FOUND";
+	return false;
+}
+
 function formatConflict(label, entryPath, violation) {
 	const parts = [`hub-pre-commit: ${label} '${entryPath}'`];
 	if (violation.holderId) parts.push(`held by '${violation.holderId}'`);
@@ -106,7 +121,7 @@ async function main() {
 			"diff",
 			"--cached",
 			"--name-status",
-			"--diff-filter=ACMRD",
+			"--diff-filter=ACMRDT",
 			"--find-copies-harder",
 			"-z",
 		],
@@ -121,6 +136,7 @@ async function main() {
 	for (const entry of entries) {
 		const startedAt = nowMs();
 		const absPath = resolvePath(repoRoot, entry.path);
+		// `T` (typechange) is checked as a write so an escaping symlink fails.
 		const op = entry.status === "D" ? "delete" : "write";
 		let response;
 		let payload = null;
@@ -153,7 +169,7 @@ async function main() {
 			httpRttMs: Math.max(0, afterFetchAt - fetchStartedAt),
 			clientTotalMs: Math.max(0, afterFetchAt - startedAt),
 		});
-		if (DENY_HTTP_STATUSES.has(response.status)) {
+		if (isDeniedResponse(response.status, payload)) {
 			const detail = describeHttpError(
 				response,
 				payload,
@@ -163,7 +179,11 @@ async function main() {
 			denied = true;
 			continue;
 		}
-		if (!response.ok || !payload || typeof payload !== "object") {
+		const payloadIsPlainObject =
+			payload !== null &&
+			typeof payload === "object" &&
+			!Array.isArray(payload);
+		if (!response.ok || !payloadIsPlainObject) {
 			const detail = response.ok
 				? "Invalid Agent Hub check response"
 				: describeHttpError(response, payload, "Agent Hub check failed");
@@ -173,10 +193,18 @@ async function main() {
 			continue;
 		}
 		const result =
-			payload.data && typeof payload.data === "object"
+			payload.data &&
+			typeof payload.data === "object" &&
+			!Array.isArray(payload.data)
 				? payload.data
 				: payload;
 		const decision = result.decision;
+		if (!VALID_DECISIONS.has(decision)) {
+			writeErr(
+				`hub-pre-commit: Agent Hub unavailable (fail-open) for '${entry.path}': Invalid Agent Hub check decision\n`,
+			);
+			continue;
+		}
 		const report =
 			result.report && typeof result.report === "object"
 				? result.report

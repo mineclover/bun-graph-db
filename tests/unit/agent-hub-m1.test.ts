@@ -1886,6 +1886,125 @@ describe("M1 P0/P1 regressions (F-01, F-02)", () => {
 	});
 });
 
+describe("M1 final polish regressions (R-01, R-07)", () => {
+	it("persists root aliases and rejects in-root and escaping symlinks after restart, including fallback aliases (R-01)", async () => {
+		const { db, mirror } = await makeEnv();
+		const realParent = makeTempDir("agent-hub-r01-real-");
+		const spaceRoot = join(realParent, "space");
+		mkdirSync(spaceRoot, { recursive: true });
+		const outside = makeTempDir("agent-hub-r01-outside-");
+		const outsideFile = write(outside, "secret.txt", "secret");
+		write(spaceRoot, "target.txt", "target");
+		write(spaceRoot, "nested/inside.txt", "inside");
+		symlinkSync("target.txt", join(spaceRoot, "inside-link.txt"));
+		symlinkSync(outsideFile, join(spaceRoot, "escape-link.txt"));
+		symlinkSync("nested", join(spaceRoot, "inside-dir-link"));
+		symlinkSync(outside, join(spaceRoot, "escape-dir-link"));
+
+		const aliasParent = join(
+			makeTempDir("agent-hub-r01-alias-"),
+			"parent",
+		);
+		symlinkSync(realParent, aliasParent);
+		const aliasSpaceRoot = join(aliasParent, "space");
+
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "r01-alias-space",
+			rootPath: aliasSpaceRoot,
+			autoWatch: false,
+		});
+		expect(space.rootPath).toBe(resolveCanonicalRoot(spaceRoot));
+		expect(space.rootPath).not.toBe(aliasSpaceRoot);
+
+		const freshIndex = new PathIndexService(db);
+		const freshMirror = new SpaceMirror(freshIndex, { debounceMs: 25 });
+		mirrors.push(freshMirror);
+		const restartedSpace = freshIndex.requireSpace(space.identifier);
+		expect(restartedSpace.rootPath).toBe(space.rootPath);
+		expect(
+			freshIndex.resolveSpaceForPath(join(aliasSpaceRoot, "target.txt"))
+				?.identifier,
+		).toBe(space.identifier);
+		expect(
+			freshIndex.resolveRelativePath(
+				restartedSpace,
+				join(aliasSpaceRoot, "target.txt"),
+			),
+		).toBe("target.txt");
+		expect(
+			freshMirror.resolveSpaceForValidatedPath(
+				join(aliasSpaceRoot, "target.txt"),
+			),
+		).toMatchObject({
+			space: { identifier: space.identifier },
+			path: "target.txt",
+		});
+
+		const symlinkPaths = [
+			"inside-link.txt",
+			"escape-link.txt",
+			"inside-dir-link",
+			"escape-dir-link",
+			"inside-dir-link/inside.txt",
+			"escape-dir-link/secret.txt",
+		];
+		for (const relPath of symlinkPaths) {
+			expect(() =>
+				freshMirror.resolveSpaceForValidatedPath(
+					join(aliasSpaceRoot, relPath),
+				),
+			).toThrowError(PathOutsideSpaceError);
+		}
+
+		const fallbackAliasParent = join(
+			makeTempDir("agent-hub-r01-fallback-"),
+			"parent",
+		);
+		symlinkSync(realParent, fallbackAliasParent);
+		const fallbackAliasRoot = join(fallbackAliasParent, "space");
+		expect(
+			freshMirror.resolveSpaceForValidatedPath(
+				join(fallbackAliasRoot, "target.txt"),
+			),
+		).toMatchObject({
+			space: { identifier: space.identifier },
+			path: "target.txt",
+		});
+		for (const relPath of symlinkPaths) {
+			expect(() =>
+				freshMirror.resolveSpaceForValidatedPath(
+					join(fallbackAliasRoot, relPath),
+				),
+			).toThrowError(PathOutsideSpaceError);
+		}
+	});
+
+	it("cleans up the watcher when startWatching reconcile fails (R-07)", async () => {
+		const { db, mirror } = await makeEnv();
+		const root = makeTempDir("agent-hub-r07-");
+		write(root, "existing.txt", "existing");
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "r07-space",
+			rootPath: root,
+			autoWatch: false,
+		});
+		write(root, "added.txt", "added");
+		db.run(`DELETE FROM relation_types WHERE identifier = 'parentOf'`);
+
+		expect(() =>
+			mirror.startWatching(space.identifier, { reconcile: true }),
+		).toThrowError(/parentOf relation type is missing/);
+		expect(mirror.getWatcherStats()).toEqual({
+			watchedSpaces: 0,
+			activeOsWatchers: 0,
+			reusedWatchers: 0,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
+		});
+	});
+});
+
 describe("M1 Wave 1 regressions (F-11, F-13)", () => {
 	it("closes symlink check-then-read races with O_NOFOLLOW and regular-file checks (F-13)", async () => {
 		const root = makeTempDir("agent-hub-f13-");

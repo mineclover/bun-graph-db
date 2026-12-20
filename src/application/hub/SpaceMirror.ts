@@ -397,23 +397,31 @@ const GROWTH_CHUNK_BYTES = 64 * 1024;
 const growthProbeBuffer = Buffer.allocUnsafe(1);
 
 function readFdUpTo(fd: number, size: number, maxBytes: number): Buffer | null {
-	if (size === 0) return Buffer.alloc(0);
 	if (size > maxBytes) return null;
 
-	const initial = Buffer.allocUnsafe(size);
-	let offset = 0;
-	while (offset < size) {
-		const bytesRead = readSync(fd, initial, offset, size - offset, null);
-		if (bytesRead <= 0) break;
-		offset += bytesRead;
-	}
-	if (offset < size) {
-		return initial.subarray(0, offset);
+	let initial: Buffer;
+	if (size === 0) {
+		// fstat reported an empty file; probe one byte in case it grew before read.
+		const probed = readSync(fd, growthProbeBuffer, 0, 1, null);
+		if (probed <= 0) return Buffer.alloc(0);
+		if (probed > maxBytes) return null;
+		initial = Buffer.from(growthProbeBuffer.subarray(0, probed));
+	} else {
+		initial = Buffer.allocUnsafe(size);
+		let offset = 0;
+		while (offset < size) {
+			const bytesRead = readSync(fd, initial, offset, size - offset, null);
+			if (bytesRead <= 0) break;
+			offset += bytesRead;
+		}
+		if (offset < size) {
+			return initial.subarray(0, offset);
+		}
 	}
 
 	const probed = readSync(fd, growthProbeBuffer, 0, 1, null);
 	if (probed <= 0) return initial;
-	let total = size + probed;
+	let total = initial.length + probed;
 	if (total > maxBytes) return null;
 
 	const chunks: Buffer[] = [
@@ -463,11 +471,7 @@ export function readRegularFileNoFollow(
 		const size = stat.size;
 		const mtime = Math.trunc(stat.mtimeMs);
 		const content =
-			size === 0
-				? Buffer.alloc(0)
-				: size > maxBytes
-					? null
-					: readFdUpTo(fd, size, maxBytes);
+			size > maxBytes ? null : readFdUpTo(fd, size, maxBytes);
 		return { ok: true, size, mtime, content };
 	} catch {
 		return { ok: false, reason: "error" };
@@ -507,7 +511,7 @@ function loadGitignore(
 		const lines = opened.content.toString("utf8").split(/\r?\n/);
 		matcher.addRules(baseRelDir, lines);
 	} catch {
-		// Missing, symlinked, or unreadable .gitignore is simply ignored.
+		// Missing, symlinked, oversized (>1 MiB), or unreadable .gitignore is ignored.
 	}
 }
 
@@ -1059,38 +1063,86 @@ export class SpaceMirror {
 	/**
 	 * Fallback for roots spelled differently from the incoming path (for
 	 * example an OS symlink such as `/var` versus `/private/var`): canonicalize
-	 * the nearest existing ancestor and match the reconstructed path.
+	 * lexical ancestors, reconstruct every space-relative mapping, and reject
+	 * any symlink component below the matched root instead of collapsing it to
+	 * its target path.
 	 */
 	private resolveViaExistingAncestor(
 		absPath: string,
 	): { space: HubSpaceRecord; path: string } | null {
-		let current = absPath;
+		const normalizedAbsPath = normalizeAbsolutePathForComparison(absPath);
+		const entries: Array<{ space: HubSpaceRecord; root: string }> = [];
+		for (const space of this.pathIndex.listSpaces()) {
+			try {
+				entries.push({
+					space,
+					root: normalizeAbsolutePathForComparison(space.rootPath),
+				});
+			} catch {
+				// Ignore malformed stored roots while resolving aliases.
+			}
+		}
+		if (entries.length === 0) return null;
+		let best: {
+			space: HubSpaceRecord;
+			path: string;
+			rootLength: number;
+		} | null = null;
+		let current = normalizedAbsPath;
 		for (;;) {
 			let real: string | null = null;
 			try {
-				real = realpathSync(current);
+				real = normalizeAbsolutePathForComparison(realpathSync(current));
 			} catch {
 				real = null;
 			}
 			if (real !== null) {
-				const remainder = relativePath(current, absPath);
-				const candidate =
-					remainder.length === 0 ? real : join(real, remainder);
-				const space = this.pathIndex.resolveSpaceForPath(candidate);
-				if (space) {
-					const relative = this.pathIndex.resolveRelativePath(space, candidate);
-					if (relative !== null) {
-						return { space, path: relative };
+				let suffix: string;
+				try {
+					suffix = relativeFromRoot(current, normalizedAbsPath);
+				} catch {
+					suffix = "";
+				}
+				for (const entry of entries) {
+					let realRelative: string;
+					try {
+						realRelative = relativeFromRoot(entry.root, real);
+					} catch {
+						continue;
+					}
+					const combined =
+						suffix.length === 0
+							? realRelative
+							: realRelative.length === 0
+								? suffix
+								: `${realRelative}/${suffix}`;
+					const canonicalRoot = assertCanonicalSpaceRoot(
+						entry.space.rootPath,
+					);
+					if (hasSymlinkComponent(canonicalRoot, combined)) {
+						throw new PathOutsideSpaceError(
+							`Symlink path is not allowed in hub spaces: '${absPath}'`,
+						);
+					}
+					if (
+						!best ||
+						entry.root.length > best.rootLength ||
+						(entry.root.length === best.rootLength &&
+							entry.space.tableId === best.space.tableId)
+					) {
+						best = {
+							space: entry.space,
+							path: combined,
+							rootLength: entry.root.length,
+						};
 					}
 				}
-				return null;
 			}
 			const parent = dirname(current);
-			if (parent === current) {
-				return null;
-			}
+			if (parent === current) break;
 			current = parent;
 		}
+		return best ? { space: best.space, path: best.path } : null;
 	}
 
 	private runScan(space: HubSpaceRecord): HubScanSummary {
@@ -1740,10 +1792,11 @@ export class SpaceMirror {
 				this.handleSharedWatcherEvent(shared, filename);
 			},
 		);
+		shared.watcher = watcher;
 		watcher.on("error", (error) => {
+			if (shared.watcher !== watcher) return;
 			this.handleSharedWatcherError(shared, error);
 		});
-		shared.watcher = watcher;
 		shared.dead = false;
 	}
 
@@ -1953,7 +2006,12 @@ export class SpaceMirror {
 		this.watchers.set(space.identifier, state);
 		this.emitPendingPaths();
 		if (options.reconcile === true) {
-			this.reconcileSpace(space, true);
+			try {
+				this.reconcileSpace(space, true);
+			} catch (error) {
+				this.stopWatching(space.identifier);
+				throw error;
+			}
 		}
 	}
 

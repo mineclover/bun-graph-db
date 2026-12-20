@@ -1222,6 +1222,10 @@ describe("M5 requireLease enforcement", () => {
 		expect(requireLeaseColumn).toBeTruthy();
 		expect(Number(requireLeaseColumn?.notnull)).toBe(1);
 		expect(requireLeaseColumn?.dflt_value).toBe("0");
+		const sourceRootPathColumn = columns.find(
+			(column) => column.name === "source_root_path",
+		);
+		expect(sourceRootPathColumn).toBeTruthy();
 		expect(pathIndex.getSpace("legacy-space")).toMatchObject({
 			rootPath: "/tmp/legacy-hub-root",
 			mode: "enforce",

@@ -1244,6 +1244,65 @@ describe("M3 Git pre-commit hook (§7.4)", () => {
 		expect(denied.stderr).toContain("PATH_OUTSIDE_SPACE");
 		expect(denied.stderr).toContain("escape.md");
 	});
+
+	it("blocks a tracked file replaced by an escaping symlink through Git typechange T (R-02)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		write(root, "src/tracked.md", "tracked content");
+		expect(
+			(
+				await runProcess("git", ["add", "src/tracked.md"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		expect(
+			(
+				await runProcess("git", ["commit", "-m", "initial"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		const outside = makeTempDir("agent-hub-r02-outside-");
+		const outsideFile = write(outside, "secret.md", "secret");
+		rmSync(join(root, "src/tracked.md"));
+		symlinkSync(outsideFile, join(root, "src/tracked.md"));
+		expect(
+			(
+				await runProcess("git", ["add", "src/tracked.md"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		const staged = await runProcess(
+			"git",
+			["diff", "--cached", "--name-status", "--diff-filter=ACMRDT"],
+			{ cwd: root, env: cleanEnv({}) },
+		);
+		expect(staged.stdout.trim().startsWith("T")).toBe(true);
+
+		env.mirror.registerAndScanSpace({
+			identifier: "git-typechange-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		});
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain("DENY");
+		expect(denied.stderr).toContain("PATH_OUTSIDE_SPACE");
+		expect(denied.stderr).toContain("src/tracked.md");
+	});
 });
 
 describe("M3 MCP hub_* tools (§7.2)", () => {
