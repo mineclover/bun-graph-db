@@ -730,6 +730,11 @@ export async function authorizeExternalRequest(
 			const toolAccess = toolName
 				? resolveMcpToolAction?.(toolName, payload.params?.arguments)
 				: undefined;
+			const argumentsValue = payload.params?.arguments;
+			const isWorkspaceTool =
+				payload.method === "tools/call" &&
+				typeof toolName === "string" &&
+				toolName.startsWith("workspace_");
 			action =
 				payload.method === "tools/call"
 					? toolAccess?.action || "admin"
@@ -739,7 +744,24 @@ export async function authorizeExternalRequest(
 			requiresGlobalScope = Boolean(
 				payload.method === "tools/call" && toolAccess?.scope === "global",
 			);
-			nodeIds = collectNodeIds(payload.params?.arguments);
+			nodeIds = isWorkspaceTool ? [] : collectNodeIds(argumentsValue);
+			if (
+				isWorkspaceTool &&
+				toolAccess?.scope === "table" &&
+				typeof toolName === "string"
+			) {
+				const workspaceTables = collectWorkspaceMcpTableIds(
+					toolName,
+					argumentsValue,
+				);
+				requestedTableIds = uniqueStrings([
+					...requestedTableIds,
+					...workspaceTables.tableIds,
+				]);
+				if (workspaceTables.hasInvalidRegisterTableId) {
+					unresolvedTableScopedResource = true;
+				}
+			}
 			if (
 				payload.method === "tools/call" &&
 				toolAccess?.scope === "table" &&
@@ -1125,6 +1147,39 @@ function isTableIdKey(key: string): boolean {
 	);
 }
 
+function collectWorkspaceMcpTableIds(
+	toolName: string,
+	argumentsValue: unknown,
+): { tableIds: string[]; hasInvalidRegisterTableId: boolean } {
+	if (toolName !== "workspace_crdt_merge") {
+		return { tableIds: [], hasInvalidRegisterTableId: false };
+	}
+	if (!isRecord(argumentsValue) || !Array.isArray(argumentsValue.registers)) {
+		return { tableIds: [], hasInvalidRegisterTableId: true };
+	}
+	const registers = argumentsValue.registers;
+	if (registers.length === 0) {
+		return { tableIds: [], hasInvalidRegisterTableId: true };
+	}
+	const tableIds: string[] = [];
+	let hasInvalidRegisterTableId = false;
+	for (const entry of registers) {
+		if (
+			!isRecord(entry) ||
+			typeof entry.tableId !== "string" ||
+			entry.tableId.trim().length === 0
+		) {
+			hasInvalidRegisterTableId = true;
+			continue;
+		}
+		tableIds.push(entry.tableId.trim());
+	}
+	return {
+		tableIds: uniqueStrings(tableIds),
+		hasInvalidRegisterTableId,
+	};
+}
+
 const rootTableIdArgByField = new Map<string, ReadonlySet<string>>([
 	["table", new Set(["id"])],
 	["tableByIdentifier", new Set(["identifier"])],
@@ -1398,10 +1453,19 @@ function classifyApiAccess(
 
 	const isHubHookTelemetry =
 		upper === "POST" && pathname === "/api/hub/hook-telemetry";
+	const isWorkspaceApi =
+		pathname === "/api/workspace" || pathname.startsWith("/api/workspace/");
+	const isWorkspaceWrite =
+		isWorkspaceApi &&
+		(upper === "POST" ||
+			upper === "PUT" ||
+			upper === "PATCH" ||
+			upper === "DELETE");
 	const safeMethod =
 		isRestReadOnlyOperation(method, pathname) ||
 		(upper === "POST" &&
-			(pathname === "/api/hub/check" || isHubHookTelemetry));
+			(pathname === "/api/hub/check" || isHubHookTelemetry)) ||
+		(isWorkspaceApi && upper === "GET");
 	const isHubWriteReport =
 		upper === "POST" && pathname === "/api/hub/report-write";
 	const requestedTableIds = uniqueStrings([...tableIds]);
@@ -1414,9 +1478,11 @@ function classifyApiAccess(
 	return {
 		action: safeMethod
 			? "read"
-			: isHubWriteReport || hasScope
+			: isWorkspaceWrite
 				? "write"
-				: "admin",
+				: isHubWriteReport || hasScope
+					? "write"
+					: "admin",
 		tableIds: requestedTableIds,
 		nodeIds: requestedNodeIds,
 		relationIds: requestedRelationIds,

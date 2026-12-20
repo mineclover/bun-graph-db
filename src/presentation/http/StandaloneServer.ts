@@ -338,6 +338,11 @@ export async function startStandaloneServer(
 			metrics.recordHubAnchorReconcile(stats),
 	});
 	pathIndexService.ensureSchema();
+	const agentWorkspaceCrdtService =
+		await container.resolve<AgentWorkspaceCrdtService>(
+			CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+		);
+	agentWorkspaceCrdtService.ensureSchema();
 
 	const surface = await createGraphDbRuntimeSurface(container, {
 		graphqlEndpointUrl: `http://localhost:${graphqlConfig.port}/graphql`,
@@ -348,6 +353,9 @@ export async function startStandaloneServer(
 		hubServices: {
 			pathIndex: pathIndexService,
 			occupancy: pathOccupancyService,
+		},
+		workspaceServices: {
+			workspace: agentWorkspaceCrdtService,
 		},
 		metrics,
 		httpHooks: {
@@ -370,10 +378,6 @@ export async function startStandaloneServer(
 		CommonTokens.WORKSPACE_EVENT_BUS,
 	);
 	rowConcurrencyService.ensureSchema();
-	const agentWorkspaceCrdtService = await container.resolve<AgentWorkspaceCrdtService>(
-		CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
-	);
-	agentWorkspaceCrdtService.ensureSchema();
 	const workspaceBoard = new WorkspaceBoardService(
 		dbConnection,
 		agentWorkspaceCrdtService,

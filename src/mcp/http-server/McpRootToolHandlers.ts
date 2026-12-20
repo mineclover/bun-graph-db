@@ -5,6 +5,19 @@ import type {
 	PathOccupancyService,
 } from "../../application/hub/PathOccupancyService.js";
 import {
+	type AgentWorkspaceCrdtService,
+	WorkspaceClaimConflictError,
+	WorkspaceClaimNotFoundError,
+	WorkspaceClaimNotOwnedError,
+} from "../../application/services/AgentWorkspaceCrdtService.js";
+import { OccupancyViolationError } from "../../application/services/OccupancyPolicy.js";
+import {
+	ConcurrencyConflictError,
+	RowLockConflictError,
+	RowLockNotOwnedError,
+} from "../../application/services/RowConcurrencyService.js";
+import {
+	type DirectMcpResponseEnvelope,
 	directMcpResponse,
 	executeMcpServiceTool,
 } from "./aspects/McpToolExecutionAspect.js";
@@ -109,6 +122,92 @@ export interface McpHubServices {
 	pathIndex: PathIndexService;
 	occupancy: PathOccupancyService;
 	metrics?: McpHubMetrics;
+}
+
+export interface McpWorkspaceMetrics {
+	recordWorkspaceMcpToolCall?: (tool: string, outcome: "ok" | "error") => void;
+	recordWorkspaceMcpToolDuration?: (tool: string, durationMs: number) => void;
+	recordWorkspaceMcpToolInvocation?: (
+		tool: string,
+		outcome: "ok" | "error",
+		durationMs: number,
+	) => void;
+}
+
+export interface McpWorkspaceServices {
+	workspace: AgentWorkspaceCrdtService;
+	metrics?: McpWorkspaceMetrics;
+}
+
+export type McpWorkspaceServicesInput =
+	| McpWorkspaceServices
+	| AgentWorkspaceCrdtService
+	| {
+			workspaceServices?: McpWorkspaceServices | AgentWorkspaceCrdtService;
+	  }
+	| { agentWorkspaceCrdtService?: AgentWorkspaceCrdtService }
+	| { workspaceService?: AgentWorkspaceCrdtService }
+	| { workspaceCrdtService?: AgentWorkspaceCrdtService }
+	| { crdt?: AgentWorkspaceCrdtService }
+	| { service?: AgentWorkspaceCrdtService };
+
+function isAgentWorkspaceCrdtService(
+	value: unknown,
+): value is AgentWorkspaceCrdtService {
+	if (!value || typeof value !== "object") return false;
+	const candidate = value as {
+		inspectContext?: unknown;
+		listClaims?: unknown;
+		claimWorkspace?: unknown;
+		exportCrdtSnapshot?: unknown;
+		mergeCrdtSnapshot?: unknown;
+	};
+	return (
+		typeof candidate.inspectContext === "function" &&
+		typeof candidate.listClaims === "function" &&
+		typeof candidate.claimWorkspace === "function" &&
+		typeof candidate.exportCrdtSnapshot === "function" &&
+		typeof candidate.mergeCrdtSnapshot === "function"
+	);
+}
+
+export function resolveMcpWorkspaceServices(
+	value: McpWorkspaceServicesInput | undefined,
+): McpWorkspaceServices | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	if (isAgentWorkspaceCrdtService(value)) {
+		return { workspace: value };
+	}
+	const record = value as Record<string, unknown>;
+	if (isAgentWorkspaceCrdtService(record.workspace)) {
+		return {
+			workspace: record.workspace,
+			...(record.metrics && typeof record.metrics === "object"
+				? { metrics: record.metrics as McpWorkspaceMetrics }
+				: {}),
+		};
+	}
+	if ("workspaceServices" in record) {
+		return resolveMcpWorkspaceServices(
+			record.workspaceServices as McpWorkspaceServicesInput | undefined,
+		);
+	}
+	if (isAgentWorkspaceCrdtService(record.agentWorkspaceCrdtService)) {
+		return { workspace: record.agentWorkspaceCrdtService };
+	}
+	if (isAgentWorkspaceCrdtService(record.workspaceService)) {
+		return { workspace: record.workspaceService };
+	}
+	if (isAgentWorkspaceCrdtService(record.workspaceCrdtService)) {
+		return { workspace: record.workspaceCrdtService };
+	}
+	if (isAgentWorkspaceCrdtService(record.crdt)) {
+		return { workspace: record.crdt };
+	}
+	if (isAgentWorkspaceCrdtService(record.service)) {
+		return { workspace: record.service };
+	}
+	return undefined;
 }
 
 interface CreateTableToolArgs {
@@ -219,6 +318,7 @@ export interface McpRootToolHost {
 	readonly workflowFrameworkService?: WorkflowFrameworkService;
 	readonly keyIssuanceService?: KeyIssuanceService;
 	readonly hubServices?: McpHubServices;
+	readonly workspaceServices?: McpWorkspaceServices;
 	createErrorMcpResponse(
 		id: string | number | undefined | null,
 		code: number,
@@ -370,6 +470,24 @@ export async function handleRootCustomTool(
 			case "hub_check":
 			case "hub_context":
 				return await handleHubTool(host, id, toolName, args, audience);
+
+			case "workspace_context":
+			case "workspace_claims":
+			case "workspace_crdt_snapshot":
+			case "workspace_plan":
+			case "workspace_claim":
+			case "workspace_heartbeat":
+			case "workspace_update":
+			case "workspace_complete":
+			case "workspace_abort":
+			case "workspace_crdt_merge":
+				return await handleWorkspaceTool(
+					host,
+					id,
+					toolName,
+					args,
+					audience,
+				);
 
 			default:
 				return host.createErrorMcpResponse(
@@ -550,6 +668,554 @@ async function handleHubTool(
 							? { handoffLimit: args.handoffLimit }
 							: {}),
 					});
+			}
+		},
+	});
+}
+
+type WorkspaceToolName =
+	| "workspace_context"
+	| "workspace_claims"
+	| "workspace_crdt_snapshot"
+	| "workspace_plan"
+	| "workspace_claim"
+	| "workspace_heartbeat"
+	| "workspace_update"
+	| "workspace_complete"
+	| "workspace_abort"
+	| "workspace_crdt_merge";
+
+const WORKSPACE_READ_TOOL_NAMES: ReadonlySet<WorkspaceToolName> = new Set([
+	"workspace_context",
+	"workspace_claims",
+	"workspace_crdt_snapshot",
+]);
+
+function resolveWorkspaceAgentId(
+	args: McpCustomToolArgs,
+	audience?: McpToolAudience,
+): string {
+	if (typeof args.agentId === "string" && args.agentId.trim()) {
+		return args.agentId.trim();
+	}
+	const principalId = audience?.id?.trim();
+	if (principalId) return principalId;
+	return "mcp-agent";
+}
+
+function isWorkspaceObjectRecord(
+	value: unknown,
+): value is Record<string, unknown> {
+	return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isWorkspaceAudienceTableRestricted(
+	audience?: McpToolAudience,
+): boolean {
+	return Boolean(
+		audience?.tableIds && !audience.tableIds.includes("*"),
+	);
+}
+
+function isWorkspaceTableAllowed(
+	audience: McpToolAudience | undefined,
+	tableId: string,
+): boolean {
+	const tableIds = audience?.tableIds;
+	if (!tableIds || tableIds.includes("*")) return true;
+	return tableIds.includes(tableId);
+}
+
+function workspaceAudienceAllowsTool(
+	toolName: WorkspaceToolName,
+	args: McpCustomToolArgs,
+	audience?: McpToolAudience,
+): boolean {
+	if (!isWorkspaceAudienceTableRestricted(audience)) return true;
+	const tableId =
+		typeof args.tableId === "string" ? args.tableId.trim() : "";
+	switch (toolName) {
+		case "workspace_heartbeat":
+		case "workspace_update":
+		case "workspace_complete":
+		case "workspace_abort":
+			return false;
+		case "workspace_context":
+		case "workspace_plan":
+		case "workspace_claim":
+		case "workspace_claims":
+		case "workspace_crdt_snapshot":
+			return Boolean(tableId) && isWorkspaceTableAllowed(audience, tableId);
+		case "workspace_crdt_merge": {
+			const registers = args.registers;
+			if (!Array.isArray(registers) || registers.length === 0) return false;
+			return registers.every((entry) => {
+				if (!isWorkspaceObjectRecord(entry)) return false;
+				const registerTableId =
+					typeof entry.tableId === "string" ? entry.tableId.trim() : "";
+				return (
+					registerTableId.length > 0 &&
+					isWorkspaceTableAllowed(audience, registerTableId)
+				);
+			});
+		}
+	}
+}
+
+function requiredWorkspaceString(
+	args: McpCustomToolArgs,
+	key: string,
+): string {
+	const value = args[key];
+	if (typeof value !== "string" || value.trim().length === 0) {
+		throw new RangeError(`${key} must be a non-empty string`);
+	}
+	return value.trim();
+}
+
+function optionalWorkspaceString(
+	args: McpCustomToolArgs,
+	key: string,
+): string | undefined {
+	const value = args[key];
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "string") {
+		throw new RangeError(`${key} must be a string`);
+	}
+	return value;
+}
+
+function optionalWorkspaceNumber(
+	args: McpCustomToolArgs,
+	key: string,
+): number | undefined {
+	const value = args[key];
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "number" || !Number.isFinite(value)) {
+		throw new RangeError(`${key} must be a finite number`);
+	}
+	return value;
+}
+
+function optionalWorkspaceInteger(
+	args: McpCustomToolArgs,
+	key: string,
+): number | undefined {
+	const value = optionalWorkspaceNumber(args, key);
+	if (value === undefined) return undefined;
+	if (!Number.isInteger(value)) {
+		throw new RangeError(`${key} must be an integer`);
+	}
+	return value;
+}
+
+function optionalWorkspaceBoolean(
+	args: McpCustomToolArgs,
+	key: string,
+): boolean | undefined {
+	const value = args[key];
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "boolean") {
+		throw new RangeError(`${key} must be a boolean`);
+	}
+	return value;
+}
+
+function optionalWorkspaceStringArray(
+	args: McpCustomToolArgs,
+	key: string,
+): string[] | undefined {
+	const value = args[key];
+	if (value === undefined || value === null) return undefined;
+	if (!Array.isArray(value) || value.some((item) => typeof item !== "string")) {
+		throw new RangeError(`${key} must be an array of strings`);
+	}
+	return value as string[];
+}
+
+function optionalWorkspaceRecord(
+	args: McpCustomToolArgs,
+	key: string,
+): Record<string, unknown> | undefined {
+	const value = args[key];
+	if (value === undefined || value === null) return undefined;
+	if (!isWorkspaceObjectRecord(value)) {
+		throw new RangeError(`${key} must be an object`);
+	}
+	return value;
+}
+
+function workspaceErrorPayload(
+	toolName: WorkspaceToolName,
+	error: unknown,
+): Record<string, unknown> {
+	const base = {
+		success: false,
+		toolName,
+		serviceName: "AgentWorkspace",
+	};
+	if (error instanceof WorkspaceClaimConflictError) {
+		const details = {
+			nodeId: error.nodeId,
+			holderClaimId: error.holderClaimId,
+			holderAgentId: error.holderAgentId,
+			holderPlanId: error.holderPlanId,
+			overlappingProperties: error.overlappingProperties,
+			holderNotice: error.holderNotice,
+			expiresAt: error.expiresAt,
+		};
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof WorkspaceClaimNotOwnedError) {
+		const details = {
+			claimId: error.claimId,
+			agentId: error.agentId,
+		};
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof WorkspaceClaimNotFoundError) {
+		const details = { claimId: error.claimId };
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof ConcurrencyConflictError) {
+		const details = {
+			nodeId: error.nodeId,
+			expectedVersion: error.expectedVersion,
+			currentVersion: error.currentVersion,
+			conflictingProperties: error.conflictingProperties,
+		};
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof RowLockConflictError) {
+		const details = {
+			nodeId: error.nodeId,
+			holderOwnerId: error.holderOwnerId,
+			expiresAt: error.expiresAt,
+		};
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof RowLockNotOwnedError) {
+		const details = {
+			nodeId: error.nodeId,
+			ownerId: error.ownerId,
+		};
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details,
+			...details,
+		};
+	}
+	if (error instanceof OccupancyViolationError) {
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details: error.report,
+		};
+	}
+	if (error instanceof RangeError) {
+		return {
+			...base,
+			error: error.message,
+			code: "VALIDATION_ERROR",
+		};
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	const rawCode =
+		error !== null &&
+		typeof error === "object" &&
+		"code" in error &&
+		typeof (error as { code?: unknown }).code === "string"
+			? (error as { code: string }).code
+			: undefined;
+	return {
+		...base,
+		error: message,
+		code: rawCode && rawCode.length > 0 ? rawCode : "INTERNAL_ERROR",
+	};
+}
+
+function createWorkspaceToolErrorResponse(
+	id: string | number | undefined,
+	toolName: WorkspaceToolName,
+	error: unknown,
+): DirectMcpResponseEnvelope {
+	const payload = workspaceErrorPayload(toolName, error);
+	return directMcpResponse({
+		jsonrpc: "2.0",
+		id,
+		result: {
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify(payload, null, 2),
+				},
+			],
+			isError: true,
+		},
+	});
+}
+
+function createWorkspaceScopeDeniedResponse(
+	id: string | number | undefined,
+	toolName: WorkspaceToolName,
+): DirectMcpResponseEnvelope {
+	return directMcpResponse({
+		jsonrpc: "2.0",
+		id,
+		result: {
+			content: [
+				{
+					type: "text",
+					text: JSON.stringify(
+						{
+							success: false,
+							toolName,
+							serviceName: "AgentWorkspace",
+							error: "Not Found",
+							code: "NOT_FOUND",
+						},
+						null,
+						2,
+					),
+				},
+			],
+			isError: true,
+		},
+	});
+}
+
+async function handleWorkspaceTool(
+	host: McpRootToolHost,
+	id: string | number | undefined,
+	toolName: WorkspaceToolName,
+	args: McpCustomToolArgs,
+	audience?: McpToolAudience,
+): Promise<McpToolResponse> {
+	return executeMcpServiceTool({
+		id,
+		toolName,
+		serviceName: "AgentWorkspace",
+		service: host.workspaceServices,
+		onTelemetry: (event) => {
+			host.debugHotpath?.("mcp-service-tool", event);
+			const metrics = host.workspaceServices?.metrics;
+			if (!metrics) return;
+			const outcome = event.status === "ok" ? "ok" : "error";
+			if (typeof metrics.recordWorkspaceMcpToolInvocation === "function") {
+				metrics.recordWorkspaceMcpToolInvocation(
+					event.toolName,
+					outcome,
+					event.durationMs,
+				);
+			} else {
+				metrics.recordWorkspaceMcpToolCall?.(event.toolName, outcome);
+				metrics.recordWorkspaceMcpToolDuration?.(
+					event.toolName,
+					event.durationMs,
+				);
+			}
+		},
+		execute: async (services) => {
+			if (
+				audience?.role === "reader" &&
+				!WORKSPACE_READ_TOOL_NAMES.has(toolName)
+			) {
+				return directMcpResponse(
+					host.createErrorMcpResponse(
+						id,
+						-32602,
+						`Tool not found: ${toolName}`,
+					),
+				);
+			}
+			if (!workspaceAudienceAllowsTool(toolName, args, audience)) {
+				return createWorkspaceScopeDeniedResponse(id, toolName);
+			}
+			const workspace = services.workspace;
+			const agentId = resolveWorkspaceAgentId(args, audience);
+			try {
+				switch (toolName) {
+					case "workspace_context":
+						return workspace.inspectContext({
+							tableId: requiredWorkspaceString(args, "tableId"),
+							nodeId: optionalWorkspaceString(args, "nodeId"),
+							property: optionalWorkspaceString(args, "property"),
+							handoffLimit: optionalWorkspaceInteger(
+								args,
+								"handoffLimit",
+							),
+						});
+					case "workspace_claims":
+						return {
+							claims: workspace.listClaims({
+								tableId: optionalWorkspaceString(args, "tableId"),
+								nodeId: optionalWorkspaceString(args, "nodeId"),
+								includeReleased: optionalWorkspaceBoolean(
+									args,
+									"includeReleased",
+								),
+								limit: optionalWorkspaceInteger(args, "limit"),
+							}),
+						};
+					case "workspace_crdt_snapshot":
+						return workspace.exportCrdtSnapshot({
+							tableId: optionalWorkspaceString(args, "tableId"),
+						});
+					case "workspace_plan":
+						return workspace.announcePlan({
+							tableId: requiredWorkspaceString(args, "tableId"),
+							nodeId: requiredWorkspaceString(args, "nodeId"),
+							planId: requiredWorkspaceString(args, "planId"),
+							agentId,
+							properties: optionalWorkspaceStringArray(
+								args,
+								"properties",
+							),
+							notice: optionalWorkspaceString(args, "notice"),
+							metadata: optionalWorkspaceRecord(args, "metadata"),
+							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+						});
+					case "workspace_claim":
+						return workspace.claimWorkspace({
+							tableId: requiredWorkspaceString(args, "tableId"),
+							nodeId: requiredWorkspaceString(args, "nodeId"),
+							planId: requiredWorkspaceString(args, "planId"),
+							claimId: optionalWorkspaceString(args, "claimId"),
+							agentId,
+							properties: optionalWorkspaceStringArray(
+								args,
+								"properties",
+							),
+							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+							notice: optionalWorkspaceString(args, "notice"),
+							metadata: optionalWorkspaceRecord(args, "metadata"),
+						});
+					case "workspace_heartbeat":
+						return workspace.heartbeatClaim({
+							claimId: requiredWorkspaceString(args, "claimId"),
+							agentId,
+							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+						});
+					case "workspace_update":
+						return workspace.updateWorkspace({
+							claimId: requiredWorkspaceString(args, "claimId"),
+							agentId,
+							notice: optionalWorkspaceString(args, "notice"),
+							metadata: optionalWorkspaceRecord(args, "metadata"),
+							expectedVersion: optionalWorkspaceInteger(
+								args,
+								"expectedVersion",
+							),
+							op: optionalWorkspaceString(args, "op"),
+							commitRevision:
+								optionalWorkspaceBoolean(args, "commitRevision") ??
+								false,
+							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+						});
+					case "workspace_complete":
+						return workspace.completeWorkspace({
+							claimId: requiredWorkspaceString(args, "claimId"),
+							handoffSummary: requiredWorkspaceString(
+								args,
+								"handoffSummary",
+							),
+							agentId,
+							notice: optionalWorkspaceString(args, "notice"),
+							updatedProperties: optionalWorkspaceStringArray(
+								args,
+								"updatedProperties",
+							),
+							metadata: optionalWorkspaceRecord(args, "metadata"),
+							expectedVersion: optionalWorkspaceInteger(
+								args,
+								"expectedVersion",
+							),
+							commitRevision:
+								optionalWorkspaceBoolean(args, "commitRevision") ??
+								false,
+						});
+					case "workspace_abort":
+						return workspace.abortWorkspace({
+							claimId: requiredWorkspaceString(args, "claimId"),
+							agentId,
+							reason: optionalWorkspaceString(args, "reason"),
+						});
+					case "workspace_crdt_merge": {
+						const schemaVersion = args.schemaVersion;
+						if (
+							typeof schemaVersion !== "string" ||
+							schemaVersion.trim().length === 0
+						) {
+							throw new RangeError(
+								"schemaVersion must be a non-empty string",
+							);
+						}
+						const lamportClock = args.lamportClock;
+						if (
+							typeof lamportClock !== "number" ||
+							!Number.isFinite(lamportClock) ||
+							lamportClock < 0 ||
+							!Number.isInteger(lamportClock)
+						) {
+							throw new RangeError(
+								"lamportClock must be a non-negative integer",
+							);
+						}
+						const exportedAt = args.exportedAt;
+						if (
+							typeof exportedAt !== "string" ||
+							exportedAt.trim().length === 0
+						) {
+							throw new RangeError(
+								"exportedAt must be a non-empty string",
+							);
+						}
+						if (!Array.isArray(args.registers)) {
+							throw new RangeError("registers must be an array");
+						}
+						return workspace.mergeCrdtSnapshot({
+							schemaVersion,
+							lamportClock,
+							exportedAt,
+							registers: args.registers,
+						});
+					}
+				}
+			} catch (error) {
+				return createWorkspaceToolErrorResponse(id, toolName, error);
 			}
 		},
 	});

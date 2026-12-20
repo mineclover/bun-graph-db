@@ -3361,6 +3361,7 @@ export class McpToolRegistry {
     })
 
     this.registerHubTools()
+    this.registerWorkspaceTools()
 
     debugMcp('root tool registry initialized', () => ({ tools: this.getToolCount() }))
   }
@@ -3625,6 +3626,394 @@ export class McpToolRegistry {
           plannedIntents: { type: 'array', items: { type: 'object' } },
           activeLocks: { type: 'array', items: { type: 'object' } },
           recentHandoffs: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+  }
+
+  private registerWorkspaceTools(): void {
+    const workspaceReadAnnotations = {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    }
+    const workspaceWriteAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    }
+    const workspaceIdempotentWriteAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    }
+    const workspaceDestructiveAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: false,
+    }
+    const outputSchemaBase = 'https://json-schema.org/draft/2020-12/schema'
+    const metadataSchema = {
+      type: 'object',
+      additionalProperties: true,
+    }
+    const registerProperties = {
+      tableId: { type: 'string' },
+      nodeId: { type: 'string' },
+      agentId: { type: 'string' },
+      planId: { type: 'string' },
+      phase: { type: 'string' },
+      targetProperties: { type: 'array', items: { type: 'string' } },
+      notice: { type: ['string', 'null'] },
+      value: { type: ['object', 'null'] },
+      lamport: { type: 'integer' },
+      hlcTs: { type: 'string' },
+      expiresAt: { type: ['string', 'null'] },
+      deleted: { type: 'boolean' },
+    }
+    const claimProperties = {
+      claimId: { type: 'string' },
+      tableId: { type: 'string' },
+      nodeId: { type: 'string' },
+      agentId: { type: 'string' },
+      planId: { type: 'string' },
+      properties: { type: 'array', items: { type: 'string' } },
+      status: { type: 'string' },
+      notice: { type: ['string', 'null'] },
+      metadata: { type: ['object', 'null'] },
+      handoffSummary: { type: ['string', 'null'] },
+      resultingVersion: { type: ['integer', 'null'] },
+      lamport: { type: 'integer' },
+      acquiredAt: { type: 'string' },
+      expiresAt: { type: 'string' },
+      updatedAt: { type: 'string' },
+      releasedAt: { type: ['string', 'null'] },
+    }
+
+    this.register({
+      name: 'workspace_context',
+      description:
+        'Read active claims, planned intents, recent handoffs, merged CRDT registers, and conflicts for a workspace table.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'tableId' },
+      annotations: workspaceReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['tableId'],
+        properties: {
+          tableId: { type: 'string', minLength: 1 },
+          nodeId: { type: 'string', minLength: 1 },
+          property: { type: 'string', minLength: 1 },
+          handoffLimit: { type: 'integer', minimum: 0, maximum: 500 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          tableId: { type: 'string' },
+          nodeId: { type: ['string', 'null'] },
+          property: { type: ['string', 'null'] },
+          lamportClock: { type: 'integer' },
+          generatedAt: { type: 'string' },
+          activeClaims: { type: 'array', items: { type: 'object', properties: claimProperties } },
+          plannedIntents: { type: 'array', items: { type: 'object', properties: registerProperties } },
+          recentHandoffs: { type: 'array', items: { type: 'object', properties: claimProperties } },
+          mergedRegisters: { type: 'array', items: { type: 'object', properties: registerProperties } },
+          conflicts: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_claims',
+      description: 'List workspace occupancy claims, optionally filtered by table, node, or release status.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'tableId' },
+      annotations: workspaceReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          tableId: { type: 'string', minLength: 1 },
+          nodeId: { type: 'string', minLength: 1 },
+          includeReleased: { type: 'boolean' },
+          limit: { type: 'integer', minimum: 0, maximum: 500 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claims: { type: 'array', items: { type: 'object', properties: claimProperties } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_crdt_snapshot',
+      description: 'Export a bgdb-workspace-crdt/v2 state snapshot for workspace replica synchronization.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'tableId' },
+      annotations: workspaceReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          tableId: { type: 'string', minLength: 1 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          schemaVersion: { type: 'string' },
+          lamportClock: { type: 'integer' },
+          exportedAt: { type: 'string' },
+          registers: { type: 'array', items: { type: 'object', properties: registerProperties } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_plan',
+      description: 'Announce a non-blocking workspace plan intent for a table node and property scope.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'table', tableIdArgument: 'tableId' },
+      annotations: workspaceIdempotentWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['tableId', 'nodeId', 'planId'],
+        properties: {
+          tableId: { type: 'string', minLength: 1 },
+          nodeId: { type: 'string', minLength: 1 },
+          planId: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          properties: { type: 'array', items: { type: 'string' } },
+          notice: { type: 'string' },
+          metadata: metadataSchema,
+          ttlMs: { type: 'integer', minimum: 1 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: registerProperties,
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_claim',
+      description: 'Claim workspace properties on a table node for an agent plan.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'table', tableIdArgument: 'tableId' },
+      annotations: workspaceWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['tableId', 'nodeId', 'planId'],
+        properties: {
+          tableId: { type: 'string', minLength: 1 },
+          nodeId: { type: 'string', minLength: 1 },
+          planId: { type: 'string', minLength: 1 },
+          claimId: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          properties: { type: 'array', items: { type: 'string' } },
+          ttlMs: { type: 'integer', minimum: 1 },
+          notice: { type: 'string' },
+          metadata: metadataSchema,
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claim: { type: 'object', properties: claimProperties },
+          lamportClock: { type: 'integer' },
+          rowLockAcquired: { type: 'boolean' },
+          overlappingPlans: { type: 'array', items: { type: 'object', properties: registerProperties } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_heartbeat',
+      description: 'Extend the lease of an active workspace claim.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: workspaceIdempotentWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimId'],
+        properties: {
+          claimId: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          ttlMs: { type: 'integer', minimum: 1 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: claimProperties,
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_update',
+      description: 'Record an in-progress workspace update under an active claim.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: workspaceWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimId'],
+        properties: {
+          claimId: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          notice: { type: 'string' },
+          metadata: metadataSchema,
+          expectedVersion: { type: 'integer', minimum: 0 },
+          op: { type: 'string' },
+          commitRevision: { type: 'boolean' },
+          ttlMs: { type: 'integer', minimum: 1 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claim: { type: 'object', properties: claimProperties },
+          version: { type: ['integer', 'null'] },
+          seq: { type: ['integer', 'null'] },
+          lamportClock: { type: 'integer' },
+          occupancy: { type: ['object', 'null'] },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_complete',
+      description: 'Complete an active workspace claim with a required handoff summary and release occupancy.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: workspaceWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimId', 'handoffSummary'],
+        properties: {
+          claimId: { type: 'string', minLength: 1 },
+          handoffSummary: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          notice: { type: 'string' },
+          updatedProperties: { type: 'array', items: { type: 'string' } },
+          metadata: metadataSchema,
+          expectedVersion: { type: 'integer', minimum: 0 },
+          commitRevision: { type: 'boolean' },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claim: { type: 'object', properties: claimProperties },
+          version: { type: ['integer', 'null'] },
+          seq: { type: ['integer', 'null'] },
+          lamportClock: { type: 'integer' },
+          rowLockReleased: { type: 'boolean' },
+          occupancy: { type: ['object', 'null'] },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_abort',
+      description: 'Abort an active workspace claim and record a tombstone in the CRDT map.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: workspaceDestructiveAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimId'],
+        properties: {
+          claimId: { type: 'string', minLength: 1 },
+          agentId: { type: 'string', minLength: 1 },
+          reason: { type: 'string' },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claim: { type: 'object', properties: claimProperties },
+          lamportClock: { type: 'integer' },
+          rowLockReleased: { type: 'boolean' },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'workspace_crdt_merge',
+      description:
+        'Idempotently merge an external bgdb-workspace-crdt/v2 snapshot into workspace state.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'table' },
+      annotations: workspaceIdempotentWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['schemaVersion', 'lamportClock', 'exportedAt', 'registers'],
+        properties: {
+          schemaVersion: { type: 'string', minLength: 1 },
+          lamportClock: { type: 'integer', minimum: 0 },
+          exportedAt: { type: 'string', minLength: 1 },
+          registers: {
+            type: 'array',
+            items: {
+              type: 'object',
+              additionalProperties: true,
+              properties: registerProperties,
+            },
+          },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          received: { type: 'integer' },
+          applied: { type: 'integer' },
+          skippedOlderOrEqual: { type: 'integer' },
+          lamportClock: { type: 'integer' },
         },
         additionalProperties: true,
       },

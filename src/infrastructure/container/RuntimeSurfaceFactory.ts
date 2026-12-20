@@ -9,6 +9,7 @@ import type { NodeAttributeSchemaGate } from '@/application/services/NodeAttribu
 import { SequenceLedgerService } from '@/application/services/SequenceLedgerService.js'
 import type { TableSchemaProjectionService } from '@/application/services/TableSchemaProjectionService.js'
 import { WorkflowFrameworkService } from '@/application/services/WorkflowFrameworkService.js'
+import type { AgentWorkspaceCrdtService } from '@/application/services/AgentWorkspaceCrdtService.js'
 import type { CreateAttributeUseCase } from '@/application/use-cases/attributes/CreateAttribute.js'
 import type { CreateDocUseCase } from '@/application/use-cases/docs/CreateDoc.js'
 import type { CreateNodeUseCase } from '@/application/use-cases/nodes/CreateNode.js'
@@ -33,9 +34,12 @@ import type { IQueryTemplateRepository } from '@/domain/repositories/IQueryTempl
 import type { IRelationTypeRepository } from '@/domain/repositories/IRelationTypeRepository.js'
 import type { ITableRepository } from '@/domain/repositories/ITableRepository.js'
 import { McpHttpServer } from '@/mcp/http-server/McpHttpServer.js'
-import type {
-  McpHubMetrics,
-  McpHubServices,
+import {
+  type McpHubMetrics,
+  type McpHubServices,
+  type McpWorkspaceServices,
+  type McpWorkspaceServicesInput,
+  resolveMcpWorkspaceServices,
 } from '@/mcp/http-server/McpRootToolHandlers.js'
 import type { FetchLike } from '@/models/GraphQLOperation.js'
 import type { HttpExecutionHooks } from '@/presentation/http/aspects/HttpExecutionPipeline.js'
@@ -58,6 +62,8 @@ export interface GraphDbRuntimeSurfaceOptions {
   httpHooks?: HttpExecutionHooks
   hubServices?: McpHubServices
   hub?: McpHubServices
+  workspaceServices?: McpWorkspaceServicesInput
+  workspace?: McpWorkspaceServicesInput
   metrics?: McpHubMetrics
 }
 
@@ -278,6 +284,9 @@ export async function createGraphDbRuntimeSurface(
     hubServices && options.metrics
       ? { ...hubServices, metrics: options.metrics }
       : hubServices
+  const workspaceServices =
+    resolveMcpWorkspaceServices(options.workspaceServices ?? options.workspace) ??
+    (await resolveContainerWorkspaceServices(container))
   const mcpServer = new McpHttpServer(
     options.graphqlEndpointUrl,
     options.restApiBaseUrl,
@@ -289,6 +298,7 @@ export async function createGraphDbRuntimeSurface(
     workflowFrameworkService,
     keyIssuanceService,
     resolvedHubServices,
+    workspaceServices,
   )
   await mcpServer.initialize()
 
@@ -342,5 +352,18 @@ export async function createGraphDbRuntimeSurface(
     async dispose(): Promise<void> {
       await Promise.all([mcpServer.close(), tableMcpMiddleware.close()])
     },
+  }
+}
+
+async function resolveContainerWorkspaceServices(
+  container: DIContainer,
+): Promise<McpWorkspaceServices | undefined> {
+  try {
+    const workspace = await container.resolve<AgentWorkspaceCrdtService>(
+      CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+    )
+    return { workspace }
+  } catch {
+    return undefined
   }
 }

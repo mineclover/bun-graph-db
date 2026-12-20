@@ -32,6 +32,9 @@ import {
 	handleRootCustomTool,
 	type McpHubServices,
 	type McpRootToolHost,
+	type McpWorkspaceServices,
+	type McpWorkspaceServicesInput,
+	resolveMcpWorkspaceServices,
 } from "./McpRootToolHandlers.js";
 import {
 	extractTraceMeta,
@@ -127,6 +130,7 @@ export class McpHttpServer {
 		process.env.BUN_GRAPH_DB_MCP_DEBUG === "1" ||
 		process.env.BUN_GRAPH_DB_MCP_DEBUG === "true";
 	private readonly hubServices: McpHubServices | undefined;
+	private readonly workspaceServices: McpWorkspaceServices | undefined;
 
 	// Server capabilities according to MCP spec
 	private capabilities = {
@@ -159,6 +163,7 @@ export class McpHttpServer {
 		private readonly workflowFrameworkService?: WorkflowFrameworkService,
 		private readonly keyIssuanceService?: KeyIssuanceService,
 		hubServices?: McpHubServices | { hubServices?: McpHubServices },
+		workspaceServices?: McpWorkspaceServicesInput,
 	) {
 		this.toolRegistry = new McpToolRegistry();
 		this.graphqlExecutor = new GraphQLOperationExecutor(
@@ -173,6 +178,7 @@ export class McpHttpServer {
 		);
 		this.ajv = new Ajv();
 		this.hubServices = resolveHubServices(hubServices);
+		this.workspaceServices = resolveMcpWorkspaceServices(workspaceServices);
 	}
 
 	async initialize(): Promise<void> {
@@ -1098,6 +1104,7 @@ export class McpHttpServer {
 			workflowFrameworkService: this.workflowFrameworkService,
 			keyIssuanceService: this.keyIssuanceService,
 			hubServices: this.hubServices,
+			workspaceServices: this.workspaceServices,
 			createErrorMcpResponse: (errId, code, message, data) =>
 				this.createErrorMcpResponse(errId, code, message, data),
 			debugHotpath: (...debugArgs) => this.debugHotpath(...debugArgs),
