@@ -1,0 +1,901 @@
+{
+  "schemaVersion": "bun-graph-db.hotpath-benchmark.v1",
+  "generatedAt": "2026-12-20T07:39:47.539Z",
+  "metadata": {
+    "databaseSchemaVersion": "bun-graph-db.hotpath-fixture.v1",
+    "fixtureSeed": 1592639710,
+    "executionModel": "Single process and one synchronous node:sqlite connection; operations are sampled serially.",
+    "concurrencyClaim": "none",
+    "rowAccounting": "Logical API result/write rows only; SQLite rows scanned are not inferred.",
+    "runtime": {
+      "node": "v26.13.1",
+      "sqlite": "3.54.1",
+      "platform": "darwin",
+      "arch": "arm64"
+    },
+    "pragmas": {
+      "journalMode": "wal",
+      "synchronous": "normal",
+      "foreignKeys": true
+    }
+  },
+  "configuration": {
+    "profile": "ci",
+    "datasetNodes": 1000,
+    "attributeFanout": 6,
+    "warmupIterations": 3,
+    "samples": 15,
+    "searchLimit": 20,
+    "searchOffset": 700,
+    "jsonlExportNodes": 501
+  },
+  "benchmarks": [
+    {
+      "id": "search.eav-fanout-fts-deep-offset",
+      "description": "Two independent EAV filters, FTS match, attribute sort, deep OFFSET, and page attribute hydration.",
+      "timings": {
+        "minMs": 2.670208,
+        "maxMs": 3.578375,
+        "meanMs": 3.040497,
+        "medianMs": 2.87875,
+        "p95Ms": 3.578375,
+        "p99Ms": 3.578375
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 3,
+        "transactionsPerSample": 0,
+        "rowAccounting": "COUNT result + page node results + hydrated attribute results; query-plan rows are reported separately."
+      },
+      "rows": {
+        "totalMatches": 1000,
+        "pageNodesReturnedPerSample": 20,
+        "attributesReturnedPerSample": 120,
+        "uniqueNodesReturnedPerSample": 20
+      },
+      "invariants": {
+        "passed": true,
+        "expectedNodeCount": 20,
+        "uniqueNodeCount": 20,
+        "stableOrdering": true,
+        "completeAttributeFanout": true,
+        "correlatedSubqueryCount": 0,
+        "attributeCompositeIndexUsed": true,
+        "setIntersectionUsed": true
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 79642624,
+          "heapUsedBytes": 13067616,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "after": {
+          "rssBytes": 81395712,
+          "heapUsedBytes": 11827472,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "delta": {
+          "rssBytes": 1753088,
+          "heapUsedBytes": -1240144,
+          "databaseBytes": 0,
+          "databaseFileBytes": 0
+        }
+      },
+      "queryPlan": {
+        "count": [
+          {
+            "id": 3,
+            "parent": 0,
+            "notused": 0,
+            "detail": "MATERIALIZE eligible_node_ids"
+          },
+          {
+            "id": 6,
+            "parent": 3,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 8,
+            "parent": 6,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 10,
+            "parent": 8,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 12,
+            "parent": 10,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 14,
+            "parent": 12,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 16,
+            "parent": 14,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 19,
+            "parent": 16,
+            "notused": 54,
+            "detail": "SEARCH n USING COVERING INDEX sqlite_autoindex_nodes_1 (table_id=?)"
+          },
+          {
+            "id": 29,
+            "parent": 16,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 38,
+            "parent": 14,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 41,
+            "parent": 38,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_0"
+          },
+          {
+            "id": 45,
+            "parent": 41,
+            "notused": 44,
+            "detail": "SEARCH filter_a USING COVERING INDEX sqlite_autoindex_attributes_1 (table_id=? AND identifier=?)"
+          },
+          {
+            "id": 53,
+            "parent": 41,
+            "notused": 54,
+            "detail": "SEARCH filter_nav USING COVERING INDEX idx_node_attributes_attr_value_node (attribute_id=? AND value=?)"
+          },
+          {
+            "id": 69,
+            "parent": 38,
+            "notused": 47,
+            "detail": "SCAN filter_candidates_0"
+          },
+          {
+            "id": 75,
+            "parent": 38,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 100,
+            "parent": 10,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 103,
+            "parent": 100,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_1"
+          },
+          {
+            "id": 107,
+            "parent": 103,
+            "notused": 44,
+            "detail": "SEARCH filter_a USING COVERING INDEX sqlite_autoindex_attributes_1 (table_id=? AND identifier=?)"
+          },
+          {
+            "id": 115,
+            "parent": 103,
+            "notused": 54,
+            "detail": "SEARCH filter_nav USING COVERING INDEX idx_node_attributes_attr_value_node (attribute_id=? AND value=?)"
+          },
+          {
+            "id": 131,
+            "parent": 100,
+            "notused": 47,
+            "detail": "SCAN filter_candidates_1"
+          },
+          {
+            "id": 137,
+            "parent": 100,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 162,
+            "parent": 6,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 165,
+            "parent": 162,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_2"
+          },
+          {
+            "id": 168,
+            "parent": 165,
+            "notused": 0,
+            "detail": "MERGE (UNION)"
+          },
+          {
+            "id": 170,
+            "parent": 168,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 173,
+            "parent": 170,
+            "notused": 156,
+            "detail": "SCAN node_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 186,
+            "parent": 170,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 196,
+            "parent": 168,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 199,
+            "parent": 196,
+            "notused": 156,
+            "detail": "SCAN node_attribute_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 212,
+            "parent": 196,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 259,
+            "parent": 162,
+            "notused": 128,
+            "detail": "SCAN filter_candidates_2"
+          },
+          {
+            "id": 265,
+            "parent": 162,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 293,
+            "parent": 0,
+            "notused": 47,
+            "detail": "SCAN eligible_node_ids"
+          }
+        ],
+        "page": [
+          {
+            "id": 3,
+            "parent": 0,
+            "notused": 0,
+            "detail": "MATERIALIZE paged_nodes"
+          },
+          {
+            "id": 6,
+            "parent": 3,
+            "notused": 0,
+            "detail": "MATERIALIZE eligible_node_ids"
+          },
+          {
+            "id": 9,
+            "parent": 6,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 11,
+            "parent": 9,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 13,
+            "parent": 11,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 15,
+            "parent": 13,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 17,
+            "parent": 15,
+            "notused": 0,
+            "detail": "MERGE (INTERSECT)"
+          },
+          {
+            "id": 19,
+            "parent": 17,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 22,
+            "parent": 19,
+            "notused": 54,
+            "detail": "SEARCH n USING COVERING INDEX sqlite_autoindex_nodes_1 (table_id=?)"
+          },
+          {
+            "id": 32,
+            "parent": 19,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 41,
+            "parent": 17,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 44,
+            "parent": 41,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_0"
+          },
+          {
+            "id": 48,
+            "parent": 44,
+            "notused": 44,
+            "detail": "SEARCH filter_a USING COVERING INDEX sqlite_autoindex_attributes_1 (table_id=? AND identifier=?)"
+          },
+          {
+            "id": 56,
+            "parent": 44,
+            "notused": 54,
+            "detail": "SEARCH filter_nav USING COVERING INDEX idx_node_attributes_attr_value_node (attribute_id=? AND value=?)"
+          },
+          {
+            "id": 72,
+            "parent": 41,
+            "notused": 47,
+            "detail": "SCAN filter_candidates_0"
+          },
+          {
+            "id": 78,
+            "parent": 41,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 103,
+            "parent": 13,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 106,
+            "parent": 103,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_1"
+          },
+          {
+            "id": 110,
+            "parent": 106,
+            "notused": 44,
+            "detail": "SEARCH filter_a USING COVERING INDEX sqlite_autoindex_attributes_1 (table_id=? AND identifier=?)"
+          },
+          {
+            "id": 118,
+            "parent": 106,
+            "notused": 54,
+            "detail": "SEARCH filter_nav USING COVERING INDEX idx_node_attributes_attr_value_node (attribute_id=? AND value=?)"
+          },
+          {
+            "id": 134,
+            "parent": 103,
+            "notused": 47,
+            "detail": "SCAN filter_candidates_1"
+          },
+          {
+            "id": 140,
+            "parent": 103,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 165,
+            "parent": 9,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 168,
+            "parent": 165,
+            "notused": 0,
+            "detail": "MATERIALIZE filter_candidates_2"
+          },
+          {
+            "id": 171,
+            "parent": 168,
+            "notused": 0,
+            "detail": "MERGE (UNION)"
+          },
+          {
+            "id": 173,
+            "parent": 171,
+            "notused": 0,
+            "detail": "LEFT"
+          },
+          {
+            "id": 176,
+            "parent": 173,
+            "notused": 156,
+            "detail": "SCAN node_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 189,
+            "parent": 173,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 199,
+            "parent": 171,
+            "notused": 0,
+            "detail": "RIGHT"
+          },
+          {
+            "id": 202,
+            "parent": 199,
+            "notused": 156,
+            "detail": "SCAN node_attribute_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 215,
+            "parent": 199,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 262,
+            "parent": 165,
+            "notused": 128,
+            "detail": "SCAN filter_candidates_2"
+          },
+          {
+            "id": 268,
+            "parent": 165,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 306,
+            "parent": 3,
+            "notused": 47,
+            "detail": "SCAN eligible"
+          },
+          {
+            "id": 308,
+            "parent": 3,
+            "notused": 44,
+            "detail": "SEARCH sort_attribute_0 USING COVERING INDEX sqlite_autoindex_attributes_1 (table_id=? AND identifier=?) LEFT-JOIN"
+          },
+          {
+            "id": 318,
+            "parent": 3,
+            "notused": 46,
+            "detail": "SEARCH sort_value_0 USING INDEX sqlite_autoindex_node_attributes_1 (node_id=? AND attribute_id=?) LEFT-JOIN"
+          },
+          {
+            "id": 333,
+            "parent": 3,
+            "notused": 0,
+            "detail": "SCALAR SUBQUERY 9"
+          },
+          {
+            "id": 339,
+            "parent": 333,
+            "notused": 216,
+            "detail": "SCAN eligible_node_ids"
+          },
+          {
+            "id": 372,
+            "parent": 3,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR ORDER BY"
+          },
+          {
+            "id": 383,
+            "parent": 0,
+            "notused": 0,
+            "detail": "MATERIALIZE paged_relevance"
+          },
+          {
+            "id": 385,
+            "parent": 383,
+            "notused": 0,
+            "detail": "CO-ROUTINE text_match"
+          },
+          {
+            "id": 386,
+            "parent": 385,
+            "notused": 0,
+            "detail": "COMPOUND QUERY"
+          },
+          {
+            "id": 387,
+            "parent": 386,
+            "notused": 0,
+            "detail": "LEFT-MOST SUBQUERY"
+          },
+          {
+            "id": 389,
+            "parent": 387,
+            "notused": 156,
+            "detail": "SCAN node_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 400,
+            "parent": 387,
+            "notused": 0,
+            "detail": "LIST SUBQUERY 11"
+          },
+          {
+            "id": 404,
+            "parent": 400,
+            "notused": 216,
+            "detail": "SCAN paged_nodes"
+          },
+          {
+            "id": 410,
+            "parent": 400,
+            "notused": 0,
+            "detail": "CREATE BLOOM FILTER"
+          },
+          {
+            "id": 423,
+            "parent": 386,
+            "notused": 0,
+            "detail": "UNION ALL"
+          },
+          {
+            "id": 425,
+            "parent": 423,
+            "notused": 156,
+            "detail": "SCAN node_attribute_search_fts VIRTUAL TABLE INDEX 0:M3"
+          },
+          {
+            "id": 436,
+            "parent": 423,
+            "notused": 0,
+            "detail": "LIST SUBQUERY 13"
+          },
+          {
+            "id": 440,
+            "parent": 436,
+            "notused": 216,
+            "detail": "SCAN paged_nodes"
+          },
+          {
+            "id": 446,
+            "parent": 436,
+            "notused": 0,
+            "detail": "CREATE BLOOM FILTER"
+          },
+          {
+            "id": 465,
+            "parent": 383,
+            "notused": 128,
+            "detail": "SCAN text_match"
+          },
+          {
+            "id": 468,
+            "parent": 383,
+            "notused": 0,
+            "detail": "USE TEMP B-TREE FOR GROUP BY"
+          },
+          {
+            "id": 511,
+            "parent": 0,
+            "notused": 47,
+            "detail": "SCAN paged"
+          },
+          {
+            "id": 513,
+            "parent": 0,
+            "notused": 45,
+            "detail": "SEARCH n USING INTEGER PRIMARY KEY (rowid=?)"
+          },
+          {
+            "id": 520,
+            "parent": 0,
+            "notused": 0,
+            "detail": "BLOOM FILTER ON ranked (node_id=?)"
+          },
+          {
+            "id": 530,
+            "parent": 0,
+            "notused": 47,
+            "detail": "SEARCH ranked USING AUTOMATIC COVERING INDEX (node_id=?) LEFT-JOIN"
+          }
+        ]
+      }
+    },
+    {
+      "id": "graph.outgoing-dependency-tree",
+      "description": "Bounded recursive CTE traversal over a deterministic binary dependency tree.",
+      "timings": {
+        "minMs": 0.268292,
+        "maxMs": 0.489041,
+        "meanMs": 0.319953,
+        "medianMs": 0.307041,
+        "p95Ms": 0.489041,
+        "p99Ms": 0.489041
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 1,
+        "transactionsPerSample": 0,
+        "rowAccounting": "Rows returned by the recursive dependency API; internal recursive CTE rows are not inferred."
+      },
+      "rows": {
+        "dependencyRowsReturnedPerSample": 100,
+        "uniqueNodesReturnedPerSample": 100,
+        "fixtureRelations": 999
+      },
+      "invariants": {
+        "passed": true,
+        "expectedNodeCount": 100,
+        "uniqueNodeCount": 100,
+        "stableOrdering": true,
+        "rootExcluded": true,
+        "pathDepthsValid": true
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 81772544,
+          "heapUsedBytes": 12762208,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "after": {
+          "rssBytes": 82526208,
+          "heapUsedBytes": 12447624,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "delta": {
+          "rssBytes": 753664,
+          "heapUsedBytes": -314584,
+          "databaseBytes": 0,
+          "databaseFileBytes": 0
+        }
+      }
+    },
+    {
+      "id": "persistence.jsonl-multi-page-export",
+      "description": "Production JSONL backup export over a dedicated 500+1 page-boundary fixture.",
+      "timings": {
+        "minMs": 3.74775,
+        "maxMs": 9.044792,
+        "meanMs": 5.318169,
+        "medianMs": 4.97875,
+        "p95Ms": 9.044792,
+        "p99Ms": 9.044792
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 13,
+        "transactionsPerSample": 0,
+        "rowAccounting": "Current production table/schema discovery plus node page count/data and batched node-attribute reads."
+      },
+      "rows": {
+        "nodesExportedPerSample": 501,
+        "uniqueNodesExportedPerSample": 501,
+        "nodeAttributesExportedPerSample": 501,
+        "exportPagesPerSample": 2,
+        "tableFileBytesPerSample": 93575,
+        "totalExportBytesPerSample": 94244
+      },
+      "invariants": {
+        "passed": true,
+        "expectedNodeCount": 501,
+        "physicalLineCount": 501,
+        "uniqueNodeCount": 501,
+        "pageBoundaryCrossed": true,
+        "pageSize": 500,
+        "noTruncation": true,
+        "deterministicByteCount": true
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 86835200,
+          "heapUsedBytes": 13689888,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "after": {
+          "rssBytes": 96059392,
+          "heapUsedBytes": 15091568,
+          "databaseBytes": 2297856,
+          "databaseFileBytes": 2644856
+        },
+        "delta": {
+          "rssBytes": 9224192,
+          "heapUsedBytes": 1401680,
+          "databaseBytes": 0,
+          "databaseFileBytes": 0
+        }
+      }
+    },
+    {
+      "id": "write.atomic-node-with-attributes",
+      "description": "One node INSERT and EAV attribute UPSERT fanout inside the production repository transaction.",
+      "timings": {
+        "minMs": 0.393041,
+        "maxMs": 12.610792,
+        "meanMs": 1.600306,
+        "medianMs": 0.812292,
+        "p95Ms": 12.610792,
+        "p99Ms": 12.610792
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 7,
+        "transactionsPerSample": 1,
+        "rowAccounting": "Repository writes only; the post-sample invariant SELECT is excluded from timed SQL counts and duration."
+      },
+      "rows": {
+        "rowsWrittenPerSample": 7,
+        "nodesWrittenPerSample": 1,
+        "attributesWrittenPerSample": 6
+      },
+      "invariants": {
+        "passed": true,
+        "lastCreatedId": "1519",
+        "committedNodes": 18,
+        "attributesPerNode": 6
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 96108544,
+          "heapUsedBytes": 15151376,
+          "databaseBytes": 2301952,
+          "databaseFileBytes": 3151616
+        },
+        "after": {
+          "rssBytes": 96190464,
+          "heapUsedBytes": 15281472,
+          "databaseBytes": 2314240,
+          "databaseFileBytes": 6627768
+        },
+        "delta": {
+          "rssBytes": 81920,
+          "heapUsedBytes": 130096,
+          "databaseBytes": 12288,
+          "databaseFileBytes": 3476152
+        }
+      }
+    },
+    {
+      "id": "projection.cache-miss",
+      "description": "Repository-backed schema projection with its allocation cache cleared before every sample.",
+      "timings": {
+        "minMs": 0.070875,
+        "maxMs": 0.537417,
+        "meanMs": 0.199694,
+        "medianMs": 0.105875,
+        "p95Ms": 0.537417,
+        "p99Ms": 0.537417
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 4,
+        "transactionsPerSample": 0,
+        "rowAccounting": "Table row + attribute page/count + batched attribute-type rows."
+      },
+      "rows": {
+        "tableRowsReturnedPerSample": 1,
+        "attributeRowsReturnedPerSample": 6,
+        "attributeTypeRowsReturnedPerSample": 2
+      },
+      "invariants": {
+        "passed": true,
+        "versionHash": "bd3c3818",
+        "attributeSchemaCount": 6,
+        "zeroDiagnostics": true,
+        "objectReused": false
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 98402304,
+          "heapUsedBytes": 15602160,
+          "databaseBytes": 2314240,
+          "databaseFileBytes": 6627768
+        },
+        "after": {
+          "rssBytes": 98484224,
+          "heapUsedBytes": 17122328,
+          "databaseBytes": 2314240,
+          "databaseFileBytes": 6627768
+        },
+        "delta": {
+          "rssBytes": 81920,
+          "heapUsedBytes": 1520168,
+          "databaseBytes": 0,
+          "databaseFileBytes": 0
+        }
+      }
+    },
+    {
+      "id": "projection.cache-hit",
+      "description": "Reuse of the cached production projection allocation without repository I/O.",
+      "timings": {
+        "minMs": 0.000375,
+        "maxMs": 0.003708,
+        "meanMs": 0.001092,
+        "medianMs": 0.000542,
+        "p95Ms": 0.003708,
+        "p99Ms": 0.003708
+      },
+      "sampleCount": 15,
+      "sql": {
+        "logicalStatementsPerSample": 0,
+        "transactionsPerSample": 0,
+        "rowAccounting": "Cache lookup only; repository rows are not read."
+      },
+      "rows": {
+        "tableRowsReturnedPerSample": 0,
+        "attributeRowsReturnedPerSample": 0,
+        "attributeTypeRowsReturnedPerSample": 0
+      },
+      "invariants": {
+        "passed": true,
+        "versionHash": "bd3c3818",
+        "attributeSchemaCount": 6,
+        "zeroDiagnostics": true,
+        "objectReused": true
+      },
+      "resources": {
+        "before": {
+          "rssBytes": 98484224,
+          "heapUsedBytes": 16872352,
+          "databaseBytes": 2314240,
+          "databaseFileBytes": 6627768
+        },
+        "after": {
+          "rssBytes": 98484224,
+          "heapUsedBytes": 16895048,
+          "databaseBytes": 2314240,
+          "databaseFileBytes": 6627768
+        },
+        "delta": {
+          "rssBytes": 0,
+          "heapUsedBytes": 22696,
+          "databaseBytes": 0,
+          "databaseFileBytes": 0
+        }
+      }
+    }
+  ],
+  "invariants": {
+    "passed": true,
+    "benchmarkCount": 6
+  },
+  "comparison": null
+}

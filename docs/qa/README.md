@@ -18,18 +18,32 @@ sources:
   - scripts/hub-pre-commit
   - scripts/hub-simulator.ts
   - scripts/benchmark-hub-scan.ts
+  - scripts/benchmark-hub-watch.ts
+  - scripts/benchmark-hub-board.ts
+  - scripts/hub-benchmark-baseline.ts
   - scripts/benchmark-hotpaths.ts
   - scripts/benchmark-vector-storage.ts
   - scripts/test-lanes.ts
+  - docs/qa/baselines/hub-scan.baseline.json
+  - docs/qa/baselines/hub-watch.baseline.json
+  - docs/qa/baselines/hub-tree-10k.baseline.json
+  - docs/qa/baselines/hotpaths.baseline.json
 tests:
   - tests/unit/agent-hub-m1.test.ts
   - tests/unit/agent-hub-m2.test.ts
   - tests/unit/agent-hub-m3.test.ts
   - tests/unit/agent-hub-m4.test.ts
   - tests/unit/agent-hub-m5.test.ts
+  - tests/unit/agent-hub-telemetry.test.ts
+  - tests/unit/agent-hub-security.test.ts
+  - tests/unit/agent-hub-hook-faults.test.ts
+  - tests/unit/hub-benchmark-baseline.test.ts
   - tests/unit/observability-studio-and-security-ops.test.ts
   - tests/unit/benchmark-hotpaths.test.ts
   - tests/unit/performance-monitor.test.ts
+  - tests/comprehensive/agent-hub-load.test.ts
+  - tests/comprehensive/agent-hub-watcher-soak.test.ts
+  - tests/e2e/agent-hub-restart.e2e.test.ts
 ---
 
 # 성능 모니터링 및 QA 전문 영역
@@ -52,6 +66,7 @@ tests:
 | --- | --- | --- |
 | [기능 리스트 (`feature-list.md`)](./feature-list.md) | 현재 구현된 계측·QA·워크스페이스 자산, 후속 설계 항목, 확인된 결함 목록 | `PM-01..PM-12`, `QA-01..QA-14`, `WS-01..WS-08`, `DEF-01..DEF-07` |
 | [평가 기준 (`evaluation-criteria.md`)](./evaluation-criteria.md) | SLI/SLO 목표치, 6대 릴리스 품질 게이트(G1~G6), 회귀 판정 규칙, 결함 심각도, 현재 기준선 스냅숏 | `SLI-*`, `G1..G6`, `S0..S3` |
+| [베이스라인 (`baselines/`)](./baselines/) | 버전 관리되는 허브 스캔·감시·1만 경로 보드·핫패스 기준선 JSON | `hub-scan`, `hub-watch`, `hub-tree-10k`, `hotpaths` |
 
 ## 3. 4대 품질 축
 
@@ -83,6 +98,8 @@ flowchart LR
 - **감사 로그**: `GET /api/audit-log` (전역 `admin` 권한)
 - **인메모리 타이밍 유틸**: [PerformanceMonitor.ts](../../src/core/utils/PerformanceMonitor.ts) (현재 에이전트 허브 미연결)
 - **테스트 레인**: [test-lanes.ts](../../scripts/test-lanes.ts) (`parallel-safe`, `serial-only`, `e2e`, `stress`)
-- **벤치마크**: [benchmark-hub-scan.ts](../../scripts/benchmark-hub-scan.ts), [benchmark-hotpaths.ts](../../scripts/benchmark-hotpaths.ts), [benchmark-vector-storage.ts](../../scripts/benchmark-vector-storage.ts)
+- **벤치마크**: [benchmark-hub-scan.ts](../../scripts/benchmark-hub-scan.ts)(메모리/`file-wal` 초기 스캔), [benchmark-hub-watch.ts](../../scripts/benchmark-hub-watch.ts)(10만 경로 증분 감시 지연), [benchmark-hub-board.ts](../../scripts/benchmark-hub-board.ts)(실제 SQLite `GET /api/hub/board` + `HubTreeState`), [benchmark-hotpaths.ts](../../scripts/benchmark-hotpaths.ts), [benchmark-vector-storage.ts](../../scripts/benchmark-vector-storage.ts)
+- **회귀 기준선 비교**: 공용 스키마·이중 임계값 비교는 [hub-benchmark-baseline.ts](../../scripts/hub-benchmark-baseline.ts)가 담당한다. [docs/qa/baselines/](./baselines/)의 JSON 기준선을 `--baseline <file> --enforce`로 적용하며, `pnpm run benchmark:hotpaths:enforce`는 핫패스 CI 기준선 게이트다. 허브 벤치마크는 `pnpm run benchmark:hub:scan`, `pnpm run benchmark:hub:watch`, `pnpm run benchmark:hub:board`로 실행한다.
+- **검증 스위트**: 계측·보안·훅 장애·재기동·부하·감시자 소크는 [agent-hub-telemetry.test.ts](../../tests/unit/agent-hub-telemetry.test.ts), [agent-hub-security.test.ts](../../tests/unit/agent-hub-security.test.ts), [agent-hub-hook-faults.test.ts](../../tests/unit/agent-hub-hook-faults.test.ts), [agent-hub-restart.e2e.test.ts](../../tests/e2e/agent-hub-restart.e2e.test.ts), [agent-hub-load.test.ts](../../tests/comprehensive/agent-hub-load.test.ts), [agent-hub-watcher-soak.test.ts](../../tests/comprehensive/agent-hub-watcher-soak.test.ts), [hub-benchmark-baseline.test.ts](../../tests/unit/hub-benchmark-baseline.test.ts)가 담당한다.
 - **시뮬레이터**: [hub-simulator.ts](../../scripts/hub-simulator.ts) (`pnpm run demo:hub`), [occupancy-simulator.ts](../../scripts/occupancy-simulator.ts) (`pnpm run demo:occupancy`)
 - **연관 문서**: [테스트 가이드](../development/TESTING.md), [운영 및 관리 가이드](../guides/OPERATIONS_GUIDE.md), [에이전트 허브 설계](../architecture/agent-hub-design.md)

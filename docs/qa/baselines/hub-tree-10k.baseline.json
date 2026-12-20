@@ -1,0 +1,68 @@
+{
+  "schemaVersion": "bun-graph-db.hub-benchmark-baseline.v1",
+  "benchmark": "hub-board",
+  "generatedAt": "2026-12-20T07:28:05.894Z",
+  "runtime": {
+    "node": "v26.13.1",
+    "platform": "darwin",
+    "arch": "arm64",
+    "sqlite": "3.54.1",
+    "dbMode": "memory",
+    "nodes": 10000
+  },
+  "metrics": {
+    "boardRequestMs": 188.253,
+    "jsonParseMs": 10.871,
+    "loadSnapshotMs": 9.548,
+    "expandAllVisibleRowsMs": 68.396,
+    "collapseAllMs": 0.17,
+    "searchMs": 4.453,
+    "p50UpdateCycleMs": 1.616,
+    "p95UpdateCycleMs": 16.648,
+    "avgUpdateCycleMs": 5.021,
+    "rssMb": 250.1
+  },
+  "limits": {
+    "medianRegressionPercent": 15,
+    "p95RegressionPercent": 20,
+    "singleShotRegressionPercent": 15,
+    "absoluteFloorMs": 5,
+    "rssWarningPercent": 20,
+    "rssWarningDeltaMiB": 32,
+    "rssMaxMiB": 768,
+    "maxAbsoluteMs": {},
+    "metricSpecs": {
+      "boardRequestMs": {
+        "mode": "single-shot"
+      },
+      "jsonParseMs": {
+        "mode": "single-shot"
+      },
+      "loadSnapshotMs": {
+        "mode": "single-shot"
+      },
+      "expandAllVisibleRowsMs": {
+        "mode": "single-shot"
+      },
+      "collapseAllMs": {
+        "mode": "single-shot"
+      },
+      "searchMs": {
+        "mode": "single-shot"
+      },
+      "p50UpdateCycleMs": {
+        "mode": "median"
+      },
+      "p95UpdateCycleMs": {
+        "mode": "p95"
+      },
+      "avgUpdateCycleMs": {
+        "mode": "single-shot"
+      },
+      "rssMb": {
+        "mode": "memory",
+        "maxAbsoluteMiB": 768
+      }
+    }
+  }
+}

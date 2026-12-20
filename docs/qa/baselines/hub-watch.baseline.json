@@ -1,0 +1,41 @@
+{
+  "schemaVersion": "bun-graph-db.hub-benchmark-baseline.v1",
+  "benchmark": "hub-watch",
+  "generatedAt": "2026-12-20T07:28:41.231Z",
+  "runtime": {
+    "node": "v26.13.1",
+    "platform": "darwin",
+    "arch": "arm64",
+    "sqlite": "3.54.1",
+    "dbMode": "memory"
+  },
+  "metrics": {
+    "p50Ms": 96.482,
+    "p95Ms": 111.164,
+    "maxMs": 114.737,
+    "rssMb": 309.5
+  },
+  "limits": {
+    "medianRegressionPercent": 15,
+    "p95RegressionPercent": 20,
+    "singleShotRegressionPercent": 15,
+    "absoluteFloorMs": 5,
+    "rssWarningPercent": 20,
+    "rssWarningDeltaMiB": 32,
+    "rssMaxMiB": 768,
+    "maxAbsoluteMs": {},
+    "metricSpecs": {
+      "p50Ms": {
+        "mode": "median"
+      },
+      "p95Ms": {
+        "mode": "p95",
+        "maxAbsoluteMs": 400
+      },
+      "rssMb": {
+        "mode": "memory",
+        "maxAbsoluteMiB": 768
+      }
+    }
+  }
+}

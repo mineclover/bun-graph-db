@@ -32,6 +32,13 @@ sources:
   - bin/agent-hub-hook
   - scripts/hub-pre-commit
   - scripts/benchmark-hub-scan.ts
+  - scripts/benchmark-hub-watch.ts
+  - scripts/benchmark-hub-board.ts
+  - scripts/hub-benchmark-baseline.ts
+  - docs/qa/baselines/hub-scan.baseline.json
+  - docs/qa/baselines/hub-watch.baseline.json
+  - docs/qa/baselines/hub-tree-10k.baseline.json
+  - docs/qa/baselines/hotpaths.baseline.json
   - scripts/occupancy-simulator.ts
   - scripts/hub-simulator.ts
   - src/presentation/ui/hub/HubTreeState.ts
@@ -52,6 +59,13 @@ tests:
   - tests/unit/agent-hub-m3.test.ts
   - tests/unit/agent-hub-m4.test.ts
   - tests/unit/agent-hub-m5.test.ts
+  - tests/unit/agent-hub-telemetry.test.ts
+  - tests/unit/agent-hub-security.test.ts
+  - tests/unit/agent-hub-hook-faults.test.ts
+  - tests/unit/hub-benchmark-baseline.test.ts
+  - tests/comprehensive/agent-hub-load.test.ts
+  - tests/comprehensive/agent-hub-watcher-soak.test.ts
+  - tests/e2e/agent-hub-restart.e2e.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -172,10 +186,13 @@ pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo -
 - **실시간 감시**: 공간 등록 후 `fs.watch(root, { recursive: true })`로 받은 이벤트 파일명을 기본 80ms 디바운스로 모아 변경된 경로만 증분 재조정한다. 이벤트 경로에 `.git` 세그먼트가 있으면 즉시 무시하고, 파일명이 없는 이벤트나 `.gitignore` 변경은 전체 스냅샷 재조정으로 폴백한다. 증분 재조정은 후보 경로와 조상 디렉터리의 `.gitignore`·공간 `ignoreGlobs`를 적용해 `lstat`·크기·내용 해시·수정 시각을 비교하고, 새 디렉터리는 하위 트리를 순회해 빠른 `mkdir`+쓰기를 반영하며 심볼릭 링크는 무시한다. 새 경로는 `path`(`created`), 파일 변경은 `write`(`source: "watcher"`, `actorId: null`)와 색인 노드의 `lastWriter: "unknown"`, 삭제는 `path`(`deleted`), 내용 해시가 같고 크기가 0보다 큰 파일의 삭제·생성 짝은 `path`(`moved`, `fromPath`, `path`)로 기록한다(빈 파일은 이름 변경으로 짝지지 않는다). 초기 스캔은 `lastWriter`를 기록하지 않으며, 무시된 경로는 색인·이벤트에서 제외된다. 서버는 기동 시 저장된 공간의 감시를 재개하며 루트 디렉터리가 없으면 경고하고 계속한다. 종료 시 컨테이너 해제가 감시자와 디바운스 타이머를 정리한다.
 - **이벤트 스트림**: `GET /api/hub/events?space=`는 `GET /api/workspace/events`와 같은 SSE 형식을 쓰며, 공간을 지정하면 그 표의 `path`·`write` 이벤트만, 생략하면 모든 워크스페이스 이벤트를 보낸다. `streamWorkspaceEvents`는 두 경로가 공유하는 스트림 헬퍼다.
 
-초기 스캔 기준선은 200개 디렉터리에 500개씩 총 100,000개 파일을 만든 뒤 `SpaceMirror.registerAndScanSpace`로 측정한다.
+초기 스캔 기준선은 200개 디렉터리에 500개씩 총 100,000개 파일을 만든 뒤 `SpaceMirror.registerAndScanSpace`로 측정한다. `--db-mode memory`(기본값)는 인메모리 SQLite를, `--db-mode file-wal`은 `mkdtempSync` 임시 디렉터리의 실제 SQLite 파일과 WAL 모드를 사용한다. `--dirs`/`--files-per-dir`로 규모를 줄여 스모크 실행할 수 있고, `--baseline <file> --enforce`로 기준선을 비교하거나 `--write-baseline <file>`로 기준선을 갱신한다.
 
 ```bash
-node --import tsx scripts/benchmark-hub-scan.ts
+pnpm run benchmark:hub:scan -- --db-mode memory
+pnpm run benchmark:hub:scan -- --db-mode file-wal
+pnpm run benchmark:hub:scan -- --dirs 20 --files-per-dir 50
+pnpm run benchmark:hub:scan -- --db-mode memory --baseline docs/qa/baselines/hub-scan.baseline.json --enforce
 ```
 
 ### 에이전트 허브 경로 점유 (M2)
@@ -197,10 +214,10 @@ node --import tsx scripts/benchmark-hub-scan.ts
 
 - **쓰기 보고 `POST /api/hub/report-write`**: `{absPath | path, space?, agentId, contentHash?, source?: "hook"|"hub", hookLatencyMs?, nowIso?}`를 받아 대상 노드의 `lastWriter`·`lastWriteAt`·`contentHash`를 갱신하고 `source`가 붙은 `write` 이벤트(`outcome: "ok"`, `properties: ["*"]`)를 발행한다. 경로가 공간 밖이면 `400 PATH_OUTSIDE_SPACE`, 없는 공간은 `404 SPACE_NOT_FOUND`이며, 같은 `(공간, 경로)`의 대기 중 `untracked` 타이머를 취소하고 최근 보고를 기록한다.
 - **`untracked` 감지**: 미러가 파일 생성·수정을 감지하면 `WriteReportService`가 최근 보고와 `(space, path, contentHash)`를 대조한다(보고에 해시가 없거나 해시가 비어도 같은 경로면 일치). 일치하는 보고가 `untrackedDelayMs` 창 안에 있으면 소비하고 아무것도 내보내지 않으며, 없으면 `untrackedDelayMs`(기본 `5000ms`) 뒤에 현재 겹치는 점유자를 `{ holderId, kind, claimId, planId }[]`로 담은 `untracked` 이벤트를 발행한다. 보고가 감지 전에 도착해도, 감지 후 지연 창 안에 도착해도 `untracked`는 억제된다.
-- **Claude Code 훅 `bin/agent-hub-hook`**: `AGENT_HUB_URL`(미설정 시 모든 이벤트가 무동작 종료), `AGENT_HUB_TOKEN`(Bearer), `AGENT_HUB_NAME`(세션 id가 없을 때의 에이전트 id 대체), `AGENT_HUB_TIMEOUT_MS`(기본 `1500ms`)를 읽는다. `PreToolUse`는 `Edit`/`Write`/`MultiEdit`/`NotebookEdit`의 파일 경로로 `POST /api/hub/check`를 호출하고 `deny`면 종료 코드 `0`과 `hookSpecificOutput.permissionDecision: "deny"`·점유자 경로/공지가 담긴 이유를, `warn`이면 `permissionDecision: "allow"`와 `additionalContext` 경고를, `allow`면 빈 출력으로 허용한다. `PostToolUse`는 16 MiB 이하 파일의 SHA-256 `contentHash`와 측정한 `hookLatencyMs`를 `report-write`로 보낸다. `SessionStart`는 `AGENT_HUB_INJECT_CONTEXT=true`일 때만 공간 문맥과 최근 인계를 `additionalContext`로 주입한다(기본 꺼짐). `SessionEnd`와 `Stop`은 해당 에이전트의 모든 점유를 `abort`한다. 허브 연결 실패·시간 초과·5xx·404는 기본 허용(fail-open)이며 `stderr`에 경고를 남기고, `AGENT_HUB_FAIL_CLOSED=true`를 명시한 경우에만 `PreToolUse`가 차단 사유와 함께 거부한다.
-- **Git `pre-commit` `scripts/hub-pre-commit`**: `AGENT_HUB_URL`이 없으면 즉시 `0`으로 종료한다. 저장소 루트와 스테이징 경로(`git diff --cached --name-status --diff-filter=ACMRD -z`)를 읽어 삭제는 `op: "delete"`, 나머지는 `op: "write"`로 `POST /api/hub/check`를 호출하고, 경고와 차단 사유(경로·점유자·공지·만료 시각)를 `stderr`에 출력한다. `deny`가 하나라도 있으면 종료 코드 `1`로 커밋을 막고, `allow`/`warn` 또는 허브 연결 실패(fail-open 경고)는 `0`으로 통과시킨다. 에이전트 id는 `AGENT_HUB_ID`·`AGENT_HUB_NAME`·`git config user.name`·`"git-pre-commit"` 순으로 정한다.
+- **Claude Code 훅 `bin/agent-hub-hook`**: `AGENT_HUB_URL`(미설정 시 모든 이벤트가 무동작 종료), `AGENT_HUB_TOKEN`(Bearer), `AGENT_HUB_NAME`(세션 id가 없을 때의 에이전트 id 대체), `AGENT_HUB_TIMEOUT_MS`(기본 `1500ms`)를 읽는다. `PreToolUse`는 `Edit`/`Write`/`MultiEdit`/`NotebookEdit`의 파일 경로로 `POST /api/hub/check`를 호출하고 `deny`면 종료 코드 `0`과 `hookSpecificOutput.permissionDecision: "deny"`·점유자 경로/공지가 담긴 이유를, `warn`이면 `permissionDecision: "allow"`와 `additionalContext` 경고를, `allow`면 빈 출력으로 허용한다. `PostToolUse`는 16 MiB 이하 파일의 SHA-256 `contentHash`, 로컬 해시 시간 `hashMs`, HTTP 응답 시간 `httpRttMs`, 전체 처리 시간 `clientTotalMs`를 측정해 `report-write`로 보낸다. 각 훅은 응답을 지연시키지 않는 사후 `POST /api/hub/hook-telemetry`로 `{hookLatencyMs, hashMs?, httpRttMs?, clientTotalMs?, hookFailure?}` 샘플을 보고하며, `AGENT_HUB_DISABLE_HOOK_TELEMETRY=1`이면 이 보고를 생략한다. `SessionStart`는 `AGENT_HUB_INJECT_CONTEXT=true`일 때만 공간 문맥과 최근 인계를 `additionalContext`로 주입한다(기본 꺼짐). `SessionEnd`와 `Stop`은 해당 에이전트의 모든 점유를 `abort`한다. 허브 연결 실패·시간 초과·5xx·404는 기본 허용(fail-open)이며 `stderr`에 경고를 남기고, `AGENT_HUB_FAIL_CLOSED=true`를 명시한 경우에만 `PreToolUse`가 차단 사유와 함께 거부한다.
+- **Git `pre-commit` `scripts/hub-pre-commit`**: `AGENT_HUB_URL`이 없으면 즉시 `0`으로 종료한다. 저장소 루트와 스테이징 경로(`git diff --cached --name-status --diff-filter=ACMRD -z`)를 읽어 삭제는 `op: "delete"`, 나머지는 `op: "write"`로 `POST /api/hub/check`를 호출하고, 경고와 차단 사유(경로·점유자·공지·만료 시각)를 `stderr`에 출력한다. `deny`가 하나라도 있으면 종료 코드 `1`로 커밋을 막고, `allow`/`warn` 또는 허브 연결 실패(fail-open 경고)는 `0`으로 통과시킨다. 수집한 `{event:"pre-commit", httpRttMs, clientTotalMs}` 샘플은 항목별 요청이 아니라 한 번의 `POST /api/hub/hook-telemetry` 배치(`samples`, 최대 1,000개)로 보고한다. 에이전트 id는 `AGENT_HUB_ID`·`AGENT_HUB_NAME`·`git config user.name`·`"git-pre-commit"` 순으로 정한다.
 - **MCP `hub_*` 도구**: 루트 MCP 서버에 `hub_tree`, `hub_plan`, `hub_claim`, `hub_heartbeat`, `hub_complete`, `hub_abort`, `hub_check`, `hub_context`를 등록한다. 각 도구는 2020-12 `outputSchema`, `annotations`, `structuredContent`를 제공하고 `agentId`가 생략되면 인증된 MCP 주체 id를 사용한다. `space` 인자를 받는 도구는 `tableIdArgument: "space"`로 공간 표 범위에 묶이고, `hub_check`는 `space`가 있으면 표 범위, 없으면 전역 범위로 판정한다. `hub_heartbeat`/`hub_complete`/`hub_abort`는 전역 범위다.
-- **관측성**: `MetricsRegistry`가 판정 결과(`bun_graph_db_hub_check_decisions_total{decision="allow|warn|deny"}`), 훅 지연 히스토그램(`bun_graph_db_hub_hook_latency_ms_{bucket,sum,count}`), 미보고 변경 카운터(`bun_graph_db_hub_untracked_total`)를 Prometheus 텍스트와 `/metrics?format=json`의 `hub` 스냅숏(`checkDecisions`, `hookLatencyMs`, `untrackedTotal`)에 노출한다. `PathOccupancyService`는 `check` 결정마다 선택적 텔레메트리 콜백을 호출한다.
+- **관측성과 훅 텔레메트리**: `POST /api/hub/hook-telemetry`는 단일 샘플 또는 `samples` 배열(최대 1,000개)을 받아 `hookLatencyMs`·`hashMs`·`httpRttMs`·`clientTotalMs`·`hookFailure{mode,reason}`를 검증하고 `{success:true,data:{recorded}}`를 반환한다. AccessControl에서는 읽기 작업(`read`)으로 분류된다. `PathOccupancyService.setTelemetry`는 REST(`rest`)·MCP(`mcp`)·서비스 직접 호출(`service`)의 `check` 결정을 중복 없이 텔레메트리로 전달하고, `MetricsRegistry`는 판정 결과(`bun_graph_db_hub_check_decisions_total{decision="allow|warn|deny"}`), 분류 카운터(`bun_graph_db_hub_check_breakdown_total{decision,op,mode,reason,surface}`), 훅 지연(`bun_graph_db_hub_hook_latency_ms`, `bun_graph_db_hub_hook_stage_latency_ms{stage="hash|http_rtt|client_total"}`), 훅 실패(`bun_graph_db_hub_hook_failures_total{mode,reason}`), 미보고 변경(`bun_graph_db_hub_untracked_total`), 미러·감시 지표(`bun_graph_db_hub_scan_duration_ms`, `bun_graph_db_hub_scan_paths_total{kind}`, `bun_graph_db_hub_watch_reconcile_duration_ms{mode}`, `bun_graph_db_hub_watch_pending_paths`, `bun_graph_db_hub_watch_skipped_total{reason}`), 앵커·MCP 지표(`bun_graph_db_hub_anchor_reconcile_total{outcome}`, `bun_graph_db_hub_mcp_tool_calls_total{tool,outcome}`, `bun_graph_db_hub_mcp_tool_duration_ms{tool}`), SSE 지표(`bun_graph_db_sse_active_clients`, `bun_graph_db_sse_dropped_clients_total{reason}`, `bun_graph_db_sse_events_sent_total{type}`)와 실시간 게이지(`bun_graph_db_hub_active_{spaces,claims,plans,locks}`, `bun_graph_db_hub_watched_spaces`, `bun_graph_db_hub_os_watchers`, `bun_graph_db_hub_reused_watchers`)를 Prometheus 텍스트와 `/metrics?format=json` 스냅숏에 노출한다.
 - **권한과 수명주기**: `POST /api/hub/report-write`는 `space`가 있으면 그 공간 표 범위의 쓰기 작업으로 분류되고, `space` 없이 `absPath`만 있으면 전역 범위 쓰기 작업이다. `POST /api/hub/check`는 계속 읽기 작업이다. 성공한 `report-write`는 자동 영속화를 위해 `markDirty()`를 호출한다. `WriteReportService.close()`/`dispose()`, `SpaceMirror.close()`/`dispose()`, 컨테이너 해제는 모두 대기 중인 `untracked` 타이머를 정리한다.
 
 ### 에이전트 허브 트리 보기 (M4)
@@ -228,6 +245,29 @@ pnpm run demo:hub -- --base http://127.0.0.1:4141 --space hub-demo --files 200 -
 - **앵커 이름 변경 보존 규칙**: `PathOccupancyService.reconcileAnchors(space, relPath, nextAnchors)`는 해당 파일의 살아 있는 앵커 전용 claim을 새 추출 결과와 대조한다. 이름이 남은 앵커는 그대로 유지하며 스냅숏 해시만 갱신한다. 이름이 사라진 앵커는 ① 새로 나타났고 ② 다른 활성 claim이 점유하지 않았고 ③ 비어 있지 않은 `contentHash`가 사라진 앵커의 스냅숏 해시와 같으며 ④ 유일하게 1:1로 대응하고 다른 사라진 앵커가 같은 대상을 유일하게 노리지 않을 때만 새 앵커 이름으로 이관한다. 이때 claim `properties`를 새 이름으로 바꾸고 `metadata.renamedAnchors`에 `{from, to, reason: "content-hash-match"}`를 추가하며 스냅숏을 갱신하고 갱신된 `claim` 이벤트를 발행한다. 그 밖의 경우(일치 0개 또는 2개 이상, 빈 본문 지문, 다른 에이전트가 대상 앵커를 이미 점유, 본문 변경 후 이름 변경)는 추측하지 않고 기존 앵커 이름을 점유에 유지하며 `metadata.missingAnchors`에 표시한다. 미러는 감시 중 추적 대상 Markdown/TS/JS 파일이 생성·수정되고 그 파일에 활성 앵커 claim이 있으면 `maxHashBytes` 이하의 파일을 읽어 앵커를 다시 추출하고 `reconcileAnchors`를 호출한다.
 - **`requireLease` 강제**: `hub_spaces`는 `require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1))` 컬럼을 가진다. `PathIndexService.ensureSchema()`는 새 DB에 이 컬럼을 포함해 만들고, 기존 M1~M4 DB에는 `PRAGMA table_info(hub_spaces)` 확인 후 `ALTER TABLE`로 멱등하게 추가한다. `mode: "enforce"`이고 `requireLease: true`인 공간에서 남의 점유 위반이 없지만 요청 에이전트의 덮는 활성 lease(같은 경로의 요청 속성을 덮는 claim 또는 `*` claim/행 락, 조상 `subtree` claim/행 락)가 없으면 `check`는 `decision: "deny"`, `report.allowed: false`, `reason: "LEASE_REQUIRED"`와 `holderId: "lease-required"` 위반 항목을 반환한다. `advisory` 모드이거나 `requireLease: false`이면 아무도 점유하지 않은 경로의 쓰기는 기존처럼 `allow`다. `POST /api/hub/spaces`는 `requireLease`를 받고, `PATCH /api/hub/spaces/:space`는 `mode`/`requireLease`/`ignoreGlobs`를 갱신하며 `POST /api/hub/spaces`와 같이 전역 `admin` 권한이 필요하다.
 - **다중 공간 감시 최적화**: `SpaceMirror`는 중첩된 공간들을 감시 루트별 단일 OS `FSWatcher`로 묶는다. 공간을 감시하기 시작하면 부모 루트를 감시하는 기존 watcher에 붙고, 부모가 먼저 떠 있으면 새 공간이 그 watcher를 재사용하며, 부모가 나중에 시작하면 내부 자식 watcher들을 흡수해 닫는다. OS 이벤트는 절대 경로로 바꿔 각 공간 루트 안에 들어가는 공간에만 자체 상대 경로로 라우팅하고 공간별 디바운스로 증분 재조정한다. 루트 공간 감시를 멈추면 소유 watcher를 닫고 남은 공간들을 가장 작은 포괄 루트(예: 자식 공간별 watcher)로 승격해 이벤트를 계속 받게 하며, `close()`/`dispose()`는 모든 watcher와 타이머를 정리한다. `getWatcherStats()`는 `watchedSpaces`, `activeOsWatchers`, `reusedWatchers`(`watchedSpaces - activeOsWatchers`, 최소 0)를 반환한다.
+
+### 성능 기준선 및 회귀 게이트
+
+허브 성능 기준선 JSON은 `docs/qa/baselines/`에 버전 관리하며, 공용 비교 스키마와 이중 임계값 판정은 `scripts/hub-benchmark-baseline.ts`가 제공한다. 중앙값 회귀 >15%·p95 회귀 >20%가 각각 5ms 절대 하한과 함께 성립하거나 단일 샷 `maxAbsoluteMs`를 초과하면 실패로 판정하고, RSS는 베이스라인 대비 +20%·+32 MiB 이상이면 경고, 768 MiB를 초과하면 실패로 판정한다. `--enforce`는 실패가 있을 때 종료 코드 `1`을 반환하고 경고만 있으면 `0`을 반환한다.
+
+```bash
+# 허브 스캔·증분 감시·1만 경로 보드 기준선 게이트
+pnpm run benchmark:hub:scan -- --db-mode memory --baseline docs/qa/baselines/hub-scan.baseline.json --enforce
+pnpm run benchmark:hub:watch -- --iterations 5 --baseline docs/qa/baselines/hub-watch.baseline.json --enforce
+pnpm run benchmark:hub:board -- --nodes 10000 --baseline docs/qa/baselines/hub-tree-10k.baseline.json --enforce
+
+# 기준선 재기록
+pnpm run benchmark:hub:scan -- --write-baseline docs/qa/baselines/hub-scan.baseline.json
+pnpm run benchmark:hub:watch -- --write-baseline docs/qa/baselines/hub-watch.baseline.json
+pnpm run benchmark:hub:board -- --write-baseline docs/qa/baselines/hub-tree-10k.baseline.json
+
+# 코어 핫패스 회귀 게이트
+pnpm run benchmark:hotpaths:enforce
+```
+
+- `benchmark:hub:watch`는 10만 경로 공간을 `autoWatch: true`로 등록하고 유한 스크래치 파일 프로브로 OS 감시자 준비를 확인한 뒤 create/modify/move/delete 지연과 `fullReconciles === 0`을 검증한다.
+- `benchmark:hub:board`는 실제 SQLite `PathIndexService` 공간에 활성 claims/plans/locks를 구성하고 `GET /api/hub/board` 응답·파싱·`HubTreeState` 처리·200회 라이브 갱신을 측정한다.
+- `benchmark:hotpaths:enforce`는 `docs/qa/baselines/hotpaths.baseline.json`을 `--profile ci --baseline ... --enforce`로 비교한다.
 
 ---
 
@@ -414,7 +454,7 @@ mutation RestoreFullBackup {
 
 - **HTTP Liveness**: `GET /health` 및 `GET /api/health` (익명 허용)
 - **Web Studio UI (`<graph-memory-workspace>`)**: `GET /studio` (`/studio.css`, `/studio.js` 및 정적 `./public/index.html` 미존재 시 `GET /` 폴백)에서 테이블·개요·보드·그래프·타임라인·인라인/관계 편집 및 `/health`·`/metrics`·`/api/audit-log` 운영 감사 뷰 제공
-- **Prometheus & JSON 관측성([MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts))**: `GET /metrics`(OpenMetrics/Prometheus 텍스트, `?format=json` JSON 스냅샷, 전역 `admin` 권한 필요)
+- **Prometheus & JSON 관측성([MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts))**: `GET /metrics`(OpenMetrics/Prometheus 텍스트, `?format=json` JSON 스냅샷, 전역 `admin` 권한 필요). 허브 판정·훅·미러·감시·앵커·MCP 도구·SSE 지표와 실시간 허브 게이지가 함께 노출되며, 훅 텔레메트리는 `POST /api/hub/hook-telemetry`로 수집한다.
 - **동적 토큰 회전·만료 & 보안 감사 로그([SecurityAuditLog.ts](../../src/application/security/SecurityAuditLog.ts))**: `AccessControl.registerToken` / `revokeToken` / `listPrincipals` / `expiresAt` 만료 검사 및 `GET /api/audit-log`(전역 `admin` 권한 필요)
 - **컨테이너 & 엣지 배포**: [Dockerfile](../../Dockerfile) (`node:26-slim`, `/data` 볼륨, `/health` 헬스체크) 및 [deploy/cloudflare/wrangler.jsonc](../../deploy/cloudflare/wrangler.jsonc) 제공
 - **배포 아티팩트 계약 검증**: `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부/Node 의존성 0, 전체 `exports`/`bin`/`.d.ts` 검증)
@@ -447,8 +487,11 @@ pnpm run test
 # 3. oa-sdk OpenAPI 투영 아티팩트 결정성 검증
 pnpm run projection:check
 
-# 4. 핵심 핫패스(검색·그래프 탐색·JSONL 백업·원자 쓰기·투영 캐시) 및 벡터 저장소 기준선 검증
-pnpm run benchmark:hotpaths:ci
+# 4. 핵심 핫패스(검색·그래프 탐색·JSONL 백업·원자 쓰기·투영 캐시) 및 허브 기준선 검증
+pnpm run benchmark:hotpaths:enforce
+pnpm run benchmark:hub:scan -- --db-mode memory --baseline docs/qa/baselines/hub-scan.baseline.json --enforce
+pnpm run benchmark:hub:watch -- --iterations 5 --baseline docs/qa/baselines/hub-watch.baseline.json --enforce
+pnpm run benchmark:hub:board -- --nodes 10000 --baseline docs/qa/baselines/hub-tree-10k.baseline.json --enforce
 pnpm run benchmark:vector-storage
 ```
 
