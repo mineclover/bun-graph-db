@@ -87,6 +87,21 @@ export interface WorkspaceWriteEvent {
 	outcome: NodeWriteOutcome;
 	mode: OccupancyMode | null;
 	holders: NodeWriteHolder[];
+	/** Where the write was observed: hook, hub tool, or filesystem watcher. */
+	source?: "hook" | "hub" | "watcher";
+	/** Space-relative path for hub path writes. */
+	path?: string;
+}
+
+/** A directory entry was created, deleted, or moved in a hub space mirror. */
+export interface WorkspacePathEvent {
+	type: "path";
+	tableId: string;
+	tableIdentifier: string | null;
+	op: "created" | "deleted" | "moved";
+	path: string;
+	fromPath?: string;
+	kind: "dir" | "file" | "pending";
 }
 
 /** State changed in bulk (a merged CRDT snapshot); subscribers reload. */
@@ -101,6 +116,7 @@ export type WorkspaceEventPayload =
 	| WorkspaceLockEvent
 	| WorkspaceChangeEvent
 	| WorkspaceWriteEvent
+	| WorkspacePathEvent
 	| WorkspaceResyncEvent;
 
 export type WorkspaceEvent = WorkspaceEventPayload & {
@@ -217,6 +233,10 @@ export function workspaceEventTableKeys(event: WorkspaceEventPayload): string[] 
 		case "lock":
 			return event.tableId === null ? [] : [event.tableId];
 		case "write":
+			return event.tableIdentifier === null
+				? [event.tableId]
+				: [event.tableId, event.tableIdentifier];
+		case "path":
 			return event.tableIdentifier === null
 				? [event.tableId]
 				: [event.tableId, event.tableIdentifier];

@@ -79,6 +79,27 @@ export function handleWorkspaceEventStream(
 
 	const tableKey = url.searchParams.get("tableId")?.trim() || null;
 	const tableKeys = tableKey ? new Set(resolveTableKeys(db, tableKey)) : null;
+	return streamWorkspaceEvents(request, bus, tableKeys, options);
+}
+
+/**
+ * Streams workspace events as SSE. `tableKeys` limits events to those table
+ * keys (null streams every event); the `ready` frame reports the normalized
+ * keys to the client.
+ */
+export function streamWorkspaceEvents(
+	request: Request,
+	bus: WorkspaceEventBus,
+	tableKeys: ReadonlySet<string> | readonly string[] | null = null,
+	options: WorkspaceEventStreamOptions = {},
+): Response {
+	const normalizedKeys =
+		tableKeys === null
+			? null
+			: Array.isArray(tableKeys)
+				? [...new Set(tableKeys as readonly string[])]
+				: [...(tableKeys as ReadonlySet<string>)];
+	const filterKeys = normalizedKeys ? new Set(normalizedKeys) : null;
 	const keepAliveMs = options.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
 	const maxQueuedChunks = options.maxQueuedChunks ?? DEFAULT_MAX_QUEUED_CHUNKS;
 	const encoder = new TextEncoder();
@@ -118,11 +139,11 @@ export function handleWorkspaceEventStream(
 			send("retry: 3000\n\n");
 			send(
 				sseFrame("ready", {
-					tableKeys: tableKeys ? [...tableKeys] : null,
+					tableKeys: normalizedKeys,
 				}),
 			);
 			unsubscribe = bus.subscribe((event: WorkspaceEvent) => {
-				if (tableKeys && !workspaceEventMatchesTable(event, tableKeys)) return;
+				if (filterKeys && !workspaceEventMatchesTable(event, filterKeys)) return;
 				send(sseFrame(event.type, event, event.id));
 			});
 			if (keepAliveMs > 0) {

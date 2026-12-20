@@ -362,6 +362,8 @@ export class OccupancyBoardState {
 					`${actor} ${label} #${event.nodeId} [${propertyList(event.properties)}]${holders}`);
 				break;
 			}
+			case "path":
+				break;
 			case "resync":
 				result.resync = true;
 				break;
@@ -638,6 +640,8 @@ function activityOf(event: WorkspaceEvent): { nodeId: string; agentId: string | 
 		case "change":
 		case "write":
 			return { nodeId: event.nodeId, agentId: event.actorId };
+		case "path":
+			return null;
 		case "resync":
 			return null;
 	}
