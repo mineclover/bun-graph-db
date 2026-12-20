@@ -10,6 +10,7 @@
 		"benchmark-hub-board.ts",
 		"hub-benchmark-baseline.ts",
 		"qa-hub-browser.ts",
+		"run-hub-qa-report.ts",
 		"../tests/unit/benchmark-hotpaths.test.ts",
 		"../tests/unit/hub-benchmark-baseline.test.ts"
 	],
