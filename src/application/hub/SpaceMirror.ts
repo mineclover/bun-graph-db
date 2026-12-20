@@ -188,9 +188,63 @@ export function resolveCanonicalRoot(rootPath: string): string {
 }
 
 /**
+ * Rejects a registered space root if it was replaced with a symlink or if its
+ * canonical real path no longer matches the registered absolute path.
+ */
+export function assertCanonicalSpaceRoot(registeredRootPath: string): string {
+	if (
+		typeof registeredRootPath !== "string" ||
+		registeredRootPath.trim().length === 0
+	) {
+		throw new HubValidationError("rootPath must be a non-empty string");
+	}
+	if (registeredRootPath.includes("\0")) {
+		throw new HubValidationError("rootPath must not contain null bytes");
+	}
+	if (!isAbsolutePathString(registeredRootPath)) {
+		throw new HubValidationError("rootPath must be an absolute path");
+	}
+	const lexicalRoot = normalizeAbsolutePathForComparison(registeredRootPath);
+	let rootStat: Stats;
+	try {
+		rootStat = lstatSync(lexicalRoot);
+	} catch {
+		throw new HubValidationError(
+			`Space root does not exist: '${registeredRootPath}'`,
+		);
+	}
+	if (rootStat.isSymbolicLink()) {
+		throw new PathOutsideSpaceError(
+			`Space root must not be a symlink: '${registeredRootPath}'`,
+		);
+	}
+	if (!rootStat.isDirectory()) {
+		throw new HubValidationError(
+			`Space root is not a directory: '${registeredRootPath}'`,
+		);
+	}
+	let canonical: string;
+	try {
+		canonical = realpathSync(lexicalRoot);
+	} catch {
+		throw new HubValidationError(
+			`Space root is not accessible: '${registeredRootPath}'`,
+		);
+	}
+	const normalizedCanonical = normalizeAbsolutePathForComparison(canonical);
+	if (normalizedCanonical !== lexicalRoot) {
+		throw new PathOutsideSpaceError(
+			`Space root no longer matches its registered canonical path: '${registeredRootPath}'`,
+		);
+	}
+	return canonical;
+}
+
+/**
  * Resolves a relative or absolute path to a lexical absolute path contained in
  * the canonical root. Rejects null bytes, `..` escapes, sibling prefixes, and
- * symlinks (including directory components) that resolve outside the root.
+ * symlinks (including a symlinked root or directory components) that resolve
+ * outside the root.
  */
 export function resolveContainedPath(
 	rootRealPath: string,
@@ -205,9 +259,22 @@ export function resolveContainedPath(
 	if (inputPath.includes("\0")) {
 		throw new HubValidationError("path must not contain null bytes");
 	}
+	const lexicalRoot = isAbsolutePathString(rootRealPath)
+		? normalizeAbsolutePathForComparison(rootRealPath)
+		: rootRealPath.replace(/\/+$/, "") || "/";
+	try {
+		if (lstatSync(lexicalRoot).isSymbolicLink()) {
+			throw new PathOutsideSpaceError(
+				`Space root must not be a symlink: '${rootRealPath}'`,
+			);
+		}
+	} catch (error) {
+		if (error instanceof PathOutsideSpaceError) throw error;
+		throw new HubValidationError(`Space root does not exist: '${rootRealPath}'`);
+	}
 	let canonicalRoot: string;
 	try {
-		canonicalRoot = realpathSync(rootRealPath);
+		canonicalRoot = realpathSync(lexicalRoot);
 	} catch {
 		throw new HubValidationError(`Space root does not exist: '${rootRealPath}'`);
 	}
@@ -556,7 +623,7 @@ export class SpaceMirror {
 				? this.pathIndex.requireSpace(spaceKeyOrSpace)
 				: spaceKeyOrSpace;
 		const normalized = normalizeRelativePath(relPath);
-		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
 		const absPath = resolveContainedPath(rootRealPath, normalized);
 		try {
 			const stat = lstatSync(absPath);
@@ -610,7 +677,8 @@ export class SpaceMirror {
 			typeof spaceKeyOrSpace === "string"
 				? this.pathIndex.requireSpace(spaceKeyOrSpace)
 				: spaceKeyOrSpace;
-		return resolveContainedPath(space.rootPath, rawPath ?? "");
+		const canonicalRoot = assertCanonicalSpaceRoot(space.rootPath);
+		return resolveContainedPath(canonicalRoot, rawPath ?? "");
 	}
 
 	/**
@@ -644,7 +712,8 @@ export class SpaceMirror {
 		if (!space || relative === null) {
 			return null;
 		}
-		resolveContainedPath(space.rootPath, relative);
+		const canonicalRoot = assertCanonicalSpaceRoot(space.rootPath);
+		resolveContainedPath(canonicalRoot, relative);
 		return { space, path: normalizeRelativePath(relative) };
 	}
 
@@ -688,7 +757,7 @@ export class SpaceMirror {
 	private runScan(space: HubSpaceRecord): HubScanSummary {
 		const startedMs = Date.now();
 		const startedAtDate = new Date(startedMs);
-		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
 		const rootMtime = Math.trunc(lstatSync(rootRealPath).mtimeMs);
 		const snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
 		const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
@@ -728,7 +797,7 @@ export class SpaceMirror {
 		const startedMs = Date.now();
 		let snapshot: TreeSnapshot | null = null;
 		try {
-			const rootRealPath = resolveCanonicalRoot(space.rootPath);
+			const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
 			snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
 			const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
 			const changes = this.diffSnapshot(space, snapshot, existingNodes, {
@@ -1371,7 +1440,7 @@ export class SpaceMirror {
 		if (existing) {
 			this.stopWatching(existing.space.identifier);
 		}
-		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
 		const state: WatchedSpace = {
 			space,
 			rootRealPath,
@@ -1421,9 +1490,10 @@ export class SpaceMirror {
 				if (needsFullReconcile) {
 					this.reconcileSpace(state.space, true);
 				} else if (pendingPaths.length > 0) {
+					const verifiedRoot = assertCanonicalSpaceRoot(state.space.rootPath);
 					this.reconcilePaths(
 						state.space,
-						state.rootRealPath,
+						verifiedRoot,
 						pendingPaths,
 						true,
 					);

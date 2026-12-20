@@ -22,7 +22,6 @@ import {
 } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
 	baseNameOf,
-	escapeSqlLike,
 	HubValidationError,
 	isAbsolutePathString,
 	isDescendantOrSelf,
@@ -32,6 +31,7 @@ import {
 	pathDepth,
 	PathOutsideSpaceError,
 	relativeFromRoot,
+	subtreePathRange,
 } from "./PathNormalization.js";
 
 export type HubSpaceMode = OccupancyMode;
@@ -1009,13 +1009,15 @@ export class PathIndexService {
 				)
 				.all(tableId);
 		}
+		const { lower, upper } = subtreePathRange(relPath);
 		return this.db
-			.query<RawNodeRow, [string, string, string]>(
+			.query<RawNodeRow, [string, string, string, string]>(
 				`SELECT id, content FROM nodes
-				 WHERE table_id = ? AND (content = ? OR content LIKE ? ESCAPE '\\')
+				 WHERE table_id = ?
+				   AND (content = ? OR (content COLLATE BINARY >= ? AND content COLLATE BINARY < ?))
 				 ORDER BY content ASC`,
 			)
-			.all(tableId, relPath, `${escapeSqlLike(relPath)}/%`);
+			.all(tableId, relPath, lower, upper);
 	}
 
 	getNodeByPath(tableId: string, relPath: string): PathIndexNode | null {
@@ -1357,21 +1359,37 @@ export class PathIndexService {
 				);
 				const updateMovedDescendantsStmt = this.db.query<
 					unknown,
-					[string, string, number, string]
+					[string, string, number, string, string]
 				>(
 					`UPDATE nodes
 					 SET content = ? || substr(content, length(?) + 1),
 					     updated_at = CURRENT_TIMESTAMP
-					 WHERE table_id = ? AND content LIKE ? ESCAPE '\\'`,
+					 WHERE table_id = ?
+					   AND content COLLATE BINARY >= ?
+					   AND content COLLATE BINARY < ?`,
 				);
-				const selectSubtreeWithKindStmt = this.db.query<RawSubtreeRow, [number, string, string]>(
+				const selectSubtreeDescendantsStmt = this.db.query<
+					RawNodeRow,
+					[number, string, string]
+				>(
+					`SELECT id, content
+					 FROM nodes
+					 WHERE table_id = ?
+					   AND content COLLATE BINARY >= ?
+					   AND content COLLATE BINARY < ?`,
+				);
+				const selectSubtreeWithKindStmt = this.db.query<
+					RawSubtreeRow,
+					[number, string, string, string]
+				>(
 					`SELECT n.id, n.content, na.value AS kind
 					 FROM nodes n
 					 LEFT JOIN attributes a
 					   ON a.table_id = n.table_id AND a.identifier = 'kind'
 					 LEFT JOIN node_attributes na
 					   ON na.node_id = n.id AND na.attribute_id = a.id
-					 WHERE n.table_id = ? AND (n.content = ? OR n.content LIKE ? ESCAPE '\\')`,
+					 WHERE n.table_id = ?
+					   AND (n.content = ? OR (n.content COLLATE BINARY >= ? AND n.content COLLATE BINARY < ?))`,
 				);
 				const selectAllWithKindStmt = this.db.query<RawSubtreeRow, [number]>(
 					`SELECT n.id, n.content, na.value AS kind
@@ -1580,10 +1598,12 @@ export class PathIndexService {
 				};
 
 				const deleteSubtreeAll = (path: string): void => {
+					const { lower, upper } = subtreePathRange(path);
 					const rows = selectSubtreeWithKindStmt.all(
 						table.numericId,
 						path,
-						`${escapeSqlLike(path)}/%`,
+						lower,
+						upper,
 					);
 					for (const row of rows) {
 						deleteNodeById(toNumericId(row.id), row.content);
@@ -1703,10 +1723,12 @@ export class PathIndexService {
 						pathCache.delete(path);
 						return;
 					}
+					const { lower, upper } = subtreePathRange(path);
 					const rows = selectSubtreeWithKindStmt.all(
 						table.numericId,
 						path,
-						`${escapeSqlLike(path)}/%`,
+						lower,
+						upper,
 					);
 					// Keep ancestor nodes of preserved pending paths so their
 					// parentOf hierarchy stays reachable after a delete.
@@ -1776,15 +1798,35 @@ export class PathIndexService {
 						source.kind === "pending" ? "file" : source.kind,
 					);
 					const movedKind = props.kind;
+					const { lower: fromLower, upper: fromUpper } = subtreePathRange(fromPath);
+					const movedPathById = new Map<string, string>([
+						[String(source.id), toPath],
+					]);
+					const movedDescendants =
+						source.kind === "dir" || source.kind === "pending"
+							? selectSubtreeDescendantsStmt.all(
+									table.numericId,
+									fromLower,
+									fromUpper,
+								)
+							: [];
+					for (const descendant of movedDescendants) {
+						movedPathById.set(
+							String(descendant.id),
+							`${toPath}${descendant.content.slice(fromPath.length)}`,
+						);
+					}
 					updateMovedRootStmt.run(toPath, baseNameOf(toPath), source.id);
-					if (source.kind === "dir") {
+					if (movedDescendants.length > 0) {
 						updateMovedDescendantsStmt.run(
 							toPath,
 							fromPath,
 							table.numericId,
-							`${escapeSqlLike(fromPath)}/%`,
+							fromLower,
+							fromUpper,
 						);
 					}
+					this.syncMovedOccupancyPaths(table, movedPathById);
 					writeProps(source.id, props);
 					writeOptionalAttrs(source.id, change);
 					deleteTargetEdgesStmt.run(table.numericId, source.id, relationTypeId);
@@ -1910,4 +1952,121 @@ export class PathIndexService {
 			return outcome.result;
 		});
 	}
+
+	private hasTable(tableName: string): boolean {
+		const row = this.db
+			.query<{ found: number }, [string]>(
+				`SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1`,
+			)
+			.get(tableName);
+		return Boolean(row);
+	}
+
+	/**
+	 * Keeps active workspace claim metadata and live CRDT intent path values
+	 * aligned with moved node IDs inside the same SQLite transaction.
+	 */
+	private syncMovedOccupancyPaths(
+		table: { id: string; identifier: string },
+		movedPathById: ReadonlyMap<string, string>,
+	): void {
+		if (movedPathById.size === 0) return;
+		const nodeIds = [...movedPathById.keys()];
+		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 2);
+
+		if (this.hasTable("agent_workspace_claims")) {
+			const updateClaimStmt = this.db.query<unknown, [string, string]>(
+				`UPDATE agent_workspace_claims SET metadata_json = ? WHERE claim_id = ?`,
+			);
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const rows = this.db
+					.query<
+						{ claim_id: string; node_id: string; metadata_json: string | null },
+						string[]
+					>(
+						`SELECT claim_id, node_id, metadata_json
+						 FROM agent_workspace_claims
+						 WHERE table_id IN (?, ?)
+						   AND status IN ('claimed', 'updating')
+						   AND node_id IN (${placeholders})`,
+					)
+					.all(table.id, table.identifier, ...chunk);
+				for (const row of rows) {
+					const nextPath = movedPathById.get(String(row.node_id));
+					if (nextPath === undefined || !row.metadata_json) continue;
+					const updatedJson = rewriteJsonPathField(row.metadata_json, nextPath);
+					if (updatedJson !== null) {
+						updateClaimStmt.run(updatedJson, row.claim_id);
+					}
+				}
+			}
+		}
+
+		if (this.hasTable("agent_crdt_intents")) {
+			const updateIntentStmt = this.db.query<
+				unknown,
+				[string, string, string, string, string]
+			>(
+				`UPDATE agent_crdt_intents
+				 SET value_json = ?
+				 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+			);
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const rows = this.db
+					.query<
+						{
+							table_id: string;
+							node_id: string;
+							agent_id: string;
+							plan_id: string;
+							value_json: string | null;
+						},
+						string[]
+					>(
+						`SELECT table_id, node_id, agent_id, plan_id, value_json
+						 FROM agent_crdt_intents
+						 WHERE table_id IN (?, ?)
+						   AND deleted = 0
+						   AND phase IN ('planned', 'claimed', 'updating')
+						   AND node_id IN (${placeholders})`,
+					)
+					.all(table.id, table.identifier, ...chunk);
+				for (const row of rows) {
+					const nextPath = movedPathById.get(String(row.node_id));
+					if (nextPath === undefined || !row.value_json) continue;
+					const updatedJson = rewriteJsonPathField(row.value_json, nextPath);
+					if (updatedJson !== null) {
+						updateIntentStmt.run(
+							updatedJson,
+							row.table_id,
+							row.node_id,
+							row.agent_id,
+							row.plan_id,
+						);
+					}
+				}
+			}
+		}
+	}
+}
+
+function rewriteJsonPathField(rawJson: string, nextPath: string): string | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawJson);
+	} catch {
+		return null;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+		return null;
+	}
+	const record = parsed as Record<string, unknown>;
+	if (typeof record.path !== "string" || record.path === nextPath) {
+		return null;
+	}
+	return JSON.stringify({ ...record, path: nextPath });
 }

@@ -1612,3 +1612,105 @@ describe("M1 portability and lifecycle", () => {
 		expect(existsSync(containerRoot)).toBe(true);
 	});
 });
+
+describe("M1 P0/P1 regressions (F-01, F-02)", () => {
+	it("rejects a space root replaced by a symlink across all mirror containment entry points (F-01)", async () => {
+		const { mirror, pathIndex } = await makeEnv();
+		const parent = makeTempDir("agent-hub-f01-");
+		const spaceRoot = join(parent, "space");
+		const movedOrig = join(parent, "space-orig");
+		const outside = join(parent, "outside");
+		mkdirSync(spaceRoot, { recursive: true });
+		mkdirSync(outside, { recursive: true });
+		write(spaceRoot, "inside.md", "# Inside\n");
+		write(outside, "secret.md", "# Outside Secret\n");
+
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "f01-space",
+			rootPath: spaceRoot,
+			autoWatch: false,
+		});
+		const canonicalSpaceRoot = space.rootPath;
+
+		renameSync(canonicalSpaceRoot, movedOrig);
+		symlinkSync(outside, canonicalSpaceRoot);
+
+		expect(() =>
+			resolveContainedPath(canonicalSpaceRoot, "secret.md"),
+		).toThrowError(PathOutsideSpaceError);
+		expect(() =>
+			resolveContainedPath(`${canonicalSpaceRoot}/`, "secret.md"),
+		).toThrowError(PathOutsideSpaceError);
+		expect(() =>
+			mirror.resolveValidatedTreePath(space, "secret.md"),
+		).toThrowError(PathOutsideSpaceError);
+		expect(() =>
+			mirror.resolveSpaceForValidatedPath(join(canonicalSpaceRoot, "secret.md")),
+		).toThrowError(PathOutsideSpaceError);
+		expect(() =>
+			mirror.extractAnchors(space, "secret.md"),
+		).toThrowError(PathOutsideSpaceError);
+		expect(() => mirror.initialScan(space.identifier)).toThrowError(
+			PathOutsideSpaceError,
+		);
+		expect(() => mirror.startWatching(space.identifier)).toThrowError(
+			PathOutsideSpaceError,
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "secret.md")).toBeNull();
+	});
+
+	it("keeps SQLite subtree lookup, delete, and move case-sensitive and wildcard-safe (F-02)", async () => {
+		const { pathIndex } = await makeEnv();
+		const root = makeTempDir("agent-hub-f02-");
+		const space = pathIndex.createSpace({
+			identifier: "f02-space",
+			rootPath: resolveCanonicalRoot(root),
+		});
+		pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "created", path: "src", kind: "dir" },
+				{ op: "created", path: "src/a.ts", kind: "file", size: 1, mtime: 1 },
+				{ op: "created", path: "SRC", kind: "dir" },
+				{ op: "created", path: "SRC/b.ts", kind: "file", size: 2, mtime: 1 },
+				{ op: "created", path: "src0", kind: "dir" },
+				{ op: "created", path: "src0/c.ts", kind: "file", size: 3, mtime: 1 },
+				{ op: "created", path: "a%b_c", kind: "dir" },
+				{ op: "created", path: "a%b_c/real.ts", kind: "file", size: 4, mtime: 1 },
+				{ op: "created", path: "aXbYc", kind: "dir" },
+				{ op: "created", path: "aXbYc/other.ts", kind: "file", size: 5, mtime: 1 },
+			],
+			{ emitEvents: false },
+		);
+
+		expect(
+			pathIndex.getDescendants(space.tableId, "src").map((node) => node.path),
+		).toEqual(["src", "src/a.ts"]);
+		expect(
+			pathIndex.listTree({ space, path: "src", depth: 5 }).nodes.map((node) => node.path),
+		).toEqual(["src", "src/a.ts"]);
+		expect(
+			pathIndex.getDescendants(space.tableId, "a%b_c").map((node) => node.path),
+		).toEqual(["a%b_c", "a%b_c/real.ts"]);
+
+		pathIndex.applyMirrorChanges(
+			space.tableId,
+			[{ op: "moved", fromPath: "src", path: "moved", kind: "dir" }],
+			{ emitEvents: false },
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "moved/a.ts")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "SRC/b.ts")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "src0/c.ts")).not.toBeNull();
+
+		pathIndex.applyMirrorChanges(
+			space.tableId,
+			[{ op: "deleted", path: "moved" }],
+			{ emitEvents: false },
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "moved/a.ts")).toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "SRC/b.ts")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "src0/c.ts")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "a%b_c/real.ts")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "aXbYc/other.ts")).not.toBeNull();
+	});
+});

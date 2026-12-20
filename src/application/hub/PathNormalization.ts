@@ -148,6 +148,21 @@ export function isDescendantOrSelf(ancestor: string, target: string): boolean {
 	return normalizedTarget.startsWith(`${normalizedAncestor}/`);
 }
 
+/**
+ * Returns a half-open `[lower, upper)` UTF-8 / SQLite `BINARY` range matching
+ * every strict descendant path under `relPath` on a `/` boundary. Because `'/'`
+ * (`0x2f`) is immediately followed by `'0'` (`0x30`), the range is exact,
+ * case-sensitive, wildcard-free, and B-tree indexable.
+ */
+export function subtreePathRange(relPath: string): {
+	lower: string;
+	upper: string;
+} {
+	const normalized = normalizeRelativePath(relPath);
+	if (normalized === "") return { lower: "", upper: "" };
+	return { lower: `${normalized}/`, upper: `${normalized}0` };
+}
+
 /** Escapes `LIKE` wildcards for SQLite `LIKE ? ESCAPE '\'`. */
 export function escapeSqlLike(value: string): string {
 	return value
