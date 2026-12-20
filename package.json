@@ -75,6 +75,7 @@
 		"demo:cf": "node --import tsx examples/cloudflare-do-worker/demo.ts",
 		"demo:diagram": "node --import tsx examples/graphiforge-styled-diagrams/demo.ts",
 		"demo:occupancy": "node --import tsx scripts/occupancy-simulator.ts",
+		"demo:hub": "node --import tsx scripts/hub-simulator.ts",
 		"demo:all": "pnpm run demo:mcp && pnpm run demo:spec && pnpm run demo:web && pnpm run demo:cf && pnpm run demo:diagram",
 		"test": "node --import tsx scripts/test-lanes.ts",
 		"test:direct": "vitest run",
