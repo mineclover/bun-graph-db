@@ -1,8 +1,8 @@
 /**
  * Read model for watching a table being edited: its rows and attribute values
  * page by page, plus every live plan, workspace claim, and row lock on it, in
- * one snapshot. Claims, plans, and locks may name the table by numeric id or by
- * identifier, so the snapshot gathers both.
+ * one snapshot. Claims, plans, locks, and events all use the table's canonical
+ * numeric id.
  */
 
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
@@ -16,6 +16,7 @@ import type {
 	RowConcurrencyService,
 	RowLockRecord,
 } from "./RowConcurrencyService.js";
+import { resolveTableKey } from "./TableKeyResolver.js";
 
 export const MAX_BOARD_PAGE_SIZE = 1_000;
 export const DEFAULT_BOARD_PAGE_SIZE = 500;
@@ -44,7 +45,7 @@ export interface WorkspaceBoardRow {
 
 export interface WorkspaceBoardSnapshot {
 	table: WorkspaceBoardTable;
-	/** Every key events and occupancy for this table may carry. */
+	/** Canonical table key events and occupancy for this table carry. */
 	tableKeys: string[];
 	columns: WorkspaceBoardColumn[];
 	totalRows: number;
@@ -109,7 +110,6 @@ export class WorkspaceBoardService {
 		nowIso?: string;
 	}): WorkspaceBoardSnapshot {
 		const table = this.requireTable(input.tableKey);
-		const tableKeys = keysOf(table);
 		const offset = clampInteger(input.offset, 0, Number.MAX_SAFE_INTEGER, 0);
 		const limit = clampInteger(
 			input.limit,
@@ -135,32 +135,23 @@ export class WorkspaceBoardService {
 
 		return {
 			table,
-			tableKeys,
+			tableKeys: [table.id],
 			columns: this.columns(table.id),
 			totalRows: Number(total?.total ?? 0),
 			offset,
 			limit,
 			rows: this.withValues(pageRows),
-			claims: dedupeBy(
-				tableKeys.flatMap((tableId) =>
-					this.workspace.listClaims({ tableId, nowIso }),
+			claims: this.workspace.listClaims({ tableId: table.id, nowIso }),
+			locks: this.concurrency.listActiveLocks({
+				tableId: table.id,
+				nowIso,
+			}),
+			plans: this.workspace
+				.exportCrdtSnapshot({ tableId: table.id })
+				.registers.filter(
+					(register) =>
+						register.phase === "planned" && isRegisterActive(register, nowMs),
 				),
-				(claim) => claim.claimId,
-			),
-			locks: dedupeBy(
-				tableKeys.flatMap((tableId) =>
-					this.concurrency.listActiveLocks({ tableId, nowIso }),
-				),
-				(lock) => lock.nodeId,
-			),
-			plans: tableKeys.flatMap((tableId) =>
-				this.workspace
-					.exportCrdtSnapshot({ tableId })
-					.registers.filter(
-						(register) =>
-							register.phase === "planned" && isRegisterActive(register, nowMs),
-					),
-			),
 			serverTime: nowIso,
 			eventCursor,
 		};
@@ -185,12 +176,13 @@ export class WorkspaceBoardService {
 	}
 
 	private requireTable(tableKey: string): WorkspaceBoardTable {
+		const tableId = resolveTableKey(this.db, tableKey);
 		const row = this.db
-			.query<TableRow, [string, string]>(
+			.query<TableRow, [string]>(
 				`SELECT id, identifier, description FROM tables
-				 WHERE CAST(id AS TEXT) = ? OR identifier = ? LIMIT 1`,
+				 WHERE CAST(id AS TEXT) = ? LIMIT 1`,
 			)
-			.get(tableKey, tableKey);
+			.get(tableId);
 		if (!row) throw new WorkspaceBoardNotFoundError(tableKey);
 		return {
 			id: String(row.id),
@@ -239,12 +231,6 @@ export class WorkspaceBoardService {
 	}
 }
 
-function keysOf(table: WorkspaceBoardTable): string[] {
-	return table.identifier === table.id
-		? [table.id]
-		: [table.id, table.identifier];
-}
-
 function clampInteger(
 	value: number | undefined,
 	min: number,
@@ -253,12 +239,4 @@ function clampInteger(
 ): number {
 	if (value === undefined || !Number.isFinite(value)) return fallback;
 	return Math.min(max, Math.max(min, Math.trunc(value)));
-}
-
-function dedupeBy<T>(items: readonly T[], key: (item: T) => string): T[] {
-	const seen = new Map<string, T>();
-	for (const item of items) {
-		if (!seen.has(key(item))) seen.set(key(item), item);
-	}
-	return [...seen.values()];
 }

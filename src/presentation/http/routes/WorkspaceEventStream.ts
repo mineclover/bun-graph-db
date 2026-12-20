@@ -3,11 +3,12 @@
  * With `?tableId=` (numeric id or identifier) only that table's events are
  * sent; events that belong to no table (`resync`) always are.
  *
- * The stream starts with a `ready` event naming the table keys it filters on.
- * Clients load a snapshot (claims, locks, rows) after `ready`, so nothing
- * published between the snapshot and the subscription is lost.
+ * The stream starts with a `ready` event naming the canonical table key it
+ * filters on. Clients load a snapshot (claims, locks, rows) after `ready`, so
+ * nothing published between the snapshot and the subscription is lost.
  */
 
+import { resolveTableKey } from "@/application/services/TableKeyResolver.js";
 import {
 	type WorkspaceEvent,
 	type WorkspaceEventBus,
@@ -48,27 +49,12 @@ export interface WorkspaceEventStreamOptions {
 	metrics?: WorkspaceEventStreamTelemetry;
 }
 
-interface TableKeyRow {
-	id: number | string;
-	identifier: string;
-}
-
-/** The keys a table is known by: what was asked for, its id, its identifier. */
+/** The canonical table key for a key naming a table by id or identifier. */
 export function resolveTableKeys(
 	db: ISqliteDatabase,
 	tableKey: string,
 ): string[] {
-	const keys = new Set([tableKey]);
-	const row = db
-		.query<TableKeyRow, [string, string]>(
-			`SELECT id, identifier FROM tables WHERE CAST(id AS TEXT) = ? OR identifier = ? LIMIT 1`,
-		)
-		.get(tableKey, tableKey);
-	if (row) {
-		keys.add(String(row.id));
-		keys.add(row.identifier);
-	}
-	return [...keys];
+	return [resolveTableKey(db, tableKey)];
 }
 
 function sseFrame(event: string, data: unknown, id?: number): string {
@@ -102,7 +88,7 @@ export function handleWorkspaceEventStream(
 /**
  * Streams workspace events as SSE. `tableKeys` limits events to those table
  * keys (null streams every event); the `ready` frame reports the normalized
- * keys to the client.
+ * canonical keys to the client.
  */
 export function streamWorkspaceEvents(
 	request: Request,

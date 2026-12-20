@@ -13,6 +13,7 @@ import {
 	RowLockConflictError,
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
+import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import type {
 	WorkspaceEventPayload,
 	WorkspaceEventSink,
@@ -708,6 +709,7 @@ export class AgentWorkspaceCrdtService {
 	private readonly db: ISqliteDatabase;
 	private readonly concurrency: RowConcurrencyService;
 	private readonly maxMergeLamportSkew: number;
+	private readonly tableKeys: TableKeyResolver;
 	/** The concurrency layer's sink, so lock, revision, and claim events share one feed. */
 	private readonly events: WorkspaceEventSink;
 
@@ -717,6 +719,7 @@ export class AgentWorkspaceCrdtService {
 		options: AgentWorkspaceCrdtServiceOptions = {},
 	) {
 		this.db = db;
+		this.tableKeys = new TableKeyResolver(db);
 		this.concurrency =
 			concurrency ??
 			new RowConcurrencyService(db, {
@@ -763,6 +766,7 @@ export class AgentWorkspaceCrdtService {
 			if (legacyExists && !registersExisted) {
 				this.migrateLegacyRegisters();
 			}
+			this.migrateTableKeys();
 		})();
 		this.schemaReady = true;
 	}
@@ -821,7 +825,7 @@ export class AgentWorkspaceCrdtService {
 					? row.plan_id
 					: `${LEGACY_PLAN_PREFIX}${row.property_key}`;
 			this.joinRegister({
-				tableId: row.table_id,
+				tableId: this.tableKeys.resolve(row.table_id),
 				nodeId: row.node_id,
 				agentId: row.agent_id,
 				planId,
@@ -834,6 +838,51 @@ export class AgentWorkspaceCrdtService {
 				expiresAt,
 				deleted: Number(row.deleted) !== 0,
 			});
+		}
+	}
+
+	/**
+	 * Moves stored claim and register table keys to the canonical numeric table
+	 * id. Registers that collapse onto the same key are joined with the normal
+	 * LWW order. Idempotent: canonical keys are left untouched.
+	 */
+	private migrateTableKeys(): void {
+		const claimTableIds = this.db
+			.query<{ table_id: string }, []>(
+				`SELECT DISTINCT table_id FROM agent_workspace_claims`,
+			)
+			.all();
+		for (const row of claimTableIds) {
+			const canonical = this.tableKeys.resolve(row.table_id);
+			if (canonical !== row.table_id) {
+				this.db.run(
+					`UPDATE agent_workspace_claims SET table_id = ? WHERE table_id = ?`,
+					[canonical, row.table_id],
+				);
+			}
+		}
+
+		const registerTableIds = this.db
+			.query<{ table_id: string }, []>(
+				`SELECT DISTINCT table_id FROM ${REGISTER_TABLE}`,
+			)
+			.all();
+		for (const { table_id: rawTableId } of registerTableIds) {
+			const canonical = this.tableKeys.resolve(rawTableId);
+			if (canonical === rawTableId) continue;
+			const rows = this.db
+				.query<CrdtRegisterRow, [string]>(
+					`SELECT * FROM ${REGISTER_TABLE} WHERE table_id = ?`,
+				)
+				.all(rawTableId);
+			for (const row of rows) {
+				this.joinRegister({ ...toRegisterRecord(row), tableId: canonical });
+				this.db.run(
+					`DELETE FROM ${REGISTER_TABLE}
+					 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+					[row.table_id, row.node_id, row.agent_id, row.plan_id],
+				);
+			}
 		}
 	}
 
@@ -1020,7 +1069,9 @@ export class AgentWorkspaceCrdtService {
 	 */
 	announcePlan(input: AnnouncePlanInput): CrdtRegisterRecord {
 		this.ensureSchema();
-		const tableId = requireNonEmpty(input.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireNonEmpty(input.tableId, "tableId"),
+		);
 		const nodeId = requireNonEmpty(input.nodeId, "nodeId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const planId = requireNonEmpty(input.planId, "planId");
@@ -1053,7 +1104,9 @@ export class AgentWorkspaceCrdtService {
 	 */
 	claimWorkspace(input: ClaimWorkspaceInput): ClaimWorkspaceResult {
 		this.ensureSchema();
-		const tableId = requireNonEmpty(input.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireNonEmpty(input.tableId, "tableId"),
+		);
 		const nodeId = requireNonEmpty(input.nodeId, "nodeId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
 		const planId = requireNonEmpty(input.planId, "planId");
@@ -1696,8 +1749,9 @@ export class AgentWorkspaceCrdtService {
 		const conds: string[] = [];
 		const params: Array<string | number> = [];
 		if (options.tableId) {
+			const tableId = this.tableKeys.resolve(options.tableId);
 			conds.push("table_id = ?");
-			params.push(options.tableId);
+			params.push(tableId);
 		}
 		if (options.nodeId) {
 			conds.push("node_id = ?");
@@ -1736,8 +1790,9 @@ export class AgentWorkspaceCrdtService {
 		const conds: string[] = ["status IN ('claimed', 'updating')"];
 		const params: string[] = [];
 		if (options.tableId) {
+			const tableId = this.tableKeys.resolve(options.tableId);
 			conds.push("table_id = ?");
-			params.push(options.tableId);
+			params.push(tableId);
 		}
 		if (options.nodeId) {
 			conds.push("node_id = ?");
@@ -1769,7 +1824,9 @@ export class AgentWorkspaceCrdtService {
 		nowIso?: string;
 	}): WorkspaceContextReport {
 		this.ensureSchema();
-		const tableId = requireNonEmpty(options.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireNonEmpty(options.tableId, "tableId"),
+		);
 		const nodeId = options.nodeId?.trim() || null;
 		const property = options.property?.trim() || null;
 		const handoffLimit =
@@ -1842,12 +1899,16 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const order =
 			"ORDER BY table_id ASC, node_id ASC, agent_id ASC, plan_id ASC";
-		const rows = options.tableId
+		const tableId =
+			options.tableId !== undefined
+				? this.tableKeys.resolve(options.tableId)
+				: undefined;
+		const rows = tableId
 			? this.db
 					.query<CrdtRegisterRow, [string]>(
 						`SELECT * FROM ${REGISTER_TABLE} WHERE table_id = ? ${order}`,
 					)
-					.all(options.tableId)
+					.all(tableId)
 			: this.db
 					.query<CrdtRegisterRow, []>(
 						`SELECT * FROM ${REGISTER_TABLE} ${order}`,
@@ -1886,9 +1947,12 @@ export class AgentWorkspaceCrdtService {
 				MAX_LAMPORT,
 				this.readClock() + this.maxMergeLamportSkew,
 			);
-			const registers = registersRaw.map((raw, index) =>
-				parseIncomingRegister(raw, index, bound),
-			);
+			const registers = registersRaw
+				.map((raw, index) => parseIncomingRegister(raw, index, bound))
+				.map((register) => ({
+					...register,
+					tableId: this.tableKeys.resolve(register.tableId),
+				}));
 			let applied = 0;
 			let maxLamport = 0;
 			const appliedTableIds = new Set<string>();
@@ -1933,10 +1997,12 @@ export class AgentWorkspaceCrdtService {
  */
 export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
 	private readonly db: ISqliteDatabase;
+	private readonly tableKeys: TableKeyResolver;
 	private claimsTableSeen = false;
 
 	constructor(db: ISqliteDatabase) {
 		this.db = db;
+		this.tableKeys = new TableKeyResolver(db);
 	}
 
 	private hasClaimsTable(): boolean {
@@ -1957,13 +2023,14 @@ export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
 			return [];
 		}
 		const nowMs = Date.parse(scope.nowIso);
+		const tableId = this.tableKeys.resolve(scope.tableId);
 		return this.db
 			.query<WorkspaceClaimRow, [string, string]>(
 				`SELECT * FROM agent_workspace_claims
 				 WHERE table_id = ? AND node_id = ? AND status IN ('claimed', 'updating')
 				 ORDER BY acquired_at ASC, claim_id ASC`,
 			)
-			.all(scope.tableId, scope.nodeId)
+			.all(tableId, scope.nodeId)
 			.filter(
 				(row) =>
 					row.agent_id !== scope.actorId && !isExpired(row.expires_at, nowMs),

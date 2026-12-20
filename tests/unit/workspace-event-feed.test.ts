@@ -316,7 +316,7 @@ describe("workspace events from occupancy writes", () => {
 			["held", "batch"],
 			["released", "batch"],
 		]);
-		expect(ofType("lock")[1]?.tableId).toBe(TABLE);
+		expect(ofType("lock")[1]?.tableId).toBe(fixture.tableId);
 	});
 
 	it("reports raw writes as ok, warned, or blocked", async () => {
@@ -357,7 +357,10 @@ describe("workspace board", () => {
 		const snapshot = fixture.board.snapshot({ tableKey: fixture.tableId, limit: 2 });
 
 		expect(snapshot.table.identifier).toBe(TABLE);
-		expect(snapshot.tableKeys).toEqual([fixture.tableId, TABLE]);
+		expect(snapshot.tableKeys).toEqual([fixture.tableId]);
+		expect(
+			fixture.board.snapshot({ tableKey: TABLE, limit: 2 }).tableKeys,
+		).toEqual([fixture.tableId]);
 		expect(snapshot.columns.map((column) => column.identifier)).toEqual([
 			"owner",
 			"summary",
@@ -448,11 +451,14 @@ describe("workspace event stream", () => {
 	}
 
 	it("sends ready, then only this table's events", async () => {
-		const { response, frames } = open(`?tableId=${fixture.tableId}`);
+		const { response, frames } = open(`?tableId=${TABLE}`);
 		expect(response.headers.get("content-type")).toContain("text/event-stream");
 
 		const ready = await frames.next();
-		expect(ready).toMatchObject({ event: "ready", data: { tableKeys: [fixture.tableId, TABLE] } });
+		expect(ready).toMatchObject({
+			event: "ready",
+			data: { tableKeys: [fixture.tableId] },
+		});
 
 		fixture.bus.publish({ ...PLAN, tableId: "another-table" });
 		claim("alice", ["owner"]);
@@ -460,7 +466,9 @@ describe("workspace event stream", () => {
 		const next = await frames.next();
 		expect(next?.event).toBe("claim");
 		expect(next?.id).toBe(String(fixture.bus.lastEventId()));
-		expect(next?.data).toMatchObject({ claim: { agentId: "alice", tableId: TABLE } });
+		expect(next?.data).toMatchObject({
+			claim: { agentId: "alice", tableId: fixture.tableId },
+		});
 		await frames.cancel();
 	});
 

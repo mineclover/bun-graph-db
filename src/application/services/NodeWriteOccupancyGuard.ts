@@ -302,28 +302,19 @@ export class NodeWriteOccupancyGuard {
 		return receipt;
 	}
 
-	/**
-	 * Claims may name a table by numeric id or by identifier, so a node is
-	 * checked under both.
-	 */
 	private checkNode(
 		context: NodeWriteContext,
 		nodeId: string,
 		table: NodeTableRow,
 		properties: string[],
 	): OccupancyReport {
-		const tableKeys = new Set([String(table.table_id)]);
-		if (table.identifier) tableKeys.add(table.identifier);
-		const reports = [...tableKeys].map((tableId) =>
-			this.checker.checkOccupancy({
-				tableId,
-				nodeId,
-				actorId: context.actorId ?? undefined,
-				properties,
-				occupancy: context.occupancy,
-			}),
-		);
-		return mergeReports(reports);
+		return this.checker.checkOccupancy({
+			tableId: String(table.table_id),
+			nodeId,
+			actorId: context.actorId ?? undefined,
+			properties,
+			occupancy: context.occupancy,
+		});
 	}
 
 	private publishWrite(
