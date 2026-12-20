@@ -22,7 +22,14 @@ sources:
   - src/application/hub/PathIndexService.ts
   - src/application/hub/PathOccupancyService.ts
   - src/application/hub/SpaceMirror.ts
+  - src/application/hub/WriteReportService.ts
   - src/presentation/http/routes/HubRoutes.ts
+  - src/presentation/http/observability/MetricsRegistry.ts
+  - src/application/services/McpToolRegistry.ts
+  - src/mcp/http-server/McpRootToolHandlers.ts
+  - src/mcp/http-server/McpHttpServer.ts
+  - bin/agent-hub-hook
+  - scripts/hub-pre-commit
   - scripts/benchmark-hub-scan.ts
   - scripts/occupancy-simulator.ts
 tests:
@@ -36,6 +43,7 @@ tests:
   - tests/unit/workspace-event-feed.test.ts
   - tests/unit/agent-hub-m1.test.ts
   - tests/unit/agent-hub-m2.test.ts
+  - tests/unit/agent-hub-m3.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -147,7 +155,7 @@ pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo -
 
 ### 에이전트 허브 경로 색인 및 미러 (M1)
 
-에이전트 허브 M1은 공간(작업 트리 루트 하나)마다 표 하나를 만들어 경로 색인과 파일 시스템 미러를 유지한다. 공간 등록·조회·트리 조회·SSE 이벤트를 제공하고, M2 경로 점유가 이 색인 위에서 동작한다. 훅·보기 페이지는 이후 단계에서 이 색인과 점유 서비스를 사용한다.
+에이전트 허브 M1은 공간(작업 트리 루트 하나)마다 표 하나를 만들어 경로 색인과 파일 시스템 미러를 유지한다. 공간 등록·조회·트리 조회·SSE 이벤트를 제공하고, M2 경로 점유와 M3 강제 지점(훅·MCP·`pre-commit`)이 이 색인 위에서 동작한다.
 
 - **공간 등록과 목록**: `POST /api/hub/spaces`(`{identifier, rootPath, mode?, ignoreGlobs?}`)는 루트를 `realpath` 절대 경로로 정규화해 표·`hub_spaces` 행·경로 속성(`kind`, `size`, `mtime`, `contentHash`, `lastWriter`, `lastWriteAt`)·루트 노드(`content = ""`, `kind = "dir"`)를 하나의 트랜잭션으로 만들고 초기 스캔 요약(`scanJobId`, `scan`)을 `201`로 돌려준다. `GET /api/hub/spaces`는 등록된 공간 목록을 반환한다. `POST /api/hub/spaces`는 전역 `admin` 권한이 필요하고, 나머지 `/api/hub/*` 조회는 `space` 쿼리·본문 값을 표 범위 키로 삼아 기존 `AccessControl`의 표 범위 토큰으로 제한한다.
 - **스키마와 노드 표현**: `PathIndexService.ensureSchema()`가 `hub_spaces`와 `parentOf` 관계 타입을 멱등하게 만든다(마이그레이션 버전은 늘리지 않는다). 색인 노드는 `nodes.content`에 공간 기준 정규화 상대 경로(루트는 `""`), `nodes.title`에 마지막 이름을 저장하고, 디렉터리 포함 관계는 `parentOf` 엣지로 표현한다. 각 공간 표에는 미러 속성 6개가 있다.
@@ -174,6 +182,18 @@ node --import tsx scripts/benchmark-hub-scan.ts
 - **`absPath`와 `space` 범위**: `absPath`는 등록된 공간 중 가장 긴 루트 접두사로 공간을 찾고(`SpaceMirror.resolveSpaceForValidatedPath`), 실재 경로·심볼릭 링크 검증을 거쳐 공간 밖 경로를 `400 PATH_OUTSIDE_SPACE`로 거부한다. `space`와 `path` 조합은 `resolveValidatedTreePath`로 검증한다. 없는 공간은 `404 SPACE_NOT_FOUND`, 없는 claim은 `404 WORKSPACE_CLAIM_NOT_FOUND`, 소유하지 않은 claim은 `409 WORKSPACE_CLAIM_NOT_OWNED`다.
 - **작업 문맥 `GET /api/hub/context`**: `space`(필수), `path`(선택, 기본 루트), `handoffLimit`(선택)을 받아 대상 경로·조상 `subtree`·(`path`가 루트이거나 디렉터리·`pending`이면) 자손에 해당하는 `activeClaims`, `plannedIntents`, `activeLocks`, `recentHandoffs`를 반환한다. `recentHandoffs`는 완료·중단·만료된 claim을 `claimId`로 중복 제거해 최신순으로 정렬한다.
 - **권한과 영속화**: `/api/hub/*`는 기존 `AccessControl`의 공간(`space`) 표 범위를 그대로 따르며, `POST /api/hub/check`는 상태를 바꾸지 않는 읽기 작업으로 분류되어 `reader`도 자기 공간 범위에서 호출할 수 있다. 서버는 DI 토큰 `AGENT_WORKSPACE_CRDT_SERVICE`·`PATH_OCCUPANCY_SERVICE`로 같은 워크스페이스 서비스와 점유 서비스를 공유하고, `plan`/`claim`/`heartbeat`/`complete`/`abort`와 공간 등록 POST 성공 시 자동 영속화를 위해 `markDirty()`를 호출한다.
+
+### 에이전트 허브 강제 지점 (M3)
+
+에이전트 허브 M3는 M1 경로 색인과 M2 경로 점유 위에서 Claude Code 훅, Git `pre-commit`, MCP `hub_*` 도구가 같은 판정을 사용하도록 연결한다. 허브 밖에서 파일을 고치는 경로는 쓰기 직전 훅 판정과 사후 미러 감지(`untracked`)로 다룬다.
+
+- **쓰기 보고 `POST /api/hub/report-write`**: `{absPath | path, space?, agentId, contentHash?, source?: "hook"|"hub", hookLatencyMs?, nowIso?}`를 받아 대상 노드의 `lastWriter`·`lastWriteAt`·`contentHash`를 갱신하고 `source`가 붙은 `write` 이벤트(`outcome: "ok"`, `properties: ["*"]`)를 발행한다. 경로가 공간 밖이면 `400 PATH_OUTSIDE_SPACE`, 없는 공간은 `404 SPACE_NOT_FOUND`이며, 같은 `(공간, 경로)`의 대기 중 `untracked` 타이머를 취소하고 최근 보고를 기록한다.
+- **`untracked` 감지**: 미러가 파일 생성·수정을 감지하면 `WriteReportService`가 최근 보고와 `(space, path, contentHash)`를 대조한다(보고에 해시가 없거나 해시가 비어도 같은 경로면 일치). 일치하는 보고가 `untrackedDelayMs` 창 안에 있으면 소비하고 아무것도 내보내지 않으며, 없으면 `untrackedDelayMs`(기본 `5000ms`) 뒤에 현재 겹치는 점유자를 `{ holderId, kind, claimId, planId }[]`로 담은 `untracked` 이벤트를 발행한다. 보고가 감지 전에 도착해도, 감지 후 지연 창 안에 도착해도 `untracked`는 억제된다.
+- **Claude Code 훅 `bin/agent-hub-hook`**: `AGENT_HUB_URL`(미설정 시 모든 이벤트가 무동작 종료), `AGENT_HUB_TOKEN`(Bearer), `AGENT_HUB_NAME`(세션 id가 없을 때의 에이전트 id 대체), `AGENT_HUB_TIMEOUT_MS`(기본 `1500ms`)를 읽는다. `PreToolUse`는 `Edit`/`Write`/`MultiEdit`/`NotebookEdit`의 파일 경로로 `POST /api/hub/check`를 호출하고 `deny`면 종료 코드 `0`과 `hookSpecificOutput.permissionDecision: "deny"`·점유자 경로/공지가 담긴 이유를, `warn`이면 `permissionDecision: "allow"`와 `additionalContext` 경고를, `allow`면 빈 출력으로 허용한다. `PostToolUse`는 16 MiB 이하 파일의 SHA-256 `contentHash`와 측정한 `hookLatencyMs`를 `report-write`로 보낸다. `SessionStart`는 `AGENT_HUB_INJECT_CONTEXT=true`일 때만 공간 문맥과 최근 인계를 `additionalContext`로 주입한다(기본 꺼짐). `SessionEnd`와 `Stop`은 해당 에이전트의 모든 점유를 `abort`한다. 허브 연결 실패·시간 초과·5xx·404는 기본 허용(fail-open)이며 `stderr`에 경고를 남기고, `AGENT_HUB_FAIL_CLOSED=true`를 명시한 경우에만 `PreToolUse`가 차단 사유와 함께 거부한다.
+- **Git `pre-commit` `scripts/hub-pre-commit`**: `AGENT_HUB_URL`이 없으면 즉시 `0`으로 종료한다. 저장소 루트와 스테이징 경로(`git diff --cached --name-status --diff-filter=ACMRD -z`)를 읽어 삭제는 `op: "delete"`, 나머지는 `op: "write"`로 `POST /api/hub/check`를 호출하고, 경고와 차단 사유(경로·점유자·공지·만료 시각)를 `stderr`에 출력한다. `deny`가 하나라도 있으면 종료 코드 `1`로 커밋을 막고, `allow`/`warn` 또는 허브 연결 실패(fail-open 경고)는 `0`으로 통과시킨다. 에이전트 id는 `AGENT_HUB_ID`·`AGENT_HUB_NAME`·`git config user.name`·`"git-pre-commit"` 순으로 정한다.
+- **MCP `hub_*` 도구**: 루트 MCP 서버에 `hub_tree`, `hub_plan`, `hub_claim`, `hub_heartbeat`, `hub_complete`, `hub_abort`, `hub_check`, `hub_context`를 등록한다. 각 도구는 2020-12 `outputSchema`, `annotations`, `structuredContent`를 제공하고 `agentId`가 생략되면 인증된 MCP 주체 id를 사용한다. `space` 인자를 받는 도구는 `tableIdArgument: "space"`로 공간 표 범위에 묶이고, `hub_check`는 `space`가 있으면 표 범위, 없으면 전역 범위로 판정한다. `hub_heartbeat`/`hub_complete`/`hub_abort`는 전역 범위다.
+- **관측성**: `MetricsRegistry`가 판정 결과(`bun_graph_db_hub_check_decisions_total{decision="allow|warn|deny"}`), 훅 지연 히스토그램(`bun_graph_db_hub_hook_latency_ms_{bucket,sum,count}`), 미보고 변경 카운터(`bun_graph_db_hub_untracked_total`)를 Prometheus 텍스트와 `/metrics?format=json`의 `hub` 스냅숏(`checkDecisions`, `hookLatencyMs`, `untrackedTotal`)에 노출한다. `PathOccupancyService`는 `check` 결정마다 선택적 텔레메트리 콜백을 호출한다.
+- **권한과 수명주기**: `POST /api/hub/report-write`는 `space`가 있으면 그 공간 표 범위의 쓰기 작업으로 분류되고, `space` 없이 `absPath`만 있으면 전역 범위 쓰기 작업이다. `POST /api/hub/check`는 계속 읽기 작업이다. 성공한 `report-write`는 자동 영속화를 위해 `markDirty()`를 호출한다. `WriteReportService.close()`/`dispose()`, `SpaceMirror.close()`/`dispose()`, 컨테이너 해제는 모두 대기 중인 `untracked` 타이머를 정리한다.
 
 ---
 
