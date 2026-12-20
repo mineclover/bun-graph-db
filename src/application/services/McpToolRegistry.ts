@@ -23,7 +23,7 @@ export type McpToolAction = 'read' | 'write'
 export interface McpToolAccessContract {
   action: McpToolAction
   scope: 'global' | 'table'
-  tableIdArgument?: 'tableId' | 'tableIdentifier'
+  tableIdArgument?: 'tableId' | 'tableIdentifier' | 'space'
 }
 
 export interface ResolvedMcpToolAccess extends McpToolAccessContract {
@@ -180,9 +180,21 @@ export class McpToolRegistry {
     const access = this.tools.get(name)?.access
     if (!access) return undefined
 
-    if (!access.tableIdArgument || !isRecord(argumentsValue)) return access
+    if (!access.tableIdArgument) return access
+    if (!isRecord(argumentsValue)) {
+      if (name === 'hub_check' && access.scope === 'table') {
+        return { ...access, scope: 'global' }
+      }
+      return access
+    }
     const tableId = argumentsValue[access.tableIdArgument]
-    return typeof tableId === 'string' && tableId.trim() ? { ...access, tableId: tableId.trim() } : access
+    if (typeof tableId === 'string' && tableId.trim()) {
+      return { ...access, tableId: tableId.trim() }
+    }
+    if (name === 'hub_check' && access.scope === 'table') {
+      return { ...access, scope: 'global' }
+    }
+    return access
   }
 
   /**
@@ -3348,7 +3360,276 @@ export class McpToolRegistry {
       graphqlOperation: { operationType: 'custom', query: '' },
     })
 
+    this.registerHubTools()
+
     debugMcp('root tool registry initialized', () => ({ tools: this.getToolCount() }))
+  }
+
+  private registerHubTools(): void {
+    const hubReadAnnotations = {
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: false,
+    }
+    const hubWriteAnnotations = {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    }
+    const outputSchemaBase = 'https://json-schema.org/draft/2020-12/schema'
+
+    this.register({
+      name: 'hub_tree',
+      description:
+        'List the indexed paths under a hub space root or path with their index metadata.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'space' },
+      annotations: hubReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['space'],
+        properties: {
+          space: { type: 'string', minLength: 1, description: 'Hub space identifier or table id' },
+          path: { type: 'string', description: 'Space-relative path (defaults to the root)' },
+          depth: { type: 'integer', minimum: 0, description: 'Maximum relative depth' },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          space: { type: 'object' },
+          path: { type: 'string' },
+          depth: { type: 'number' },
+          root: { type: 'object' },
+          nodes: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_plan',
+      description: 'Announce planned path intents in a hub space and list overlapping claims.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'table', tableIdArgument: 'space' },
+      annotations: hubWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['space', 'paths'],
+        properties: {
+          space: { type: 'string', minLength: 1 },
+          paths: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          agentId: { type: 'string', minLength: 1 },
+          planId: { type: 'string', minLength: 1 },
+          notice: { type: 'string' },
+          ttlMs: { type: 'integer', minimum: 1 },
+          properties: { type: 'array', items: { type: 'string' } },
+          scope: { type: 'string', enum: ['node', 'subtree'] },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          space: { type: 'object' },
+          plans: { type: 'array', items: { type: 'object' } },
+          overlappingClaims: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_claim',
+      description: 'Claim one or more hub paths atomically for an agent.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'table', tableIdArgument: 'space' },
+      annotations: hubWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['space', 'paths'],
+        properties: {
+          space: { type: 'string', minLength: 1 },
+          paths: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          agentId: { type: 'string', minLength: 1 },
+          planId: { type: 'string', minLength: 1 },
+          scope: { type: 'string', enum: ['node', 'subtree'] },
+          properties: { type: 'array', items: { type: 'string' } },
+          ttlMs: { type: 'integer', minimum: 1 },
+          notice: { type: 'string' },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          space: { type: 'object' },
+          claims: { type: 'array', items: { type: 'object' } },
+          overlappingPlans: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_heartbeat',
+      description: 'Extend one or more active hub path claims.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: hubWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimIds'],
+        properties: {
+          agentId: { type: 'string', minLength: 1 },
+          claimIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          ttlMs: { type: 'integer', minimum: 1 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claims: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_complete',
+      description: 'Complete active hub path claims with a handoff summary.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: hubWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['claimIds', 'handoffSummary'],
+        properties: {
+          agentId: { type: 'string', minLength: 1 },
+          claimIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          handoffSummary: { type: 'string', minLength: 1 },
+          changedPaths: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claims: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_abort',
+      description: 'Abort selected hub path claims or every active claim of an agent.',
+      operationType: 'mutation',
+      access: { action: 'write', scope: 'global' },
+      annotations: hubWriteAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          agentId: { type: 'string', minLength: 1 },
+          claimIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          all: { type: 'boolean' },
+          space: { type: 'string', minLength: 1 },
+          reason: { type: 'string' },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          claims: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_check',
+      description: 'Evaluate whether a write, delete, or move conflicts with hub path occupancy.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'space' },
+      annotations: hubReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['op'],
+        properties: {
+          space: { type: 'string', minLength: 1 },
+          absPath: { type: 'string' },
+          path: { type: 'string' },
+          agentId: { type: 'string', minLength: 1 },
+          op: { type: 'string', enum: ['write', 'delete', 'move'] },
+          mode: { type: 'string', enum: ['advisory', 'enforce'] },
+          properties: { type: 'array', items: { type: 'string' } },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          space: { type: 'object' },
+          path: { type: 'string' },
+          op: { type: 'string' },
+          decision: { type: 'string' },
+          report: { type: 'object' },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
+
+    this.register({
+      name: 'hub_context',
+      description: 'Read active claims, planned intents, locks, and recent handoffs around a hub path.',
+      operationType: 'query',
+      access: { action: 'read', scope: 'table', tableIdArgument: 'space' },
+      annotations: hubReadAnnotations,
+      inputSchema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['space'],
+        properties: {
+          space: { type: 'string', minLength: 1 },
+          path: { type: 'string' },
+          handoffLimit: { type: 'integer', minimum: 0 },
+        },
+      },
+      outputSchema: {
+        $schema: outputSchemaBase,
+        type: 'object',
+        properties: {
+          space: { type: 'object' },
+          path: { type: 'string' },
+          generatedAt: { type: 'string' },
+          activeClaims: { type: 'array', items: { type: 'object' } },
+          plannedIntents: { type: 'array', items: { type: 'object' } },
+          activeLocks: { type: 'array', items: { type: 'object' } },
+          recentHandoffs: { type: 'array', items: { type: 'object' } },
+        },
+        additionalProperties: true,
+      },
+      graphqlOperation: { operationType: 'custom', query: '' },
+    })
   }
 
   private withContractMetadata(tool: McpToolDefinition): McpToolDefinition {

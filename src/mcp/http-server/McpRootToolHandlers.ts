@@ -1,4 +1,6 @@
 import { validateOpenApiProjection } from "@oa-sdk/openapi-projection-contract";
+import type { PathIndexService } from "../../application/hub/PathIndexService.js";
+import type { PathOccupancyService } from "../../application/hub/PathOccupancyService.js";
 import {
 	directMcpResponse,
 	executeMcpServiceTool,
@@ -78,6 +80,18 @@ export interface McpToolResponse {
 }
 
 export type McpCustomToolArgs = Record<string, unknown>;
+
+export interface McpHubMetrics {
+	recordHubCheckDecision?: (decision: "allow" | "warn" | "deny") => void;
+	recordHubHookLatency?: (ms: number) => void;
+	recordHubUntracked?: () => void;
+}
+
+export interface McpHubServices {
+	pathIndex: PathIndexService;
+	occupancy: PathOccupancyService;
+	metrics?: McpHubMetrics;
+}
 
 interface CreateTableToolArgs {
 	identifier?: string;
@@ -186,6 +200,7 @@ export interface McpRootToolHost {
 	readonly sequenceLedgerService?: SequenceLedgerService;
 	readonly workflowFrameworkService?: WorkflowFrameworkService;
 	readonly keyIssuanceService?: KeyIssuanceService;
+	readonly hubServices?: McpHubServices;
 	createErrorMcpResponse(
 		id: string | number | undefined | null,
 		code: number,
@@ -328,6 +343,16 @@ export async function handleRootCustomTool(
 			case "key-ledger":
 				return await handleKeyIssuanceTool(host, id, toolName, args);
 
+			case "hub_tree":
+			case "hub_plan":
+			case "hub_claim":
+			case "hub_heartbeat":
+			case "hub_complete":
+			case "hub_abort":
+			case "hub_check":
+			case "hub_context":
+				return await handleHubTool(host, id, toolName, args, audience);
+
 			default:
 				return host.createErrorMcpResponse(
 					id,
@@ -345,6 +370,135 @@ export async function handleRootCustomTool(
 			`Custom tool execution failed: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
+}
+
+type HubToolName =
+	| "hub_tree"
+	| "hub_plan"
+	| "hub_claim"
+	| "hub_heartbeat"
+	| "hub_complete"
+	| "hub_abort"
+	| "hub_check"
+	| "hub_context";
+
+function resolveHubAgentId(
+	args: McpCustomToolArgs,
+	audience?: McpToolAudience,
+): string {
+	if (typeof args.agentId === "string" && args.agentId.trim()) {
+		return args.agentId.trim();
+	}
+	const principalId = audience?.id?.trim();
+	if (principalId) return principalId;
+	return "mcp-agent";
+}
+
+async function handleHubTool(
+	host: McpRootToolHost,
+	id: string | number | undefined,
+	toolName: HubToolName,
+	args: McpCustomToolArgs,
+	audience?: McpToolAudience,
+): Promise<McpToolResponse> {
+	return executeMcpServiceTool({
+		id,
+		toolName,
+		serviceName: "AgentHub",
+		service: host.hubServices,
+		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		execute: async (hub) => {
+			const agentId = resolveHubAgentId(args, audience);
+			switch (toolName) {
+				case "hub_tree":
+					return hub.pathIndex.listTree({
+						space: args.space as string,
+						...(typeof args.path === "string" ? { path: args.path } : {}),
+						...(typeof args.depth === "number" ? { depth: args.depth } : {}),
+					});
+				case "hub_plan":
+					return hub.occupancy.plan({
+						space: args.space as string,
+						paths: args.paths as string[],
+						agentId,
+						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
+						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
+						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
+						...(Array.isArray(args.properties)
+							? { properties: args.properties as string[] }
+							: {}),
+						...(args.scope === "node" || args.scope === "subtree"
+							? { scope: args.scope }
+							: {}),
+					});
+				case "hub_claim":
+					return hub.occupancy.claim({
+						space: args.space as string,
+						paths: args.paths as string[],
+						agentId,
+						...(args.scope === "node" || args.scope === "subtree"
+							? { scope: args.scope }
+							: {}),
+						...(Array.isArray(args.properties)
+							? { properties: args.properties as string[] }
+							: {}),
+						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
+						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
+						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
+					});
+				case "hub_heartbeat":
+					return hub.occupancy.heartbeat({
+						agentId,
+						claimIds: args.claimIds as string[],
+						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
+					});
+				case "hub_complete":
+					return hub.occupancy.complete({
+						agentId,
+						claimIds: args.claimIds as string[],
+						handoffSummary: args.handoffSummary as string,
+						...(Array.isArray(args.changedPaths)
+							? { changedPaths: args.changedPaths as string[] }
+							: {}),
+					});
+				case "hub_abort":
+					return hub.occupancy.abort({
+						agentId,
+						...(Array.isArray(args.claimIds)
+							? { claimIds: args.claimIds as string[] }
+							: {}),
+						...(typeof args.all === "boolean" ? { all: args.all } : {}),
+						...(typeof args.space === "string" ? { space: args.space } : {}),
+						...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+					});
+				case "hub_check": {
+					const result = hub.occupancy.check({
+						agentId,
+						op: args.op as "write" | "delete" | "move",
+						...(typeof args.space === "string" ? { space: args.space } : {}),
+						...(typeof args.absPath === "string" ? { absPath: args.absPath } : {}),
+						...(typeof args.path === "string" ? { path: args.path } : {}),
+						...(args.mode === "advisory" || args.mode === "enforce"
+							? { mode: args.mode }
+							: {}),
+						...(Array.isArray(args.properties)
+							? { properties: args.properties as string[] }
+							: {}),
+					});
+					hub.metrics?.recordHubCheckDecision?.(result.decision);
+					return result;
+				}
+				case "hub_context":
+					return hub.occupancy.context({
+						space: args.space as string,
+						...(typeof args.path === "string" ? { path: args.path } : {}),
+						...(typeof args.handoffLimit === "number"
+							? { handoffLimit: args.handoffLimit }
+							: {}),
+					});
+			}
+		},
+	});
 }
 
 async function handleHealthCheckTool(

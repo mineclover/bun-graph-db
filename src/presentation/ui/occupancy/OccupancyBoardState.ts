@@ -363,6 +363,7 @@ export class OccupancyBoardState {
 				break;
 			}
 			case "path":
+			case "untracked":
 				break;
 			case "resync":
 				result.resync = true;
@@ -641,6 +642,8 @@ function activityOf(event: WorkspaceEvent): { nodeId: string; agentId: string | 
 		case "write":
 			return { nodeId: event.nodeId, agentId: event.actorId };
 		case "path":
+			return null;
+		case "untracked":
 			return null;
 		case "resync":
 			return null;

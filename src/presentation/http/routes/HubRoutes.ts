@@ -21,10 +21,15 @@ import {
 	type RegisterAndScanSpaceResult,
 } from "@/application/hub/PathIndexService.js";
 import {
+	type HubCheckDecision,
 	type HubCheckInput,
 	type PathOccupancyService,
 	PathClaimConflictError,
 } from "@/application/hub/PathOccupancyService.js";
+import type {
+	HubWriteReportSource,
+	WriteReportService,
+} from "@/application/hub/WriteReportService.js";
 import {
 	WorkspaceClaimConflictError,
 	WorkspaceClaimNotFoundError,
@@ -60,6 +65,13 @@ export interface HubRouteDependencies {
 	mirror: HubMirrorPort;
 	events: WorkspaceEventBus;
 	occupancy?: PathOccupancyService;
+	writeReports?: WriteReportService;
+	metrics?: HubRouteMetrics;
+}
+
+export interface HubRouteMetrics {
+	recordHubCheckDecision(decision: HubCheckDecision): void;
+	recordHubHookLatency(ms: number): void;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -256,6 +268,15 @@ function optionalNowIso(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
 }
 
+function parseHubHookLatency(value: unknown, field: string): number {
+	if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+		throw new HubValidationError(
+			`${field} must be a non-negative finite number`,
+		);
+	}
+	return value;
+}
+
 export async function handleHubRoute(
 	request: Request,
 	url: URL,
@@ -286,6 +307,7 @@ export async function handleHubRoute(
 	const isHubAbort = pathname === "/api/hub/abort";
 	const isHubCheck = pathname === "/api/hub/check";
 	const isHubContext = pathname === "/api/hub/context";
+	const isHubReportWrite = pathname === "/api/hub/report-write";
 	const isM2Route =
 		isHubPlan ||
 		isHubClaim ||
@@ -293,7 +315,8 @@ export async function handleHubRoute(
 		isHubComplete ||
 		isHubAbort ||
 		isHubCheck ||
-		isHubContext;
+		isHubContext ||
+		isHubReportWrite;
 	if (
 		!isHubSpaces &&
 		!isHubTree &&
@@ -307,6 +330,8 @@ export async function handleHubRoute(
 	let mirror: HubMirrorPort;
 	let events: WorkspaceEventBus;
 	let occupancy: PathOccupancyService | undefined;
+	let writeReports: WriteReportService | undefined;
+	let metrics: HubRouteMetrics | undefined;
 	if (
 		typeof pathIndexOrDeps === "object" &&
 		pathIndexOrDeps !== null &&
@@ -317,6 +342,8 @@ export async function handleHubRoute(
 		mirror = pathIndexOrDeps.mirror;
 		events = pathIndexOrDeps.events;
 		occupancy = pathIndexOrDeps.occupancy;
+		writeReports = pathIndexOrDeps.writeReports;
+		metrics = pathIndexOrDeps.metrics;
 	} else {
 		pathIndex = pathIndexOrDeps as PathIndexService;
 		if (!maybeMirror) throw new Error("Hub route requires a mirror port");
@@ -391,6 +418,131 @@ export async function handleHubRoute(
 				]);
 			}
 			return streamWorkspaceEvents(request, events, null);
+		}
+
+		if (isHubReportWrite) {
+			if (method !== "POST") return methodNotAllowed();
+			if (!writeReports) {
+				return jsonResponse(
+					{
+						success: false,
+						error: "Write report service is not configured",
+						code: "NOT_IMPLEMENTED",
+					},
+					501,
+				);
+			}
+			const body = await parseJsonObject(request);
+			if (!body) {
+				return validationError("Request body must be a valid JSON object.");
+			}
+			const rawSpace = body.space;
+			if (rawSpace !== undefined && typeof rawSpace !== "string") {
+				throw new HubValidationError("space must be a string");
+			}
+			const rawAbsPath = body.absPath;
+			if (rawAbsPath !== undefined && typeof rawAbsPath !== "string") {
+				throw new HubValidationError("absPath must be a string");
+			}
+			const rawPath = body.path;
+			if (rawPath !== undefined && typeof rawPath !== "string") {
+				throw new HubValidationError("path must be a string");
+			}
+			if (
+				body.contentHash !== undefined &&
+				typeof body.contentHash !== "string"
+			) {
+				throw new HubValidationError("contentHash must be a string");
+			}
+			const spaceKey =
+				typeof rawSpace === "string" ? rawSpace.trim() : undefined;
+			if (rawSpace !== undefined && !spaceKey) {
+				throw new HubValidationError("space must be a non-empty string");
+			}
+
+			let hookLatencyMs: number | undefined;
+			if (body.hookLatencyMs !== undefined) {
+				hookLatencyMs = parseHubHookLatency(
+					body.hookLatencyMs,
+					"hookLatencyMs",
+				);
+			} else {
+				const headerLatency = request.headers.get("X-Hub-Hook-Latency-Ms");
+				if (headerLatency !== null && headerLatency.trim() !== "") {
+					hookLatencyMs = parseHubHookLatency(
+						Number(headerLatency),
+						"X-Hub-Hook-Latency-Ms",
+					);
+				}
+			}
+
+			let resolvedSpace: HubSpaceRecord | undefined;
+			let resolvedPath: string | undefined;
+			let passAbsPath: string | undefined;
+			if (typeof rawAbsPath === "string" && rawAbsPath.length > 0) {
+				const absPath = rawAbsPath;
+				if (spaceKey) {
+					const space = pathIndex.requireSpace(spaceKey);
+					resolvedSpace = space;
+					if (isAbsolutePathString(absPath)) {
+						const relative = pathIndex.resolveRelativePath(space, absPath);
+						if (relative === null) {
+							throw new PathOutsideSpaceError(
+								`Path '${absPath}' is outside space root '${space.rootPath}'`,
+							);
+						}
+						await mirror.resolveValidatedTreePath(space, relative);
+						resolvedPath = normalizeRelativePath(relative);
+					} else {
+						await mirror.resolveValidatedTreePath(space, absPath);
+						resolvedPath = normalizeRelativePath(absPath);
+					}
+				} else if (
+					mirror.resolveSpaceForValidatedPath &&
+					isAbsolutePathString(absPath)
+				) {
+					const validated = await mirror.resolveSpaceForValidatedPath(absPath);
+					if (validated) {
+						resolvedSpace = validated.space;
+						resolvedPath = validated.path;
+					} else {
+						passAbsPath = absPath;
+					}
+				} else {
+					passAbsPath = absPath;
+				}
+			} else if (typeof rawPath === "string" && rawPath.length > 0) {
+				if (!spaceKey) {
+					throw new HubValidationError(
+						"space is required when path is provided",
+					);
+				}
+				const space = pathIndex.requireSpace(spaceKey);
+				await mirror.resolveValidatedTreePath(space, rawPath);
+				resolvedSpace = space;
+				resolvedPath = normalizeRelativePath(rawPath);
+			} else if (typeof rawAbsPath === "string") {
+				passAbsPath = rawAbsPath;
+			}
+
+			const data = writeReports.reportWrite({
+				agentId: body.agentId as string,
+				...(resolvedSpace ? { space: resolvedSpace } : {}),
+				...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
+				...(passAbsPath !== undefined ? { absPath: passAbsPath } : {}),
+				...(body.contentHash !== undefined
+					? { contentHash: body.contentHash as string }
+					: {}),
+				...(body.source !== undefined
+					? { source: body.source as HubWriteReportSource }
+					: {}),
+				...(hookLatencyMs !== undefined ? { hookLatencyMs } : {}),
+				nowIso: optionalNowIso(body.nowIso),
+			});
+			if (hookLatencyMs !== undefined) {
+				metrics?.recordHubHookLatency(hookLatencyMs);
+			}
+			return jsonResponse({ success: true, data });
 		}
 
 		if (!occupancy) {
@@ -579,6 +731,7 @@ export async function handleHubRoute(
 				...(passAbsPath !== undefined ? { absPath: passAbsPath } : {}),
 			};
 			const data = occupancy.check(checkInput);
+			metrics?.recordHubCheckDecision(data.decision);
 			return jsonResponse({ success: true, data });
 		}
 

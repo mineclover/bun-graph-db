@@ -26,6 +26,7 @@ export const CommonTokens = {
   PATH_INDEX_SERVICE: Symbol.for('PathIndexService'),
   SPACE_MIRROR_SERVICE: Symbol.for('SpaceMirrorService'),
   PATH_OCCUPANCY_SERVICE: Symbol.for('PathOccupancyService'),
+  WRITE_REPORT_SERVICE: Symbol.for('WriteReportService'),
 
   // Domain services
   EMBEDDING_PROVIDER: Symbol.for('EmbeddingProvider'),

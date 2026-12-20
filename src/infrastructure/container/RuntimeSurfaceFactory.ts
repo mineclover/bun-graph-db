@@ -33,6 +33,10 @@ import type { IQueryTemplateRepository } from '@/domain/repositories/IQueryTempl
 import type { IRelationTypeRepository } from '@/domain/repositories/IRelationTypeRepository.js'
 import type { ITableRepository } from '@/domain/repositories/ITableRepository.js'
 import { McpHttpServer } from '@/mcp/http-server/McpHttpServer.js'
+import type {
+  McpHubMetrics,
+  McpHubServices,
+} from '@/mcp/http-server/McpRootToolHandlers.js'
 import type { FetchLike } from '@/models/GraphQLOperation.js'
 import type { HttpExecutionHooks } from '@/presentation/http/aspects/HttpExecutionPipeline.js'
 import { AttributeApiController } from '@/presentation/http/controllers/AttributeApiController.js'
@@ -52,6 +56,9 @@ export interface GraphDbRuntimeSurfaceOptions {
   internalBridgeToken?: string
   embeddingProvider?: IEmbeddingProvider
   httpHooks?: HttpExecutionHooks
+  hubServices?: McpHubServices
+  hub?: McpHubServices
+  metrics?: McpHubMetrics
 }
 
 export interface GraphDbRuntimeSurface {
@@ -266,6 +273,11 @@ export async function createGraphDbRuntimeSurface(
     hooks: options.httpHooks,
   })
 
+  const hubServices = options.hubServices ?? options.hub
+  const resolvedHubServices =
+    hubServices && options.metrics
+      ? { ...hubServices, metrics: options.metrics }
+      : hubServices
   const mcpServer = new McpHttpServer(
     options.graphqlEndpointUrl,
     options.restApiBaseUrl,
@@ -276,6 +288,7 @@ export async function createGraphDbRuntimeSurface(
     sequenceLedgerService,
     workflowFrameworkService,
     keyIssuanceService,
+    resolvedHubServices,
   )
   await mcpServer.initialize()
 

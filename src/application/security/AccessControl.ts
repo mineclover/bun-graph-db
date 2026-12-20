@@ -1393,6 +1393,8 @@ function classifyApiAccess(
 	const safeMethod =
 		isRestReadOnlyOperation(method, pathname) ||
 		(upper === "POST" && pathname === "/api/hub/check");
+	const isHubWriteReport =
+		upper === "POST" && pathname === "/api/hub/report-write";
 	const requestedTableIds = uniqueStrings([...tableIds]);
 	const requestedNodeIds = uniqueStrings([...nodeIds]);
 	const requestedRelationIds = uniqueStrings([...relationIds]);
@@ -1401,7 +1403,11 @@ function classifyApiAccess(
 		requestedNodeIds.length > 0 ||
 		requestedRelationIds.length > 0;
 	return {
-		action: safeMethod ? "read" : hasScope ? "write" : "admin",
+		action: safeMethod
+			? "read"
+			: isHubWriteReport || hasScope
+				? "write"
+				: "admin",
 		tableIds: requestedTableIds,
 		nodeIds: requestedNodeIds,
 		relationIds: requestedRelationIds,

@@ -12,6 +12,7 @@ import { createYoga } from "graphql-yoga";
 import type { PathIndexService } from "@/application/hub/PathIndexService.js";
 import type { PathOccupancyService } from "@/application/hub/PathOccupancyService.js";
 import type { SpaceMirror } from "@/application/hub/SpaceMirror.js";
+import type { WriteReportService } from "@/application/hub/WriteReportService.js";
 import type { ILogger } from "@/application/ports/ILogger.js";
 import {
 	AccessControl,
@@ -86,6 +87,7 @@ const HUB_MUTATING_POST_PATHS = new Set([
 	"/api/hub/heartbeat",
 	"/api/hub/complete",
 	"/api/hub/abort",
+	"/api/hub/report-write",
 ]);
 
 async function inspectMutatingMcpToolCall(
@@ -308,12 +310,31 @@ export async function startStandaloneServer(
 		return await requestHandler(internalRequest);
 	};
 
+	const pathIndexService = await container.resolve<PathIndexService>(
+		CommonTokens.PATH_INDEX_SERVICE,
+	);
+	const pathOccupancyService = await container.resolve<PathOccupancyService>(
+		CommonTokens.PATH_OCCUPANCY_SERVICE,
+	);
+	const writeReportService = await container.resolve<WriteReportService>(
+		CommonTokens.WRITE_REPORT_SERVICE,
+	);
+	writeReportService.setMetrics({
+		onUntracked: () => metrics.recordHubUntracked(),
+	});
+	pathIndexService.ensureSchema();
+
 	const surface = await createGraphDbRuntimeSurface(container, {
 		graphqlEndpointUrl: `http://localhost:${graphqlConfig.port}/graphql`,
 		restApiBaseUrl: `http://localhost:${graphqlConfig.port}/api`,
 		port: graphqlConfig.port,
 		inProcessFetch,
 		internalBridgeToken,
+		hubServices: {
+			pathIndex: pathIndexService,
+			occupancy: pathOccupancyService,
+		},
+		metrics,
 		httpHooks: {
 			onMutationSuccess: () => {
 				autoPersistence.markDirty();
@@ -344,16 +365,9 @@ export async function startStandaloneServer(
 		rowConcurrencyService,
 		() => workspaceEvents.lastEventId(),
 	);
-	const pathIndexService = await container.resolve<PathIndexService>(
-		CommonTokens.PATH_INDEX_SERVICE,
-	);
-	const pathOccupancyService = await container.resolve<PathOccupancyService>(
-		CommonTokens.PATH_OCCUPANCY_SERVICE,
-	);
 	const spaceMirror = await container.resolve<SpaceMirror>(
 		CommonTokens.SPACE_MIRROR_SERVICE,
 	);
-	pathIndexService.ensureSchema();
 	for (const space of pathIndexService.listSpaces()) {
 		try {
 			spaceMirror.startWatching(space.identifier);
@@ -701,6 +715,8 @@ export async function startStandaloneServer(
 				mirror: spaceMirror,
 				events: workspaceEvents,
 				occupancy: pathOccupancyService,
+				writeReports: writeReportService,
+				metrics,
 			});
 			if (hubResponse) {
 				if (

@@ -30,6 +30,7 @@ import {
 import { API_ENDPOINT_MAPPING } from "../../presentation/http/routes/ApiEndpointMapping.js";
 import {
 	handleRootCustomTool,
+	type McpHubServices,
 	type McpRootToolHost,
 } from "./McpRootToolHandlers.js";
 import {
@@ -97,6 +98,19 @@ interface RootToolsListCacheEntry {
 	modernResultJson: string;
 }
 
+function resolveHubServices(
+	value: McpHubServices | { hubServices?: McpHubServices } | undefined,
+): McpHubServices | undefined {
+	if (!value || typeof value !== "object") return undefined;
+	if ("pathIndex" in value && "occupancy" in value) {
+		return value as McpHubServices;
+	}
+	if ("hubServices" in value) {
+		return value.hubServices;
+	}
+	return undefined;
+}
+
 export class McpHttpServer {
 	private toolRegistry: McpToolRegistry;
 	private graphqlExecutor: GraphQLOperationExecutor;
@@ -112,6 +126,7 @@ export class McpHttpServer {
 	private readonly debugHotpathEnabled =
 		process.env.BUN_GRAPH_DB_MCP_DEBUG === "1" ||
 		process.env.BUN_GRAPH_DB_MCP_DEBUG === "true";
+	private readonly hubServices: McpHubServices | undefined;
 
 	// Server capabilities according to MCP spec
 	private capabilities = {
@@ -143,6 +158,7 @@ export class McpHttpServer {
 		private readonly sequenceLedgerService?: SequenceLedgerService,
 		private readonly workflowFrameworkService?: WorkflowFrameworkService,
 		private readonly keyIssuanceService?: KeyIssuanceService,
+		hubServices?: McpHubServices | { hubServices?: McpHubServices },
 	) {
 		this.toolRegistry = new McpToolRegistry();
 		this.graphqlExecutor = new GraphQLOperationExecutor(
@@ -156,6 +172,7 @@ export class McpHttpServer {
 			fetchImpl,
 		);
 		this.ajv = new Ajv();
+		this.hubServices = resolveHubServices(hubServices);
 	}
 
 	async initialize(): Promise<void> {
@@ -1080,6 +1097,7 @@ export class McpHttpServer {
 			sequenceLedgerService: this.sequenceLedgerService,
 			workflowFrameworkService: this.workflowFrameworkService,
 			keyIssuanceService: this.keyIssuanceService,
+			hubServices: this.hubServices,
 			createErrorMcpResponse: (errId, code, message, data) =>
 				this.createErrorMcpResponse(errId, code, message, data),
 			debugHotpath: (...debugArgs) => this.debugHotpath(...debugArgs),

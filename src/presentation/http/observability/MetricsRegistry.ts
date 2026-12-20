@@ -15,6 +15,20 @@ export interface HttpMetricTelemetry {
 	isMutation?: boolean;
 }
 
+export type HubCheckDecision = "allow" | "warn" | "deny";
+
+export interface HubDurationHistogram {
+	count: number;
+	sum: number;
+	buckets: Record<string, number>;
+}
+
+export interface HubMetricsJsonSnapshot {
+	checkDecisions: Record<HubCheckDecision, number>;
+	hookLatencyMs: HubDurationHistogram;
+	untrackedTotal: number;
+}
+
 export interface MetricsJsonSnapshot {
 	uptimeSeconds: number;
 	httpRequestsTotal: number;
@@ -28,6 +42,7 @@ export interface MetricsJsonSnapshot {
 		sum: number;
 		buckets: Record<string, number>;
 	};
+	hub: HubMetricsJsonSnapshot;
 	activeTokens?: number;
 }
 
@@ -68,6 +83,17 @@ export class MetricsRegistry {
 	private readonly durationBuckets = new Map<number, number>(
 		DURATION_BUCKETS.map((le) => [le, 0]),
 	);
+	private readonly hubCheckDecisions: Record<HubCheckDecision, number> = {
+		allow: 0,
+		warn: 0,
+		deny: 0,
+	};
+	private hubHookLatencyCount = 0;
+	private hubHookLatencySum = 0;
+	private readonly hubHookLatencyBuckets = new Map<number, number>(
+		DURATION_BUCKETS.map((le) => [le, 0]),
+	);
+	private hubUntrackedTotal = 0;
 
 	recordHttpRequest(telemetry: HttpMetricTelemetry): void {
 		this.httpRequestsTotal += 1;
@@ -109,12 +135,42 @@ export class MetricsRegistry {
 		this.authDecisions.set(key, (this.authDecisions.get(key) ?? 0) + 1);
 	}
 
+	recordHubCheckDecision(decision: HubCheckDecision): void {
+		if (decision === "allow" || decision === "warn" || decision === "deny") {
+			this.hubCheckDecisions[decision] += 1;
+		}
+	}
+
+	recordHubHookLatency(ms: number): void {
+		if (!Number.isFinite(ms) || ms < 0) return;
+		this.hubHookLatencyCount += 1;
+		this.hubHookLatencySum += ms;
+		for (const bound of DURATION_BUCKETS) {
+			if (ms <= bound) {
+				this.hubHookLatencyBuckets.set(
+					bound,
+					(this.hubHookLatencyBuckets.get(bound) ?? 0) + 1,
+				);
+			}
+		}
+	}
+
+	recordHubUntracked(): void {
+		this.hubUntrackedTotal += 1;
+	}
+
 	toJsonSnapshot(extraGauges?: { activeTokens?: number }): MetricsJsonSnapshot {
 		const buckets: Record<string, number> = {};
 		for (const bound of DURATION_BUCKETS) {
 			buckets[String(bound)] = this.durationBuckets.get(bound) ?? 0;
 		}
 		buckets["+Inf"] = this.durationCount;
+		const hookLatencyBuckets: Record<string, number> = {};
+		for (const bound of DURATION_BUCKETS) {
+			hookLatencyBuckets[String(bound)] =
+				this.hubHookLatencyBuckets.get(bound) ?? 0;
+		}
+		hookLatencyBuckets["+Inf"] = this.hubHookLatencyCount;
 
 		return {
 			uptimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
@@ -128,6 +184,15 @@ export class MetricsRegistry {
 				count: this.durationCount,
 				sum: this.durationSum,
 				buckets,
+			},
+			hub: {
+				checkDecisions: { ...this.hubCheckDecisions },
+				hookLatencyMs: {
+					count: this.hubHookLatencyCount,
+					sum: this.hubHookLatencySum,
+					buckets: hookLatencyBuckets,
+				},
+				untrackedTotal: this.hubUntrackedTotal,
 			},
 			activeTokens: extraGauges?.activeTokens,
 		};
@@ -200,6 +265,51 @@ export class MetricsRegistry {
 				"# HELP bun_graph_db_active_access_tokens Number of registered AccessControl tokens",
 				"# TYPE bun_graph_db_active_access_tokens gauge",
 				`bun_graph_db_active_access_tokens ${snap.activeTokens}`,
+			);
+		}
+
+		const decisionTotal =
+			snap.hub.checkDecisions.allow +
+			snap.hub.checkDecisions.warn +
+			snap.hub.checkDecisions.deny;
+		if (decisionTotal > 0) {
+			lines.push(
+				"# HELP bun_graph_db_hub_check_decisions_total Hub check decisions partitioned by decision",
+				"# TYPE bun_graph_db_hub_check_decisions_total counter",
+			);
+			for (const decision of ["allow", "warn", "deny"] as const) {
+				lines.push(
+					`bun_graph_db_hub_check_decisions_total{decision="${decision}"} ${snap.hub.checkDecisions[decision]}`,
+				);
+			}
+		}
+
+		if (snap.hub.hookLatencyMs.count > 0) {
+			lines.push(
+				"# HELP bun_graph_db_hub_hook_latency_ms Hub hook latency histogram in milliseconds",
+				"# TYPE bun_graph_db_hub_hook_latency_ms histogram",
+			);
+			for (const bound of DURATION_BUCKETS) {
+				lines.push(
+					`bun_graph_db_hub_hook_latency_ms_bucket{le="${bound}"} ${snap.hub.hookLatencyMs.buckets[String(bound)] ?? 0}`,
+				);
+			}
+			lines.push(
+				`bun_graph_db_hub_hook_latency_ms_bucket{le="+Inf"} ${snap.hub.hookLatencyMs.count}`,
+			);
+			lines.push(
+				`bun_graph_db_hub_hook_latency_ms_sum ${snap.hub.hookLatencyMs.sum}`,
+			);
+			lines.push(
+				`bun_graph_db_hub_hook_latency_ms_count ${snap.hub.hookLatencyMs.count}`,
+			);
+		}
+
+		if (snap.hub.untrackedTotal > 0) {
+			lines.push(
+				"# HELP bun_graph_db_hub_untracked_total Mirror changes without a matching write report",
+				"# TYPE bun_graph_db_hub_untracked_total counter",
+				`bun_graph_db_hub_untracked_total ${snap.hub.untrackedTotal}`,
 			);
 		}
 

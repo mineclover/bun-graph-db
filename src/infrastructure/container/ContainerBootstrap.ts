@@ -1,6 +1,7 @@
 import { getDatabasePath } from '@/config/database.js'
 import { SpaceMirror } from '@/application/hub/SpaceMirror.js'
 import type { PathIndexService } from '@/application/hub/PathIndexService.js'
+import type { WriteReportService } from '@/application/hub/WriteReportService.js'
 import { AsyncLocalNodeWriteContext } from '@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js'
 import { DIContainer } from './DIContainer.js'
 import {
@@ -117,8 +118,11 @@ function registerHubServices(container: DIContainer): void {
     CommonTokens.SPACE_MIRROR_SERVICE,
     async (c) => {
       const pathIndex = (await c.resolve(CommonTokens.PATH_INDEX_SERVICE)) as PathIndexService
-      return new SpaceMirror(pathIndex)
+      const writeReports = (await c.resolve(
+        CommonTokens.WRITE_REPORT_SERVICE,
+      )) as WriteReportService
+      return new SpaceMirror(pathIndex, { writeReports })
     },
-    [CommonTokens.PATH_INDEX_SERVICE],
+    [CommonTokens.PATH_INDEX_SERVICE, CommonTokens.WRITE_REPORT_SERVICE],
   )
 }

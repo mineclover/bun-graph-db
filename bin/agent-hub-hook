@@ -1,0 +1,470 @@
+#!/usr/bin/env node
+import { createHash } from "node:crypto";
+import { readFileSync, realpathSync, statSync, writeSync } from "node:fs";
+import { resolve as resolvePath, sep } from "node:path";
+
+const SUPPORTED_TOOL_NAMES = new Set([
+	"Edit",
+	"Write",
+	"MultiEdit",
+	"NotebookEdit",
+]);
+const MAX_HASH_BYTES = 16 * 1024 * 1024;
+const DEFAULT_TIMEOUT_MS = 1500;
+
+function writeOut(text) {
+	writeSync(1, text);
+}
+
+function writeErr(text) {
+	writeSync(2, text);
+}
+
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function readStdin() {
+	if (process.stdin.isTTY) return "";
+	try {
+		return readFileSync(0, "utf8");
+	} catch {
+		return "";
+	}
+}
+
+function parsePayload() {
+	const raw = readStdin();
+	if (!raw.trim()) return {};
+	try {
+		const parsed = JSON.parse(raw);
+		return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+			? parsed
+			: {};
+	} catch {
+		return {};
+	}
+}
+
+function readCliEvent(argv) {
+	for (let index = 0; index < argv.length; index += 1) {
+		const arg = argv[index];
+		if (arg === "--event") return argv[index + 1];
+		if (typeof arg === "string" && arg.startsWith("--event=")) {
+			return arg.slice("--event=".length);
+		}
+	}
+	return undefined;
+}
+
+function readConfig() {
+	const rawUrl = process.env.AGENT_HUB_URL?.trim() ?? "";
+	const rawTimeout = Number(process.env.AGENT_HUB_TIMEOUT_MS);
+	return {
+		baseUrl: rawUrl ? rawUrl.replace(/\/+$/, "") : "",
+		token: process.env.AGENT_HUB_TOKEN?.trim() ?? "",
+		name: process.env.AGENT_HUB_NAME?.trim() ?? "",
+		timeoutMs:
+			Number.isFinite(rawTimeout) && rawTimeout > 0
+				? rawTimeout
+				: DEFAULT_TIMEOUT_MS,
+		failClosed: process.env.AGENT_HUB_FAIL_CLOSED === "true",
+	};
+}
+
+function resolveAgentId(payload, config) {
+	const sessionId =
+		typeof payload.session_id === "string" ? payload.session_id.trim() : "";
+	return sessionId || config.name || "unknown-agent";
+}
+
+function extractToolPath(toolInput) {
+	if (!toolInput || typeof toolInput !== "object") return undefined;
+	const candidates = [
+		toolInput.file_path,
+		toolInput.notebook_path,
+		toolInput.path,
+	];
+	if (Array.isArray(toolInput.edits)) {
+		for (const edit of toolInput.edits) {
+			if (edit && typeof edit === "object") {
+				candidates.push(edit.file_path, edit.notebook_path, edit.path);
+			}
+		}
+	}
+	for (const value of candidates) {
+		if (typeof value === "string" && value.trim()) return value.trim();
+	}
+	return undefined;
+}
+
+function resolveToolAbsPath(rawPath, payload) {
+	const cwd =
+		typeof payload.cwd === "string" && payload.cwd.trim()
+			? payload.cwd
+			: process.cwd();
+	return resolvePath(cwd, rawPath);
+}
+
+async function hubRequest(config, method, pathname, body) {
+	const headers = { Accept: "application/json" };
+	if (config.token) headers.Authorization = `Bearer ${config.token}`;
+	if (body !== undefined) headers["Content-Type"] = "application/json";
+	const response = await fetch(`${config.baseUrl}${pathname}`, {
+		method,
+		headers,
+		...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+		signal: AbortSignal.timeout(config.timeoutMs),
+	});
+	let payload = null;
+	try {
+		payload = await response.json();
+	} catch {
+		payload = null;
+	}
+	return { response, payload };
+}
+
+function describeHttpError(response, payload, fallback) {
+	const code =
+		payload &&
+		typeof payload === "object" &&
+		typeof payload.code === "string"
+			? payload.code
+			: undefined;
+	const error =
+		payload &&
+		typeof payload === "object" &&
+		typeof payload.error === "string"
+			? payload.error
+			: undefined;
+	return `${fallback}: HTTP ${response.status}${code ? ` ${code}` : ""}${error ? ` (${error})` : ""}`;
+}
+
+function formatViolations(result, absPath) {
+	const report =
+		result && typeof result === "object" && result.report
+			? result.report
+			: {};
+	const violations = Array.isArray(report.violations)
+		? report.violations
+		: [];
+	const targetPath =
+		result && typeof result.path === "string" ? result.path : absPath;
+	if (violations.length === 0) return `path '${targetPath}'`;
+	return violations
+		.map((violation) => {
+			const parts = [];
+			if (violation.holderId) parts.push(`holder '${violation.holderId}'`);
+			if (violation.kind) parts.push(violation.kind);
+			if (violation.path) parts.push(`at '${violation.path}'`);
+			if (violation.holderClaimId) parts.push(`claim ${violation.holderClaimId}`);
+			if (violation.notice) parts.push(`notice: ${violation.notice}`);
+			if (violation.expiresAt) parts.push(`expiresAt: ${violation.expiresAt}`);
+			return parts.join(", ");
+		})
+		.join("; ");
+}
+
+function emitPermissionDecision({
+	permissionDecision,
+	permissionDecisionReason,
+	additionalContext,
+}) {
+	const hookSpecificOutput = { hookEventName: "PreToolUse", permissionDecision };
+	if (permissionDecisionReason !== undefined) {
+		hookSpecificOutput.permissionDecisionReason = permissionDecisionReason;
+	}
+	if (additionalContext !== undefined) {
+		hookSpecificOutput.additionalContext = additionalContext;
+	}
+	writeOut(`${JSON.stringify({ hookSpecificOutput })}\n`);
+}
+
+function handlePreToolUseFailure(config, absPath, message) {
+	if (config.failClosed) {
+		emitPermissionDecision({
+			permissionDecision: "deny",
+			permissionDecisionReason: `Agent Hub unavailable (fail-closed) for '${absPath}': ${message}`,
+		});
+		return;
+	}
+	writeErr(
+		`agent-hub-hook: Agent Hub unavailable (fail-open), allowing write to '${absPath}': ${message}\n`,
+	);
+}
+
+async function handlePreToolUse(payload, config) {
+	if (!SUPPORTED_TOOL_NAMES.has(payload.tool_name)) return;
+	const rawPath = extractToolPath(payload.tool_input);
+	if (!rawPath) return;
+	const absPath = resolveToolAbsPath(rawPath, payload);
+	const agentId = resolveAgentId(payload, config);
+	let response;
+	let body;
+	try {
+		const result = await hubRequest(config, "POST", "/api/hub/check", {
+			absPath,
+			agentId,
+			op: "write",
+		});
+		response = result.response;
+		body = result.payload;
+	} catch (error) {
+		handlePreToolUseFailure(config, absPath, errorMessage(error));
+		return;
+	}
+	if (!response.ok || !body || typeof body !== "object") {
+		const detail = response.ok
+			? "Invalid Agent Hub check response"
+			: describeHttpError(response, body, "Agent Hub check failed");
+		handlePreToolUseFailure(config, absPath, detail);
+		return;
+	}
+	const result =
+		body.data && typeof body.data === "object" ? body.data : body;
+	const decision = result.decision;
+	const description = formatViolations(result, absPath);
+	const targetPath =
+		typeof result.path === "string" ? result.path : absPath;
+	if (decision === "deny") {
+		emitPermissionDecision({
+			permissionDecision: "deny",
+			permissionDecisionReason: `Agent Hub denied write to '${targetPath}': ${description}. Resolve the claim or coordinate a handoff before editing.`,
+		});
+		return;
+	}
+	if (decision === "warn") {
+		emitPermissionDecision({
+			permissionDecision: "allow",
+			additionalContext: `Agent Hub warning for '${targetPath}' (advisory mode): ${description}. Proceed carefully or coordinate with the holder.`,
+		});
+	}
+}
+
+function hashFileIfEligible(absPath) {
+	try {
+		const stat = statSync(absPath);
+		if (!stat.isFile() || stat.size > MAX_HASH_BYTES) return undefined;
+		return createHash("sha256").update(readFileSync(absPath)).digest("hex");
+	} catch {
+		return undefined;
+	}
+}
+
+async function handlePostToolUse(payload, config) {
+	if (!SUPPORTED_TOOL_NAMES.has(payload.tool_name)) return;
+	const rawPath = extractToolPath(payload.tool_input);
+	if (!rawPath) return;
+	const absPath = resolveToolAbsPath(rawPath, payload);
+	const agentId = resolveAgentId(payload, config);
+	const startedAt = Date.now();
+	const contentHash = hashFileIfEligible(absPath);
+	const hookLatencyMs = Math.max(0, Date.now() - startedAt);
+	const requestBody = {
+		absPath,
+		agentId,
+		source: "hook",
+		hookLatencyMs,
+		...(contentHash !== undefined ? { contentHash } : {}),
+	};
+	try {
+		const { response, payload: body } = await hubRequest(
+			config,
+			"POST",
+			"/api/hub/report-write",
+			requestBody,
+		);
+		if (!response.ok) {
+			writeErr(
+				`agent-hub-hook: Agent Hub report-write failed (fail-open) for '${absPath}': ${describeHttpError(response, body, "report-write failed")}\n`,
+			);
+		}
+	} catch (error) {
+		writeErr(
+			`agent-hub-hook: Agent Hub unavailable (fail-open), skipping report-write for '${absPath}': ${errorMessage(error)}\n`,
+		);
+	}
+}
+
+function canonicalPath(path) {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolvePath(path);
+	}
+}
+
+function isInsideRoot(root, target) {
+	if (target === root) return true;
+	const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+	return target.startsWith(prefix);
+}
+
+async function handleSessionStart(payload, config) {
+	if (process.env.AGENT_HUB_INJECT_CONTEXT !== "true") return;
+	const cwdRaw =
+		typeof payload.cwd === "string" && payload.cwd.trim()
+			? resolvePath(payload.cwd)
+			: process.cwd();
+	const cwdCanonical = canonicalPath(cwdRaw);
+	try {
+		const { response, payload: body } = await hubRequest(
+			config,
+			"GET",
+			"/api/hub/spaces",
+		);
+		if (!response.ok || !body || typeof body !== "object") return;
+		const spaces = Array.isArray(body.data) ? body.data : [];
+		const matching = spaces
+			.filter(
+				(space) =>
+					space &&
+					typeof space === "object" &&
+					typeof space.identifier === "string" &&
+					typeof space.rootPath === "string",
+			)
+			.map((space) => ({
+				...space,
+				canonicalRoot: canonicalPath(space.rootPath),
+			}))
+			.filter(
+				(space) =>
+					isInsideRoot(space.canonicalRoot, cwdCanonical) ||
+					isInsideRoot(space.rootPath, cwdRaw),
+			)
+			.sort((a, b) => b.canonicalRoot.length - a.canonicalRoot.length);
+		const sections = [];
+		for (const space of matching.slice(0, 5)) {
+			const relativePath =
+				cwdCanonical === space.canonicalRoot
+					? ""
+					: cwdCanonical.startsWith(`${space.canonicalRoot}${sep}`)
+						? cwdCanonical
+								.slice(space.canonicalRoot.length + 1)
+								.split(sep)
+								.join("/")
+						: "";
+			const query = new URLSearchParams({
+				space: String(space.identifier),
+				path: relativePath,
+				handoffLimit: "5",
+			});
+			const contextResult = await hubRequest(
+				config,
+				"GET",
+				`/api/hub/context?${query.toString()}`,
+			);
+			if (!contextResult.response.ok) continue;
+			const contextPayload = contextResult.payload;
+			if (!contextPayload || typeof contextPayload !== "object") continue;
+			const data =
+				contextPayload.data && typeof contextPayload.data === "object"
+					? contextPayload.data
+					: contextPayload;
+			const lines = [];
+			const activeClaims = Array.isArray(data.activeClaims)
+				? data.activeClaims
+				: [];
+			const recentHandoffs = Array.isArray(data.recentHandoffs)
+				? data.recentHandoffs
+				: [];
+			for (const claim of activeClaims.slice(0, 5)) {
+				const claimPath =
+					claim.metadata && typeof claim.metadata.path === "string"
+						? claim.metadata.path
+						: "?";
+				lines.push(
+					`- active claim by ${String(claim.agentId ?? "unknown")} on ${claimPath}${claim.notice ? `: ${claim.notice}` : ""}`,
+				);
+			}
+			for (const handoff of recentHandoffs.slice(0, 5)) {
+				if (!handoff.handoffSummary) continue;
+				const handoffPath =
+					handoff.metadata && typeof handoff.metadata.path === "string"
+						? handoff.metadata.path
+						: "?";
+				lines.push(
+					`- handoff by ${String(handoff.agentId ?? "unknown")} on ${handoffPath}: ${handoff.handoffSummary}`,
+				);
+			}
+			if (lines.length > 0) {
+				sections.push(
+					`Agent Hub space '${space.identifier}':\n${lines.join("\n")}`,
+				);
+			}
+		}
+		if (sections.length > 0) {
+			writeOut(
+				`${JSON.stringify({
+					hookSpecificOutput: {
+						hookEventName: "SessionStart",
+						additionalContext: sections.join("\n"),
+					},
+				})}\n`,
+			);
+		}
+	} catch (error) {
+		writeErr(
+			`agent-hub-hook: Agent Hub context unavailable (fail-open): ${errorMessage(error)}\n`,
+		);
+	}
+}
+
+async function handleSessionEnd(payload, config) {
+	const agentId = resolveAgentId(payload, config);
+	try {
+		const { response, payload: body } = await hubRequest(
+			config,
+			"POST",
+			"/api/hub/abort",
+			{ agentId, all: true, reason: "Session ended" },
+		);
+		if (!response.ok) {
+			writeErr(
+				`agent-hub-hook: Agent Hub abort failed (fail-open) for '${agentId}': ${describeHttpError(response, body, "abort failed")}\n`,
+			);
+		}
+	} catch (error) {
+		writeErr(
+			`agent-hub-hook: Agent Hub unavailable (fail-open), skipping abort for '${agentId}': ${errorMessage(error)}\n`,
+		);
+	}
+}
+
+async function main() {
+	const config = readConfig();
+	if (!config.baseUrl) return;
+	const payload = parsePayload();
+	const eventName =
+		(typeof payload.hook_event_name === "string" &&
+			payload.hook_event_name.trim()) ||
+		(typeof payload.hookEventName === "string" &&
+			payload.hookEventName.trim()) ||
+		readCliEvent(process.argv.slice(2)) ||
+		"";
+	switch (eventName) {
+		case "PreToolUse":
+			await handlePreToolUse(payload, config);
+			break;
+		case "PostToolUse":
+			await handlePostToolUse(payload, config);
+			break;
+		case "SessionStart":
+			await handleSessionStart(payload, config);
+			break;
+		case "SessionEnd":
+		case "Stop":
+			await handleSessionEnd(payload, config);
+			break;
+		default:
+			break;
+	}
+}
+
+try {
+	await main();
+} catch (error) {
+	writeErr(`agent-hub-hook: ${errorMessage(error)}\n`);
+}
+process.exit(0);

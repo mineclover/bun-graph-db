@@ -5,6 +5,7 @@ import {
 } from '@/application/services/AgentWorkspaceCrdtService.js'
 import { PathIndexService } from '@/application/hub/PathIndexService.js'
 import { PathOccupancyService } from '@/application/hub/PathOccupancyService.js'
+import { WriteReportService } from '@/application/hub/WriteReportService.js'
 import {
   type NodeWriteContextSource,
   NodeWriteOccupancyGuard,
@@ -267,6 +268,23 @@ function registerOccupancyServices(container: DIContainer): void {
       CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
       CommonTokens.ROW_CONCURRENCY_SERVICE,
       CommonTokens.PATH_INDEX_SERVICE,
+      CommonTokens.WORKSPACE_EVENT_BUS,
+    ],
+  )
+
+  container.registerSingleton(
+    CommonTokens.WRITE_REPORT_SERVICE,
+    async (c) => {
+      const pathIndex = (await c.resolve(CommonTokens.PATH_INDEX_SERVICE)) as PathIndexService
+      const occupancy = (await c.resolve(
+        CommonTokens.PATH_OCCUPANCY_SERVICE,
+      )) as PathOccupancyService
+      const events = (await c.resolve(CommonTokens.WORKSPACE_EVENT_BUS)) as WorkspaceEventBus
+      return new WriteReportService(pathIndex, occupancy, events)
+    },
+    [
+      CommonTokens.PATH_INDEX_SERVICE,
+      CommonTokens.PATH_OCCUPANCY_SERVICE,
       CommonTokens.WORKSPACE_EVENT_BUS,
     ],
   )

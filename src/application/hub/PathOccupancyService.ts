@@ -214,6 +214,12 @@ export interface HubContextResult {
 export interface PathOccupancyServiceOptions {
 	/** Event sink used to make multi-step mutations atomic. Defaults to the concurrency sink. */
 	events?: WorkspaceEventSink;
+	/** Optional observability callbacks for `check` decisions. */
+	telemetry?: PathOccupancyTelemetry;
+}
+
+export interface PathOccupancyTelemetry {
+	onCheckDecision?: (decision: HubCheckDecision) => void;
 }
 
 interface OccupancyEntry {
@@ -440,6 +446,7 @@ export class PathOccupancyService {
 	private readonly concurrency: RowConcurrencyService;
 	private readonly pathIndex: PathIndexService;
 	private readonly events: WorkspaceEventSink;
+	private telemetry: PathOccupancyTelemetry | undefined;
 
 	constructor(
 		db: ISqliteDatabase,
@@ -457,11 +464,25 @@ export class PathOccupancyService {
 				? (options as WorkspaceEventSink)
 				: (options as PathOccupancyServiceOptions).events;
 		this.events = providedEvents ?? concurrency.getEventSink();
+		this.telemetry =
+			typeof (options as WorkspaceEventSink).atomically === "function"
+				? undefined
+				: (options as PathOccupancyServiceOptions).telemetry;
 		// Establish the shared schema up front so `check` and `context` calls
 		// remain strictly read-only even on a fresh database.
 		this.pathIndex.ensureSchema();
 		this.concurrency.ensureSchema();
 		this.workspace.ensureSchema();
+	}
+
+	/** Installs or replaces optional telemetry callbacks (for example metrics). */
+	setTelemetry(telemetry: PathOccupancyTelemetry | undefined): void {
+		this.telemetry = telemetry;
+	}
+
+	/** Event sink shared with the workspace layer (read-only accessor). */
+	getEventSink(): WorkspaceEventSink {
+		return this.events;
 	}
 
 	private resolveSpace(space: HubSpaceRecord | string | undefined): HubSpaceRecord {
@@ -1234,6 +1255,7 @@ export class PathOccupancyService {
 				: effectiveMode === "advisory"
 					? "warn"
 					: "deny";
+		this.telemetry?.onCheckDecision?.(decision);
 		const report = buildOccupancyReport({
 			mode: effectiveMode,
 			dryRun: true,

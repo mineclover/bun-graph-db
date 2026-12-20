@@ -38,12 +38,15 @@ import type {
 	RegisterAndScanSpaceResult,
 	RegisterHubSpaceInput,
 } from "./PathIndexService.js";
+import type { WriteReportService } from "./WriteReportService.js";
 
 export interface SpaceMirrorOptions {
 	/** Quiet period after the last fs.watch event before reconciling. */
 	debounceMs?: number;
 	/** Files larger than this are indexed without a SHA-256 content hash. */
 	maxHashBytes?: number;
+	/** Receives watcher-detected file writes for untracked correlation. */
+	writeReports?: Pick<WriteReportService, "onWatcherWrite" | "close">;
 }
 
 interface DiskEntry {
@@ -406,6 +409,9 @@ export class SpaceMirror {
 	private readonly pathIndex: PathIndexService;
 	private readonly debounceMs: number;
 	private readonly maxHashBytes: number;
+	private readonly writeReports:
+		| Pick<WriteReportService, "onWatcherWrite" | "close">
+		| undefined;
 	private readonly watchers = new Map<string, WatchedSpace>();
 
 	constructor(pathIndex: PathIndexService, options: SpaceMirrorOptions = {}) {
@@ -428,6 +434,7 @@ export class SpaceMirror {
 		}
 		this.debounceMs = debounceMs;
 		this.maxHashBytes = maxHashBytes;
+		this.writeReports = options.writeReports;
 	}
 
 	static resolveCanonicalRoot(rootPath: string): string {
@@ -595,7 +602,35 @@ export class SpaceMirror {
 			markWatcherEdits: emitEvents,
 		});
 		if (changes.length === 0) return;
-		this.pathIndex.applyMirrorChanges(space.tableId, changes, {
+		this.applyWatcherChanges(space, changes, emitEvents);
+	}
+
+	private applyWatcherChanges(
+		space: HubSpaceRecord,
+		changes: MirrorChange[],
+		emitEvents: boolean,
+	): void {
+		const writeReports = this.writeReports;
+		const prepared =
+			emitEvents && writeReports
+				? changes.map((change) => {
+						if (
+							change.kind !== "file" ||
+							(change.op !== "created" && change.op !== "modified")
+						) {
+							return change;
+						}
+						const matched = writeReports.onWatcherWrite(
+							space,
+							change.path,
+							change.contentHash ?? "",
+						);
+						if (!matched) return change;
+						const { lastWriter: _ignoredLastWriter, ...reported } = change;
+						return reported;
+					})
+				: changes;
+		this.pathIndex.applyMirrorChanges(space.tableId, prepared, {
 			emitEvents,
 		});
 	}
@@ -863,7 +898,7 @@ export class SpaceMirror {
 			...modifiedSorted,
 		];
 		if (changes.length === 0) return;
-		this.pathIndex.applyMirrorChanges(space.tableId, changes, { emitEvents });
+		this.applyWatcherChanges(space, changes, emitEvents);
 	}
 
 	private diffSnapshot(
@@ -1102,6 +1137,7 @@ export class SpaceMirror {
 		for (const identifier of [...this.watchers.keys()]) {
 			this.stopWatching(identifier);
 		}
+		this.writeReports?.close();
 	}
 
 	dispose(): void {

@@ -104,6 +104,27 @@ export interface WorkspacePathEvent {
 	kind: "dir" | "file" | "pending";
 }
 
+/** Current occupancy holder reported with an untracked mirror change. */
+export interface WorkspaceUntrackedHolder {
+	holderId: string;
+	kind: OccupancyViolationKind;
+	claimId: string | null;
+	planId: string | null;
+}
+
+/**
+ * The mirror observed a file write that no hook or hub write report matched
+ * within the grace window. `holders` lists the live occupancies overlapping
+ * that path at detection time.
+ */
+export interface WorkspaceUntrackedEvent {
+	type: "untracked";
+	tableId: string;
+	tableIdentifier: string | null;
+	path: string;
+	holders: WorkspaceUntrackedHolder[];
+}
+
 /** State changed in bulk (a merged CRDT snapshot); subscribers reload. */
 export interface WorkspaceResyncEvent {
 	type: "resync";
@@ -117,6 +138,7 @@ export type WorkspaceEventPayload =
 	| WorkspaceChangeEvent
 	| WorkspaceWriteEvent
 	| WorkspacePathEvent
+	| WorkspaceUntrackedEvent
 	| WorkspaceResyncEvent;
 
 export type WorkspaceEvent = WorkspaceEventPayload & {
@@ -237,6 +259,7 @@ export function workspaceEventTableKeys(event: WorkspaceEventPayload): string[] 
 				? [event.tableId]
 				: [event.tableId, event.tableIdentifier];
 		case "path":
+		case "untracked":
 			return event.tableIdentifier === null
 				? [event.tableId]
 				: [event.tableId, event.tableIdentifier];

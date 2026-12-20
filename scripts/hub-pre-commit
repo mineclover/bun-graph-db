@@ -1,0 +1,168 @@
+#!/usr/bin/env node
+import { spawnSync } from "node:child_process";
+import { writeSync } from "node:fs";
+import { resolve as resolvePath } from "node:path";
+
+const DEFAULT_TIMEOUT_MS = 1500;
+
+function writeErr(text) {
+	writeSync(2, text);
+}
+
+function errorMessage(error) {
+	return error instanceof Error ? error.message : String(error);
+}
+
+function runGit(args, cwd) {
+	const result = spawnSync("git", args, {
+		cwd,
+		encoding: "utf8",
+		maxBuffer: 16 * 1024 * 1024,
+	});
+	if (result.status !== 0) return null;
+	return result.stdout;
+}
+
+function parseStagedEntries(output) {
+	const parts = output.split("\0");
+	const entries = [];
+	for (let index = 0; index + 1 < parts.length; ) {
+		const status = parts[index] ?? "";
+		const path = parts[index + 1] ?? "";
+		index += 2;
+		if (!status || !path) continue;
+		entries.push({ status: status.slice(0, 1), path });
+	}
+	return entries;
+}
+
+function describeHttpError(response, payload, fallback) {
+	const code =
+		payload &&
+		typeof payload === "object" &&
+		typeof payload.code === "string"
+			? payload.code
+			: undefined;
+	const error =
+		payload &&
+		typeof payload === "object" &&
+		typeof payload.error === "string"
+			? payload.error
+			: undefined;
+	return `${fallback}: HTTP ${response.status}${code ? ` ${code}` : ""}${error ? ` (${error})` : ""}`;
+}
+
+function formatConflict(label, entryPath, violation) {
+	const parts = [`hub-pre-commit: ${label} '${entryPath}'`];
+	if (violation.holderId) parts.push(`held by '${violation.holderId}'`);
+	if (violation.path) parts.push(`at '${violation.path}'`);
+	if (violation.notice) parts.push(`notice: ${violation.notice}`);
+	if (violation.expiresAt) parts.push(`expiresAt: ${violation.expiresAt}`);
+	return `${parts.join(" · ")}\n`;
+}
+
+async function main() {
+	const rawUrl = process.env.AGENT_HUB_URL?.trim() ?? "";
+	if (!rawUrl) return 0;
+	const baseUrl = rawUrl.replace(/\/+$/, "");
+	const token = process.env.AGENT_HUB_TOKEN?.trim() ?? "";
+	const rawTimeout = Number(process.env.AGENT_HUB_TIMEOUT_MS);
+	const timeoutMs =
+		Number.isFinite(rawTimeout) && rawTimeout > 0
+			? rawTimeout
+			: DEFAULT_TIMEOUT_MS;
+	const cwd = process.cwd();
+	const repoRoot = runGit(["rev-parse", "--show-toplevel"], cwd)?.trim();
+	if (!repoRoot) return 0;
+	const agentId =
+		process.env.AGENT_HUB_ID?.trim() ||
+		process.env.AGENT_HUB_NAME?.trim() ||
+		runGit(["config", "user.name"], cwd)?.trim() ||
+		"git-pre-commit";
+	const stagedOutput = runGit(
+		["diff", "--cached", "--name-status", "--diff-filter=ACMRD", "-z"],
+		repoRoot,
+	);
+	if (!stagedOutput) return 0;
+	const entries = parseStagedEntries(stagedOutput);
+	if (entries.length === 0) return 0;
+
+	let denied = false;
+	for (const entry of entries) {
+		const absPath = resolvePath(repoRoot, entry.path);
+		const op = entry.status === "D" ? "delete" : "write";
+		let response;
+		let payload = null;
+		try {
+			response = await fetch(`${baseUrl}/api/hub/check`, {
+				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+					...(token ? { Authorization: `Bearer ${token}` } : {}),
+				},
+				body: JSON.stringify({ absPath, agentId, op }),
+				signal: AbortSignal.timeout(timeoutMs),
+			});
+			try {
+				payload = await response.json();
+			} catch {
+				payload = null;
+			}
+		} catch (error) {
+			writeErr(
+				`hub-pre-commit: Agent Hub unavailable (fail-open) for '${entry.path}': ${errorMessage(error)}\n`,
+			);
+			continue;
+		}
+		if (!response.ok || !payload || typeof payload !== "object") {
+			const detail = response.ok
+				? "Invalid Agent Hub check response"
+				: describeHttpError(response, payload, "Agent Hub check failed");
+			writeErr(
+				`hub-pre-commit: Agent Hub unavailable (fail-open) for '${entry.path}': ${detail}\n`,
+			);
+			continue;
+		}
+		const result =
+			payload.data && typeof payload.data === "object"
+				? payload.data
+				: payload;
+		const decision = result.decision;
+		const report =
+			result.report && typeof result.report === "object"
+				? result.report
+				: {};
+		const violations = Array.isArray(report.violations)
+			? report.violations
+			: [];
+		if (decision === "warn" || decision === "deny") {
+			const label = decision === "deny" ? "DENY" : "WARN";
+			if (violations.length === 0) {
+				writeErr(formatConflict(label, entry.path, {}));
+			} else {
+				for (const violation of violations) {
+					writeErr(formatConflict(label, entry.path, violation));
+				}
+			}
+			if (decision === "deny") denied = true;
+		}
+	}
+	if (denied) {
+		writeErr(
+			"hub-pre-commit: commit blocked by Agent Hub path occupancy.\n",
+		);
+		return 1;
+	}
+	return 0;
+}
+
+main().then(
+	(code) => {
+		process.exit(code);
+	},
+	(error) => {
+		writeErr(`hub-pre-commit: ${errorMessage(error)}\n`);
+		process.exit(0);
+	},
+);
