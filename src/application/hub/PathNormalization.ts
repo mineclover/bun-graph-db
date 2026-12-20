@@ -45,6 +45,36 @@ function isAbsoluteUnified(unified: string): boolean {
 }
 
 /**
+ * Rejects leading/trailing whitespace when trimming it would reveal an
+ * absolute path or an escape past the space root. Literal relative names keep
+ * their outer spaces so indexed files remain addressable.
+ */
+function assertNoWhitespaceWrappedEscape(raw: string): void {
+	const trimmed = raw.trim();
+	if (trimmed === raw || trimmed.length === 0) return;
+	const trimmedUnified = trimmed.replace(/\\/g, "/");
+	if (isAbsoluteUnified(trimmedUnified)) {
+		throw new PathOutsideSpaceError(
+			`Path must be relative to the space: '${raw}'`,
+		);
+	}
+	let depth = 0;
+	for (const part of trimmedUnified.split("/")) {
+		if (part === "" || part === ".") continue;
+		if (part === "..") {
+			if (depth === 0) {
+				throw new PathOutsideSpaceError(
+					`Path escapes the space root: '${raw}'`,
+				);
+			}
+			depth -= 1;
+			continue;
+		}
+		depth += 1;
+	}
+}
+
+/**
  * Normalizes a space-relative path. Backslashes become `/`, repeated and
  * trailing separators collapse, `.` and `..` are resolved, and escapes past
  * the space root are rejected.
@@ -52,6 +82,7 @@ function isAbsoluteUnified(unified: string): boolean {
 export function normalizeRelativePath(raw: string): string {
 	const value = requireString(raw, "path");
 	assertNoNullBytes(value, "path");
+	assertNoWhitespaceWrappedEscape(value);
 	const unified = value.replace(/\\/g, "/");
 	if (isAbsoluteUnified(unified)) {
 		throw new PathOutsideSpaceError(`Path must be relative to the space: '${raw}'`);

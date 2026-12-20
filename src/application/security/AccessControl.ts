@@ -1396,11 +1396,12 @@ function classifyApiAccess(
 		if (relationId) relationIds.add(relationId);
 	}
 
+	const isHubHookTelemetry =
+		upper === "POST" && pathname === "/api/hub/hook-telemetry";
 	const safeMethod =
 		isRestReadOnlyOperation(method, pathname) ||
 		(upper === "POST" &&
-			(pathname === "/api/hub/check" ||
-				pathname === "/api/hub/hook-telemetry"));
+			(pathname === "/api/hub/check" || isHubHookTelemetry));
 	const isHubWriteReport =
 		upper === "POST" && pathname === "/api/hub/report-write";
 	const requestedTableIds = uniqueStrings([...tableIds]);
@@ -1419,7 +1420,7 @@ function classifyApiAccess(
 		tableIds: requestedTableIds,
 		nodeIds: requestedNodeIds,
 		relationIds: requestedRelationIds,
-		requiresGlobalScope: !hasScope,
+		requiresGlobalScope: isHubHookTelemetry ? false : !hasScope,
 	};
 }
 
