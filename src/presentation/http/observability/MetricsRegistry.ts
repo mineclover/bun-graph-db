@@ -17,6 +17,57 @@ export interface HttpMetricTelemetry {
 
 export type HubCheckDecision = "allow" | "warn" | "deny";
 
+export type HubCheckBreakdownOp = "write" | "delete" | "move";
+export type HubCheckBreakdownMode = "advisory" | "enforce";
+export type HubCheckBreakdownReason =
+	| "NONE"
+	| "OCCUPANCY_CONFLICT"
+	| "LEASE_REQUIRED";
+export type HubCheckBreakdownSurface = "rest" | "mcp" | "service";
+
+export interface HubCheckBreakdownLabels {
+	op?: HubCheckBreakdownOp;
+	mode?: HubCheckBreakdownMode;
+	reason?: HubCheckBreakdownReason;
+	surface?: HubCheckBreakdownSurface;
+}
+
+export interface HubCheckBreakdownEntry {
+	decision: HubCheckDecision;
+	op: HubCheckBreakdownOp;
+	mode: HubCheckBreakdownMode;
+	reason: HubCheckBreakdownReason;
+	surface: HubCheckBreakdownSurface;
+	count: number;
+}
+
+export type HubHookLatencyStage =
+	| "hashMs"
+	| "httpRttMs"
+	| "clientTotalMs"
+	| "hash"
+	| "http_rtt"
+	| "client_total";
+
+export interface HubHookLatencySplit {
+	hashMs?: number;
+	httpRttMs?: number;
+	clientTotalMs?: number;
+}
+
+export type HubHookFailureMode = "fail_open" | "fail_closed";
+export type HubWatchReconcileMode = "incremental" | "full";
+export type HubWatchSkippedReason = "ignored" | "symlink" | "error";
+export type HubScanPathKind = "file" | "dir" | "skipped";
+export type SseDropReason = "slow_consumer" | "abort";
+
+export interface HubScanMetricsInput {
+	durationMs: number;
+	files: number;
+	dirs: number;
+	skipped: number;
+}
+
 export interface HubDurationHistogram {
 	count: number;
 	sum: number;
@@ -27,6 +78,37 @@ export interface HubMetricsJsonSnapshot {
 	checkDecisions: Record<HubCheckDecision, number>;
 	hookLatencyMs: HubDurationHistogram;
 	untrackedTotal: number;
+	checkBreakdowns: HubCheckBreakdownEntry[];
+	hookSplitLatencyMs: {
+		hashMs: HubDurationHistogram;
+		httpRttMs: HubDurationHistogram;
+		clientTotalMs: HubDurationHistogram;
+	};
+	hookFailures: Record<string, number>;
+	scanDurationMs: HubDurationHistogram;
+	scanPathsTotal: Record<string, number>;
+	watchReconcileDurationMs: {
+		incremental: HubDurationHistogram;
+		full: HubDurationHistogram;
+	};
+	watchPendingPaths: number;
+	watchSkippedTotal: Record<string, number>;
+	anchorReconcileTotal: Record<string, number>;
+	mcpToolCallsTotal: Record<string, number>;
+	mcpToolDurationMs: Record<string, HubDurationHistogram>;
+	activeSpaces?: number;
+	activeClaims?: number;
+	activePlans?: number;
+	activeLocks?: number;
+	watchedSpaces?: number;
+	osWatchers?: number;
+	reusedWatchers?: number;
+}
+
+export interface SseMetricsJsonSnapshot {
+	activeClients: number;
+	droppedClientsTotal: Record<string, number>;
+	eventsSentTotal: Record<string, number>;
 }
 
 export interface MetricsJsonSnapshot {
@@ -43,10 +125,141 @@ export interface MetricsJsonSnapshot {
 		buckets: Record<string, number>;
 	};
 	hub: HubMetricsJsonSnapshot;
+	sse: SseMetricsJsonSnapshot;
 	activeTokens?: number;
 }
 
+export interface MetricsExtraGauges {
+	activeTokens?: number;
+	hubActiveSpaces?: number;
+	hubActiveClaims?: number;
+	hubActivePlans?: number;
+	hubActiveLocks?: number;
+	hubWatchedSpaces?: number;
+	hubOsWatchers?: number;
+	hubReusedWatchers?: number;
+}
+
 const DURATION_BUCKETS = [5, 10, 25, 50, 100, 250, 500, 1000, 5000] as const;
+
+interface MutableHistogram {
+	count: number;
+	sum: number;
+	buckets: Map<number, number>;
+}
+
+function createHistogram(): MutableHistogram {
+	return {
+		count: 0,
+		sum: 0,
+		buckets: new Map(DURATION_BUCKETS.map((bound) => [bound, 0])),
+	};
+}
+
+function observeHistogram(histogram: MutableHistogram, ms: number): void {
+	if (!Number.isFinite(ms) || ms < 0) return;
+	histogram.count += 1;
+	histogram.sum += ms;
+	for (const bound of DURATION_BUCKETS) {
+		if (ms <= bound) {
+			histogram.buckets.set(
+				bound,
+				(histogram.buckets.get(bound) ?? 0) + 1,
+			);
+		}
+	}
+}
+
+function histogramToJson(histogram: MutableHistogram): HubDurationHistogram {
+	const buckets: Record<string, number> = {};
+	for (const bound of DURATION_BUCKETS) {
+		buckets[String(bound)] = histogram.buckets.get(bound) ?? 0;
+	}
+	buckets["+Inf"] = histogram.count;
+	return {
+		count: histogram.count,
+		sum: histogram.sum,
+		buckets,
+	};
+}
+
+function normalizeHubCheckLabels(
+	details: HubCheckBreakdownLabels | undefined,
+): Required<HubCheckBreakdownLabels> {
+	const op = details?.op;
+	const mode = details?.mode;
+	const reason = details?.reason;
+	const surface = details?.surface;
+	return {
+		op: op === "write" || op === "delete" || op === "move" ? op : "write",
+		mode: mode === "advisory" || mode === "enforce" ? mode : "advisory",
+		reason:
+			reason === "OCCUPANCY_CONFLICT" || reason === "LEASE_REQUIRED"
+				? reason
+				: "NONE",
+		surface:
+			surface === "rest" || surface === "mcp" || surface === "service"
+				? surface
+				: "service",
+	};
+}
+
+function normalizeStage(
+	stage: HubHookLatencyStage,
+): "hashMs" | "httpRttMs" | "clientTotalMs" {
+	if (stage === "hash" || stage === "hashMs") return "hashMs";
+	if (stage === "http_rtt" || stage === "httpRttMs") return "httpRttMs";
+	return "clientTotalMs";
+}
+
+function escapePrometheusLabel(value: string): string {
+	return value
+		.replace(/\\/g, "\\\\")
+		.replace(/"/g, '\\"')
+		.replace(/\n/g, "\\n");
+}
+
+function renderPrometheusLabels(
+	labels: Record<string, string | number> | undefined,
+): string {
+	if (!labels) return "";
+	const entries = Object.entries(labels);
+	if (entries.length === 0) return "";
+	return `{${entries
+		.map(
+			([key, value]) =>
+				`${key}="${escapePrometheusLabel(String(value))}"`,
+		)
+		.join(",")}}`;
+}
+
+function pushHistogram(
+	lines: string[],
+	name: string,
+	help: string,
+	histogram: MutableHistogram,
+	labels: Record<string, string | number> = {},
+	includeHeader = true,
+): void {
+	if (includeHeader) {
+		lines.push(`# HELP ${name} ${help}`);
+		lines.push(`# TYPE ${name} histogram`);
+	}
+	for (const bound of DURATION_BUCKETS) {
+		lines.push(
+			`${name}_bucket${renderPrometheusLabels({ ...labels, le: String(bound) })} ${histogram.buckets.get(bound) ?? 0}`,
+		);
+	}
+	lines.push(
+		`${name}_bucket${renderPrometheusLabels({ ...labels, le: "+Inf" })} ${histogram.count}`,
+	);
+	lines.push(
+		`${name}_sum${renderPrometheusLabels(labels)} ${histogram.sum}`,
+	);
+	lines.push(
+		`${name}_count${renderPrometheusLabels(labels)} ${histogram.count}`,
+	);
+}
 
 export function classifyHttpSurface(pathname: string): HttpSurfaceKind {
 	if (pathname === "/health" || pathname === "/api/health") return "health";
@@ -89,12 +302,50 @@ export class MetricsRegistry {
 		warn: 0,
 		deny: 0,
 	};
-	private hubHookLatencyCount = 0;
-	private hubHookLatencySum = 0;
-	private readonly hubHookLatencyBuckets = new Map<number, number>(
-		DURATION_BUCKETS.map((le) => [le, 0]),
-	);
+	private readonly hubCheckBreakdowns = new Map<
+		string,
+		HubCheckBreakdownEntry
+	>();
+	private readonly hubHookLatency = createHistogram();
+	private readonly hubHookStageLatencies: Record<
+		"hashMs" | "httpRttMs" | "clientTotalMs",
+		MutableHistogram
+	> = {
+		hashMs: createHistogram(),
+		httpRttMs: createHistogram(),
+		clientTotalMs: createHistogram(),
+	};
+	private readonly hubHookFailures = new Map<string, number>();
 	private hubUntrackedTotal = 0;
+	private readonly hubScanDurationMs = createHistogram();
+	private readonly hubScanPathsTotal = new Map<string, number>([
+		["file", 0],
+		["dir", 0],
+		["skipped", 0],
+	]);
+	private readonly hubWatchReconcileDurationMs = {
+		incremental: createHistogram(),
+		full: createHistogram(),
+	};
+	private hubWatchPendingPaths = 0;
+	private readonly hubWatchSkippedTotal = new Map<string, number>([
+		["ignored", 0],
+		["symlink", 0],
+		["error", 0],
+	]);
+	private readonly hubAnchorReconcileTotal = new Map<string, number>([
+		["kept", 0],
+		["renamed", 0],
+		["missing", 0],
+	]);
+	private readonly hubMcpToolCallsTotal = new Map<string, number>();
+	private readonly hubMcpToolDurationMs = new Map<string, MutableHistogram>();
+	private sseActiveClients = 0;
+	private readonly sseDroppedClientsTotal = new Map<string, number>([
+		["slow_consumer", 0],
+		["abort", 0],
+	]);
+	private readonly sseEventsSentTotal = new Map<string, number>();
 
 	recordHttpRequest(telemetry: HttpMetricTelemetry): void {
 		this.httpRequestsTotal += 1;
@@ -136,42 +387,253 @@ export class MetricsRegistry {
 		this.authDecisions.set(key, (this.authDecisions.get(key) ?? 0) + 1);
 	}
 
-	recordHubCheckDecision(decision: HubCheckDecision): void {
-		if (decision === "allow" || decision === "warn" || decision === "deny") {
-			this.hubCheckDecisions[decision] += 1;
+	recordHubCheckDecision(
+		decision: HubCheckDecision,
+		details?: HubCheckBreakdownLabels,
+	): void {
+		if (decision !== "allow" && decision !== "warn" && decision !== "deny") {
+			return;
+		}
+		this.hubCheckDecisions[decision] += 1;
+		const labels = normalizeHubCheckLabels(details);
+		const key = [
+			decision,
+			labels.op,
+			labels.mode,
+			labels.reason,
+			labels.surface,
+		].join("\u0000");
+		const existing = this.hubCheckBreakdowns.get(key);
+		if (existing) {
+			existing.count += 1;
+		} else {
+			this.hubCheckBreakdowns.set(key, {
+				decision,
+				...labels,
+				count: 1,
+			});
 		}
 	}
 
 	recordHubHookLatency(ms: number): void {
-		if (!Number.isFinite(ms) || ms < 0) return;
-		this.hubHookLatencyCount += 1;
-		this.hubHookLatencySum += ms;
-		for (const bound of DURATION_BUCKETS) {
-			if (ms <= bound) {
-				this.hubHookLatencyBuckets.set(
-					bound,
-					(this.hubHookLatencyBuckets.get(bound) ?? 0) + 1,
-				);
-			}
+		observeHistogram(this.hubHookLatency, ms);
+	}
+
+	recordHubHookStageLatency(
+		stage: HubHookLatencyStage,
+		ms: number,
+	): void {
+		const normalized = normalizeStage(stage);
+		observeHistogram(this.hubHookStageLatencies[normalized], ms);
+	}
+
+	recordHubHookSplitLatency(split: HubHookLatencySplit): void {
+		if (!split || typeof split !== "object") return;
+		if (split.hashMs !== undefined) {
+			this.recordHubHookStageLatency("hashMs", split.hashMs);
 		}
+		if (split.httpRttMs !== undefined) {
+			this.recordHubHookStageLatency("httpRttMs", split.httpRttMs);
+		}
+		if (split.clientTotalMs !== undefined) {
+			this.recordHubHookStageLatency("clientTotalMs", split.clientTotalMs);
+		}
+	}
+
+	recordHubHookFailure(
+		mode: string | { mode?: string; reason?: string },
+		reason = "unknown",
+	): void {
+		const rawMode =
+			typeof mode === "string" ? mode : (mode?.mode ?? "fail_open");
+		const rawReason =
+			typeof mode === "string" ? reason : (mode?.reason ?? reason);
+		const normalizedMode: HubHookFailureMode =
+			rawMode === "fail_closed" || rawMode === "closed"
+				? "fail_closed"
+				: "fail_open";
+		const normalizedReason =
+			typeof rawReason === "string" && rawReason.trim().length > 0
+				? rawReason.trim()
+				: "unknown";
+		const key = `${normalizedMode}:${normalizedReason}`;
+		this.hubHookFailures.set(key, (this.hubHookFailures.get(key) ?? 0) + 1);
 	}
 
 	recordHubUntracked(): void {
 		this.hubUntrackedTotal += 1;
 	}
 
-	toJsonSnapshot(extraGauges?: { activeTokens?: number }): MetricsJsonSnapshot {
+	recordHubScan(event: HubScanMetricsInput): void {
+		if (!event || typeof event !== "object") return;
+		this.recordHubScanDuration(event.durationMs);
+		this.recordHubScanPaths("file", event.files);
+		this.recordHubScanPaths("dir", event.dirs);
+		this.recordHubScanPaths("skipped", event.skipped);
+	}
+
+	recordHubScanDuration(ms: number): void {
+		observeHistogram(this.hubScanDurationMs, ms);
+	}
+
+	recordHubScanPaths(kind: HubScanPathKind | string, count = 1): void {
+		if (!Number.isFinite(count) || count <= 0) return;
+		this.hubScanPathsTotal.set(
+			kind,
+			(this.hubScanPathsTotal.get(kind) ?? 0) + count,
+		);
+	}
+
+	recordHubWatchReconcile(
+		modeOrEvent:
+			| HubWatchReconcileMode
+			| { mode: HubWatchReconcileMode; durationMs: number },
+		durationMs?: number,
+	): void {
+		const mode =
+			typeof modeOrEvent === "string" ? modeOrEvent : modeOrEvent.mode;
+		const ms =
+			typeof modeOrEvent === "string" ? durationMs : modeOrEvent.durationMs;
+		if (ms === undefined) return;
+		if (mode === "incremental") {
+			observeHistogram(this.hubWatchReconcileDurationMs.incremental, ms);
+		} else if (mode === "full") {
+			observeHistogram(this.hubWatchReconcileDurationMs.full, ms);
+		}
+	}
+
+	recordHubWatchPendingPaths(count: number): void {
+		if (!Number.isFinite(count)) return;
+		this.hubWatchPendingPaths = Math.max(0, count);
+	}
+
+	recordHubWatchSkipped(
+		reason: HubWatchSkippedReason | string,
+		count = 1,
+	): void {
+		if (!Number.isFinite(count) || count <= 0) return;
+		this.hubWatchSkippedTotal.set(
+			reason,
+			(this.hubWatchSkippedTotal.get(reason) ?? 0) + count,
+		);
+	}
+
+	recordHubAnchorReconcile(
+		stats:
+			| {
+					kept?: number;
+					renamed?: number;
+					missing?: number;
+			  }
+			| "kept"
+			| "renamed"
+			| "missing",
+	): void {
+		if (typeof stats === "string") {
+			if (stats === "kept" || stats === "renamed" || stats === "missing") {
+				this.hubAnchorReconcileTotal.set(
+					stats,
+					(this.hubAnchorReconcileTotal.get(stats) ?? 0) + 1,
+				);
+			}
+			return;
+		}
+		if (!stats || typeof stats !== "object") return;
+		for (const outcome of ["kept", "renamed", "missing"] as const) {
+			const value = stats[outcome];
+			if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+				continue;
+			}
+			this.hubAnchorReconcileTotal.set(
+				outcome,
+				(this.hubAnchorReconcileTotal.get(outcome) ?? 0) + value,
+			);
+		}
+	}
+
+	recordHubMcpToolCall(tool: string, outcome: "ok" | "error" | string): void {
+		const normalizedTool =
+			typeof tool === "string" && tool.trim().length > 0
+				? tool.trim()
+				: "unknown";
+		const normalizedOutcome = outcome === "ok" ? "ok" : "error";
+		const key = `${normalizedTool}:${normalizedOutcome}`;
+		this.hubMcpToolCallsTotal.set(
+			key,
+			(this.hubMcpToolCallsTotal.get(key) ?? 0) + 1,
+		);
+	}
+
+	recordHubMcpToolDuration(tool: string, ms: number): void {
+		if (!Number.isFinite(ms) || ms < 0) return;
+		const normalizedTool =
+			typeof tool === "string" && tool.trim().length > 0
+				? tool.trim()
+				: "unknown";
+		let histogram = this.hubMcpToolDurationMs.get(normalizedTool);
+		if (!histogram) {
+			histogram = createHistogram();
+			this.hubMcpToolDurationMs.set(normalizedTool, histogram);
+		}
+		observeHistogram(histogram, ms);
+	}
+
+	recordHubMcpToolInvocation(
+		tool: string,
+		outcome: "ok" | "error" | string,
+		durationMs: number,
+	): void {
+		this.recordHubMcpToolCall(tool, outcome);
+		this.recordHubMcpToolDuration(tool, durationMs);
+	}
+
+	recordSseClientConnected(): void {
+		this.sseActiveClients += 1;
+	}
+
+	recordSseClientDisconnected(): void {
+		this.sseActiveClients = Math.max(0, this.sseActiveClients - 1);
+	}
+
+	recordSseDroppedClient(reason: SseDropReason | string): void {
+		const normalizedReason = reason === "slow_consumer" ? "slow_consumer" : "abort";
+		this.sseDroppedClientsTotal.set(
+			normalizedReason,
+			(this.sseDroppedClientsTotal.get(normalizedReason) ?? 0) + 1,
+		);
+	}
+
+	recordSseEventSent(type: string): void {
+		const normalizedType =
+			typeof type === "string" && type.length > 0 ? type : "unknown";
+		this.sseEventsSentTotal.set(
+			normalizedType,
+			(this.sseEventsSentTotal.get(normalizedType) ?? 0) + 1,
+		);
+	}
+
+	toJsonSnapshot(extraGauges?: MetricsExtraGauges): MetricsJsonSnapshot {
 		const buckets: Record<string, number> = {};
 		for (const bound of DURATION_BUCKETS) {
 			buckets[String(bound)] = this.durationBuckets.get(bound) ?? 0;
 		}
 		buckets["+Inf"] = this.durationCount;
-		const hookLatencyBuckets: Record<string, number> = {};
-		for (const bound of DURATION_BUCKETS) {
-			hookLatencyBuckets[String(bound)] =
-				this.hubHookLatencyBuckets.get(bound) ?? 0;
+
+		const checkBreakdowns = [...this.hubCheckBreakdowns.values()]
+			.map((entry) => ({ ...entry }))
+			.sort(
+				(left, right) =>
+					left.decision.localeCompare(right.decision) ||
+					left.op.localeCompare(right.op) ||
+					left.mode.localeCompare(right.mode) ||
+					left.reason.localeCompare(right.reason) ||
+					left.surface.localeCompare(right.surface),
+			);
+
+		const mcpToolDurationMs: Record<string, HubDurationHistogram> = {};
+		for (const [tool, histogram] of this.hubMcpToolDurationMs) {
+			mcpToolDurationMs[tool] = histogramToJson(histogram);
 		}
-		hookLatencyBuckets["+Inf"] = this.hubHookLatencyCount;
 
 		return {
 			uptimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
@@ -188,18 +650,74 @@ export class MetricsRegistry {
 			},
 			hub: {
 				checkDecisions: { ...this.hubCheckDecisions },
-				hookLatencyMs: {
-					count: this.hubHookLatencyCount,
-					sum: this.hubHookLatencySum,
-					buckets: hookLatencyBuckets,
-				},
+				hookLatencyMs: histogramToJson(this.hubHookLatency),
 				untrackedTotal: this.hubUntrackedTotal,
+				checkBreakdowns,
+				hookSplitLatencyMs: {
+					hashMs: histogramToJson(this.hubHookStageLatencies.hashMs),
+					httpRttMs: histogramToJson(this.hubHookStageLatencies.httpRttMs),
+					clientTotalMs: histogramToJson(
+						this.hubHookStageLatencies.clientTotalMs,
+					),
+				},
+				hookFailures: Object.fromEntries(this.hubHookFailures.entries()),
+				scanDurationMs: histogramToJson(this.hubScanDurationMs),
+				scanPathsTotal: Object.fromEntries(
+					this.hubScanPathsTotal.entries(),
+				),
+				watchReconcileDurationMs: {
+					incremental: histogramToJson(
+						this.hubWatchReconcileDurationMs.incremental,
+					),
+					full: histogramToJson(this.hubWatchReconcileDurationMs.full),
+				},
+				watchPendingPaths: this.hubWatchPendingPaths,
+				watchSkippedTotal: Object.fromEntries(
+					this.hubWatchSkippedTotal.entries(),
+				),
+				anchorReconcileTotal: Object.fromEntries(
+					this.hubAnchorReconcileTotal.entries(),
+				),
+				mcpToolCallsTotal: Object.fromEntries(
+					this.hubMcpToolCallsTotal.entries(),
+				),
+				mcpToolDurationMs,
+				...(extraGauges?.hubActiveSpaces !== undefined
+					? { activeSpaces: extraGauges.hubActiveSpaces }
+					: {}),
+				...(extraGauges?.hubActiveClaims !== undefined
+					? { activeClaims: extraGauges.hubActiveClaims }
+					: {}),
+				...(extraGauges?.hubActivePlans !== undefined
+					? { activePlans: extraGauges.hubActivePlans }
+					: {}),
+				...(extraGauges?.hubActiveLocks !== undefined
+					? { activeLocks: extraGauges.hubActiveLocks }
+					: {}),
+				...(extraGauges?.hubWatchedSpaces !== undefined
+					? { watchedSpaces: extraGauges.hubWatchedSpaces }
+					: {}),
+				...(extraGauges?.hubOsWatchers !== undefined
+					? { osWatchers: extraGauges.hubOsWatchers }
+					: {}),
+				...(extraGauges?.hubReusedWatchers !== undefined
+					? { reusedWatchers: extraGauges.hubReusedWatchers }
+					: {}),
+			},
+			sse: {
+				activeClients: this.sseActiveClients,
+				droppedClientsTotal: Object.fromEntries(
+					this.sseDroppedClientsTotal.entries(),
+				),
+				eventsSentTotal: Object.fromEntries(
+					this.sseEventsSentTotal.entries(),
+				),
 			},
 			activeTokens: extraGauges?.activeTokens,
 		};
 	}
 
-	renderPrometheus(extraGauges?: { activeTokens?: number }): string {
+	renderPrometheus(extraGauges?: MetricsExtraGauges): string {
 		const snap = this.toJsonSnapshot(extraGauges);
 		const lines: string[] = [
 			"# HELP bun_graph_db_uptime_seconds Process uptime in seconds",
@@ -269,18 +787,30 @@ export class MetricsRegistry {
 			);
 		}
 
-		const decisionTotal =
-			snap.hub.checkDecisions.allow +
-			snap.hub.checkDecisions.warn +
-			snap.hub.checkDecisions.deny;
-		if (decisionTotal > 0) {
+		lines.push(
+			"# HELP bun_graph_db_hub_check_decisions_total Hub check decisions partitioned by decision",
+			"# TYPE bun_graph_db_hub_check_decisions_total counter",
+		);
+		for (const decision of ["allow", "warn", "deny"] as const) {
 			lines.push(
-				"# HELP bun_graph_db_hub_check_decisions_total Hub check decisions partitioned by decision",
-				"# TYPE bun_graph_db_hub_check_decisions_total counter",
+				`bun_graph_db_hub_check_decisions_total{decision="${decision}"} ${snap.hub.checkDecisions[decision]}`,
 			);
-			for (const decision of ["allow", "warn", "deny"] as const) {
+		}
+
+		if (snap.hub.checkBreakdowns.length > 0) {
+			lines.push(
+				"# HELP bun_graph_db_hub_check_breakdown_total Hub check decisions partitioned by decision, op, mode, reason, and surface",
+				"# TYPE bun_graph_db_hub_check_breakdown_total counter",
+			);
+			for (const entry of snap.hub.checkBreakdowns) {
 				lines.push(
-					`bun_graph_db_hub_check_decisions_total{decision="${decision}"} ${snap.hub.checkDecisions[decision]}`,
+					`bun_graph_db_hub_check_breakdown_total${renderPrometheusLabels({
+						decision: entry.decision,
+						op: entry.op,
+						mode: entry.mode,
+						reason: entry.reason,
+						surface: entry.surface,
+					})} ${entry.count}`,
 				);
 			}
 		}
@@ -306,11 +836,213 @@ export class MetricsRegistry {
 			);
 		}
 
-		if (snap.hub.untrackedTotal > 0) {
+		const hookStages = [
+			["hash", snap.hub.hookSplitLatencyMs.hashMs],
+			["http_rtt", snap.hub.hookSplitLatencyMs.httpRttMs],
+			["client_total", snap.hub.hookSplitLatencyMs.clientTotalMs],
+		] as const;
+		for (const [stageIndex, stage] of hookStages.entries()) {
+			pushHistogram(
+				lines,
+				"bun_graph_db_hub_hook_stage_latency_ms",
+				"Hub hook latency histogram split by stage in milliseconds",
+				{
+					count: stage[1].count,
+					sum: stage[1].sum,
+					buckets: new Map(
+						DURATION_BUCKETS.map((bound) => [
+							bound,
+							stage[1].buckets[String(bound)] ?? 0,
+						]),
+					),
+				},
+				{ stage: stage[0] },
+				stageIndex === 0,
+			);
+		}
+
+		if (Object.keys(snap.hub.hookFailures).length > 0) {
 			lines.push(
-				"# HELP bun_graph_db_hub_untracked_total Mirror changes without a matching write report",
-				"# TYPE bun_graph_db_hub_untracked_total counter",
-				`bun_graph_db_hub_untracked_total ${snap.hub.untrackedTotal}`,
+				"# HELP bun_graph_db_hub_hook_failures_total Hub hook failures partitioned by fail mode and reason",
+				"# TYPE bun_graph_db_hub_hook_failures_total counter",
+			);
+			for (const [key, count] of Object.entries(snap.hub.hookFailures)) {
+				const separator = key.indexOf(":");
+				const mode = separator < 0 ? key : key.slice(0, separator);
+				const reason = separator < 0 ? "unknown" : key.slice(separator + 1);
+				lines.push(
+					`bun_graph_db_hub_hook_failures_total${renderPrometheusLabels({
+						mode,
+						reason,
+					})} ${count}`,
+				);
+			}
+		}
+
+		lines.push(
+			"# HELP bun_graph_db_hub_untracked_total Mirror changes without a matching write report",
+			"# TYPE bun_graph_db_hub_untracked_total counter",
+			`bun_graph_db_hub_untracked_total ${snap.hub.untrackedTotal}`,
+		);
+
+		pushHistogram(
+			lines,
+			"bun_graph_db_hub_scan_duration_ms",
+			"Hub mirror initial scan duration histogram in milliseconds",
+			{
+				count: snap.hub.scanDurationMs.count,
+				sum: snap.hub.scanDurationMs.sum,
+				buckets: new Map(
+					DURATION_BUCKETS.map((bound) => [
+						bound,
+						snap.hub.scanDurationMs.buckets[String(bound)] ?? 0,
+					]),
+				),
+			},
+		);
+
+		lines.push(
+			"# HELP bun_graph_db_hub_scan_paths_total Hub mirror scanned paths partitioned by kind",
+			"# TYPE bun_graph_db_hub_scan_paths_total counter",
+		);
+		for (const kind of ["file", "dir", "skipped"] as const) {
+			lines.push(
+				`bun_graph_db_hub_scan_paths_total{kind="${kind}"} ${snap.hub.scanPathsTotal[kind] ?? 0}`,
+			);
+		}
+
+		for (const [modeIndex, mode] of (
+			["incremental", "full"] as const
+		).entries()) {
+			const histogram = snap.hub.watchReconcileDurationMs[mode];
+			pushHistogram(
+				lines,
+				"bun_graph_db_hub_watch_reconcile_duration_ms",
+				"Hub mirror watcher reconcile duration histogram in milliseconds",
+				{
+					count: histogram.count,
+					sum: histogram.sum,
+					buckets: new Map(
+						DURATION_BUCKETS.map((bound) => [
+							bound,
+							histogram.buckets[String(bound)] ?? 0,
+						]),
+					),
+				},
+				{ mode },
+				modeIndex === 0,
+			);
+		}
+
+		lines.push(
+			"# HELP bun_graph_db_hub_watch_pending_paths Pending filesystem paths awaiting watcher reconcile",
+			"# TYPE bun_graph_db_hub_watch_pending_paths gauge",
+			`bun_graph_db_hub_watch_pending_paths ${snap.hub.watchPendingPaths}`,
+		);
+
+		lines.push(
+			"# HELP bun_graph_db_hub_watch_skipped_total Paths skipped by the hub watcher partitioned by reason",
+			"# TYPE bun_graph_db_hub_watch_skipped_total counter",
+		);
+		for (const reason of ["ignored", "symlink", "error"] as const) {
+			lines.push(
+				`bun_graph_db_hub_watch_skipped_total{reason="${reason}"} ${snap.hub.watchSkippedTotal[reason] ?? 0}`,
+			);
+		}
+
+		lines.push(
+			"# HELP bun_graph_db_hub_anchor_reconcile_total Anchor reconcile outcomes partitioned by outcome",
+			"# TYPE bun_graph_db_hub_anchor_reconcile_total counter",
+		);
+		for (const outcome of ["kept", "renamed", "missing"] as const) {
+			lines.push(
+				`bun_graph_db_hub_anchor_reconcile_total{outcome="${outcome}"} ${snap.hub.anchorReconcileTotal[outcome] ?? 0}`,
+			);
+		}
+
+		if (Object.keys(snap.hub.mcpToolCallsTotal).length > 0) {
+			lines.push(
+				"# HELP bun_graph_db_hub_mcp_tool_calls_total Hub MCP tool invocations partitioned by tool and outcome",
+				"# TYPE bun_graph_db_hub_mcp_tool_calls_total counter",
+			);
+			for (const [key, count] of Object.entries(
+				snap.hub.mcpToolCallsTotal,
+			)) {
+				const separator = key.lastIndexOf(":");
+				const tool =
+					separator < 0 ? key : key.slice(0, separator);
+				const outcome =
+					separator < 0 ? "error" : key.slice(separator + 1);
+				lines.push(
+					`bun_graph_db_hub_mcp_tool_calls_total${renderPrometheusLabels({
+						tool,
+						outcome,
+					})} ${count}`,
+				);
+			}
+		}
+
+		for (const [toolIndex, [tool, histogram]] of Object.entries(
+			snap.hub.mcpToolDurationMs,
+		).entries()) {
+			pushHistogram(
+				lines,
+				"bun_graph_db_hub_mcp_tool_duration_ms",
+				"Hub MCP tool invocation duration histogram in milliseconds",
+				{
+					count: histogram.count,
+					sum: histogram.sum,
+					buckets: new Map(
+						DURATION_BUCKETS.map((bound) => [
+							bound,
+							histogram.buckets[String(bound)] ?? 0,
+						]),
+					),
+				},
+				{ tool },
+				toolIndex === 0,
+			);
+		}
+
+		lines.push(
+			"# HELP bun_graph_db_sse_active_clients Active SSE event stream clients",
+			"# TYPE bun_graph_db_sse_active_clients gauge",
+			`bun_graph_db_sse_active_clients ${snap.sse.activeClients}`,
+			"# HELP bun_graph_db_sse_dropped_clients_total SSE clients dropped partitioned by reason",
+			"# TYPE bun_graph_db_sse_dropped_clients_total counter",
+		);
+		for (const reason of ["slow_consumer", "abort"] as const) {
+			lines.push(
+				`bun_graph_db_sse_dropped_clients_total{reason="${reason}"} ${snap.sse.droppedClientsTotal[reason] ?? 0}`,
+			);
+		}
+		if (Object.keys(snap.sse.eventsSentTotal).length > 0) {
+			lines.push(
+				"# HELP bun_graph_db_sse_events_sent_total SSE events sent partitioned by type",
+				"# TYPE bun_graph_db_sse_events_sent_total counter",
+			);
+			for (const [type, count] of Object.entries(snap.sse.eventsSentTotal)) {
+				lines.push(
+					`bun_graph_db_sse_events_sent_total{type="${escapePrometheusLabel(type)}"} ${count}`,
+				);
+			}
+		}
+
+		const hubGauges: Array<[string, number | undefined]> = [
+			["bun_graph_db_hub_active_spaces", snap.hub.activeSpaces],
+			["bun_graph_db_hub_active_claims", snap.hub.activeClaims],
+			["bun_graph_db_hub_active_plans", snap.hub.activePlans],
+			["bun_graph_db_hub_active_locks", snap.hub.activeLocks],
+			["bun_graph_db_hub_watched_spaces", snap.hub.watchedSpaces],
+			["bun_graph_db_hub_os_watchers", snap.hub.osWatchers],
+			["bun_graph_db_hub_reused_watchers", snap.hub.reusedWatchers],
+		];
+		for (const [name, value] of hubGauges) {
+			if (value === undefined) continue;
+			lines.push(
+				`# HELP ${name} Live hub ${name.replace("bun_graph_db_hub_", "").replace(/_/g, " ")} gauge`,
+				`# TYPE ${name} gauge`,
+				`${name} ${value}`,
 			);
 		}
 

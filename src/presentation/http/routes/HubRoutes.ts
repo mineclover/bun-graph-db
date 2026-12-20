@@ -45,7 +45,10 @@ import {
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
 import type { WorkspaceEventBus } from "@/application/services/WorkspaceEvents.js";
-import { streamWorkspaceEvents } from "@/presentation/http/routes/WorkspaceEventStream.js";
+import {
+	streamWorkspaceEvents,
+	type WorkspaceEventStreamTelemetry,
+} from "@/presentation/http/routes/WorkspaceEventStream.js";
 
 export interface ResolvedHubSpacePath {
 	space: HubSpaceRecord;
@@ -76,11 +79,31 @@ export interface HubRouteDependencies {
 	occupancy?: PathOccupancyService;
 	writeReports?: WriteReportService;
 	metrics?: HubRouteMetrics;
+	eventStreamTelemetry?: WorkspaceEventStreamTelemetry;
+}
+
+export interface HubRouteHookLatencySplit {
+	hashMs?: number;
+	httpRttMs?: number;
+	clientTotalMs?: number;
 }
 
 export interface HubRouteMetrics {
-	recordHubCheckDecision(decision: HubCheckDecision): void;
+	recordHubCheckDecision(
+		decision: HubCheckDecision,
+		details?: {
+			op?: "write" | "delete" | "move";
+			mode?: "advisory" | "enforce";
+			reason?: "NONE" | "OCCUPANCY_CONFLICT" | "LEASE_REQUIRED";
+			surface?: "rest" | "mcp" | "service";
+		},
+	): void;
 	recordHubHookLatency(ms: number): void;
+	recordHubHookSplitLatency?(split: HubRouteHookLatencySplit): void;
+	recordHubHookFailure?(
+		mode: "fail_open" | "fail_closed",
+		reason: string,
+	): void;
 }
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -286,6 +309,137 @@ function parseHubHookLatency(value: unknown, field: string): number {
 	return value;
 }
 
+interface ParsedHookLatencies extends HubRouteHookLatencySplit {
+	hookLatencyMs?: number;
+}
+
+interface ParsedHookFailure {
+	mode: "fail_open" | "fail_closed";
+	reason: string;
+}
+
+function readHookLatencyField(
+	body: Record<string, unknown> | null,
+	bodyField: string,
+	request: Request,
+	headerNames: readonly string[],
+): number | undefined {
+	if (body && body[bodyField] !== undefined) {
+		return parseHubHookLatency(body[bodyField], bodyField);
+	}
+	for (const headerName of headerNames) {
+		const raw = request.headers.get(headerName);
+		if (raw !== null && raw.trim() !== "") {
+			return parseHubHookLatency(Number(raw), headerName);
+		}
+	}
+	return undefined;
+}
+
+function parseHookLatencies(
+	request: Request,
+	body: Record<string, unknown> | null,
+): ParsedHookLatencies {
+	return {
+		hookLatencyMs: readHookLatencyField(body, "hookLatencyMs", request, [
+			"X-Hub-Hook-Latency-Ms",
+		]),
+		hashMs: readHookLatencyField(body, "hashMs", request, [
+			"X-Hub-Hook-Hash-Ms",
+		]),
+		httpRttMs: readHookLatencyField(body, "httpRttMs", request, [
+			"X-Hub-Hook-Rtt-Ms",
+		]),
+		clientTotalMs: readHookLatencyField(body, "clientTotalMs", request, [
+			"X-Hub-Hook-Total-Ms",
+		]),
+	};
+}
+
+function splitFromParsed(
+	parsed: ParsedHookLatencies,
+): HubRouteHookLatencySplit | undefined {
+	const split: HubRouteHookLatencySplit = {};
+	if (parsed.hashMs !== undefined) split.hashMs = parsed.hashMs;
+	if (parsed.httpRttMs !== undefined) split.httpRttMs = parsed.httpRttMs;
+	if (parsed.clientTotalMs !== undefined) {
+		split.clientTotalMs = parsed.clientTotalMs;
+	}
+	return Object.keys(split).length > 0 ? split : undefined;
+}
+
+function parseHookFailureHeader(raw: string | null): ParsedHookFailure | null {
+	if (raw === null) return null;
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return null;
+	const separator = trimmed.indexOf(":");
+	if (separator > 0) {
+		const rawMode = trimmed.slice(0, separator).trim().toLowerCase();
+		const reason = trimmed.slice(separator + 1).trim() || "unknown";
+		if (rawMode === "fail_open" || rawMode === "open") {
+			return { mode: "fail_open", reason };
+		}
+		if (rawMode === "fail_closed" || rawMode === "closed") {
+			return { mode: "fail_closed", reason };
+		}
+	}
+	if (trimmed === "fail_closed" || trimmed === "closed") {
+		return { mode: "fail_closed", reason: "unknown" };
+	}
+	if (trimmed === "fail_open" || trimmed === "open") {
+		return { mode: "fail_open", reason: "unknown" };
+	}
+	return { mode: "fail_open", reason: trimmed };
+}
+
+function parseHookFailure(
+	request: Request,
+	body: Record<string, unknown> | null,
+): ParsedHookFailure | null {
+	const fromHeader = parseHookFailureHeader(
+		request.headers.get("X-Hub-Hook-Fail"),
+	);
+	if (fromHeader) return fromHeader;
+	if (!body) return null;
+	const rawFailure = body.hookFailure;
+	if (
+		rawFailure &&
+		typeof rawFailure === "object" &&
+		!Array.isArray(rawFailure)
+	) {
+		const candidate = rawFailure as Record<string, unknown>;
+		const rawMode =
+			typeof candidate.mode === "string" ? candidate.mode : "fail_open";
+		const rawReason =
+			typeof candidate.reason === "string" && candidate.reason.trim()
+				? candidate.reason.trim()
+				: "unknown";
+		return {
+			mode:
+				rawMode === "fail_closed" || rawMode === "closed"
+					? "fail_closed"
+					: "fail_open",
+			reason: rawReason,
+		};
+	}
+	const rawMode =
+		typeof body.hookFailureMode === "string" ? body.hookFailureMode : undefined;
+	const rawReason =
+		typeof body.hookFailureReason === "string"
+			? body.hookFailureReason.trim()
+			: undefined;
+	if (rawMode !== undefined || rawReason !== undefined) {
+		return {
+			mode:
+				rawMode === "fail_closed" || rawMode === "closed"
+					? "fail_closed"
+					: "fail_open",
+			reason: rawReason && rawReason.length > 0 ? rawReason : "unknown",
+		};
+	}
+	return null;
+}
+
 export async function handleHubRoute(
 	request: Request,
 	url: URL,
@@ -318,6 +472,7 @@ export async function handleHubRoute(
 	const isHubCheck = pathname === "/api/hub/check";
 	const isHubContext = pathname === "/api/hub/context";
 	const isHubReportWrite = pathname === "/api/hub/report-write";
+	const isHubHookTelemetry = pathname === "/api/hub/hook-telemetry";
 	const isHubAnchors = pathname === "/api/hub/anchors";
 	const spaceSettingsMatch = /^\/api\/hub\/spaces\/([^/]+)$/.exec(pathname);
 	const isHubSpaceSettings = spaceSettingsMatch !== null;
@@ -336,6 +491,7 @@ export async function handleHubRoute(
 		!isHubTree &&
 		!isHubEvents &&
 		!isHubAnchors &&
+		!isHubHookTelemetry &&
 		!isHubSpaceSettings &&
 		!isM2Route
 	) {
@@ -348,6 +504,7 @@ export async function handleHubRoute(
 	let occupancy: PathOccupancyService | undefined;
 	let writeReports: WriteReportService | undefined;
 	let metrics: HubRouteMetrics | undefined;
+	let eventStreamTelemetry: WorkspaceEventStreamTelemetry | undefined;
 	if (
 		typeof pathIndexOrDeps === "object" &&
 		pathIndexOrDeps !== null &&
@@ -360,6 +517,7 @@ export async function handleHubRoute(
 		occupancy = pathIndexOrDeps.occupancy;
 		writeReports = pathIndexOrDeps.writeReports;
 		metrics = pathIndexOrDeps.metrics;
+		eventStreamTelemetry = pathIndexOrDeps.eventStreamTelemetry;
 	} else {
 		pathIndex = pathIndexOrDeps as PathIndexService;
 		if (!maybeMirror) throw new Error("Hub route requires a mirror port");
@@ -520,14 +678,90 @@ export async function handleHubRoute(
 				return methodNotAllowed();
 			}
 			const spaceKey = url.searchParams.get("space")?.trim() ?? "";
+			const streamOptions = eventStreamTelemetry
+				? { telemetry: eventStreamTelemetry }
+				: {};
 			if (spaceKey.length > 0) {
 				const space = pathIndex.requireSpace(spaceKey);
-				return streamWorkspaceEvents(request, events, [
-					space.tableId,
-					space.identifier,
-				]);
+				return streamWorkspaceEvents(
+					request,
+					events,
+					[space.tableId, space.identifier],
+					streamOptions,
+				);
 			}
-			return streamWorkspaceEvents(request, events, null);
+			return streamWorkspaceEvents(request, events, null, streamOptions);
+		}
+
+		if (isHubHookTelemetry) {
+			if (method !== "POST") return methodNotAllowed();
+			const body = await parseJsonObject(request);
+			const samplesRaw = body?.samples;
+			const records: Record<string, unknown>[] = [];
+			if (Array.isArray(samplesRaw)) {
+				if (samplesRaw.length > 1_000) {
+					throw new HubValidationError(
+						"samples must contain at most 1000 entries",
+					);
+				}
+				for (const entry of samplesRaw) {
+					if (
+						entry === null ||
+						typeof entry !== "object" ||
+						Array.isArray(entry)
+					) {
+						throw new HubValidationError(
+							"Each telemetry sample must be an object",
+						);
+					}
+					records.push(entry as Record<string, unknown>);
+				}
+			} else {
+				records.push(body ?? {});
+			}
+			let recorded = 0;
+			for (let index = 0; index < records.length; index += 1) {
+				const record = records[index] ?? {};
+				const isSingle = records.length === 1 && !Array.isArray(samplesRaw);
+				const parsed = isSingle
+					? parseHookLatencies(request, record)
+					: {
+							hookLatencyMs:
+								record.hookLatencyMs !== undefined
+									? parseHubHookLatency(record.hookLatencyMs, "hookLatencyMs")
+									: undefined,
+							hashMs:
+								record.hashMs !== undefined
+									? parseHubHookLatency(record.hashMs, "hashMs")
+									: undefined,
+							httpRttMs:
+								record.httpRttMs !== undefined
+									? parseHubHookLatency(record.httpRttMs, "httpRttMs")
+									: undefined,
+							clientTotalMs:
+								record.clientTotalMs !== undefined
+									? parseHubHookLatency(record.clientTotalMs, "clientTotalMs")
+									: undefined,
+						};
+				const split = splitFromParsed(parsed);
+				const hookLatencyMs = parsed.hookLatencyMs;
+				const failure = isSingle
+					? parseHookFailure(request, record)
+					: parseHookFailure(new Request(request.url), record);
+				if (hookLatencyMs !== undefined) {
+					metrics?.recordHubHookLatency(hookLatencyMs);
+				}
+				if (split) {
+					metrics?.recordHubHookSplitLatency?.(split);
+				}
+				if (failure) {
+					metrics?.recordHubHookFailure?.(failure.mode, failure.reason);
+				}
+				if (hookLatencyMs !== undefined || split || failure) {
+					recorded += 1;
+				}
+			}
+			return jsonResponse({ success: true, data: { recorded } });
 		}
 
 		if (isHubReportWrite) {
@@ -570,21 +804,12 @@ export async function handleHubRoute(
 				throw new HubValidationError("space must be a non-empty string");
 			}
 
-			let hookLatencyMs: number | undefined;
-			if (body.hookLatencyMs !== undefined) {
-				hookLatencyMs = parseHubHookLatency(
-					body.hookLatencyMs,
-					"hookLatencyMs",
-				);
-			} else {
-				const headerLatency = request.headers.get("X-Hub-Hook-Latency-Ms");
-				if (headerLatency !== null && headerLatency.trim() !== "") {
-					hookLatencyMs = parseHubHookLatency(
-						Number(headerLatency),
-						"X-Hub-Hook-Latency-Ms",
-					);
-				}
-			}
+			const parsedLatencies = parseHookLatencies(request, body);
+			const hookLatencyMs =
+				parsedLatencies.hookLatencyMs ??
+				parsedLatencies.clientTotalMs ??
+				parsedLatencies.hashMs;
+			const splitLatency = splitFromParsed(parsedLatencies);
 
 			let resolvedSpace: HubSpaceRecord | undefined;
 			let resolvedPath: string | undefined;
@@ -647,10 +872,35 @@ export async function handleHubRoute(
 					? { source: body.source as HubWriteReportSource }
 					: {}),
 				...(hookLatencyMs !== undefined ? { hookLatencyMs } : {}),
+				...(parsedLatencies.hashMs !== undefined
+					? { hashMs: parsedLatencies.hashMs }
+					: {}),
+				...(parsedLatencies.httpRttMs !== undefined
+					? { httpRttMs: parsedLatencies.httpRttMs }
+					: {}),
+				...(parsedLatencies.clientTotalMs !== undefined
+					? { clientTotalMs: parsedLatencies.clientTotalMs }
+					: {}),
 				nowIso: optionalNowIso(body.nowIso),
 			});
-			if (hookLatencyMs !== undefined) {
+			const legacyHandled =
+				typeof writeReports.hasHookTelemetry === "function" &&
+				writeReports.hasHookTelemetry();
+			const splitHandled =
+				typeof writeReports.hasHookSplitTelemetry === "function" &&
+				writeReports.hasHookSplitTelemetry();
+			if (!legacyHandled && hookLatencyMs !== undefined) {
 				metrics?.recordHubHookLatency(hookLatencyMs);
+			}
+			if (!splitHandled && splitLatency) {
+				metrics?.recordHubHookSplitLatency?.(splitLatency);
+			}
+			const hookFailure = parseHookFailure(request, body);
+			if (hookFailure) {
+				metrics?.recordHubHookFailure?.(
+					hookFailure.mode,
+					hookFailure.reason,
+				);
 			}
 			return jsonResponse({ success: true, data });
 		}
@@ -884,6 +1134,7 @@ export async function handleHubRoute(
 				agentId: body.agentId as string,
 				op: body.op as HubCheckInput["op"],
 				nowIso: optionalNowIso(body.nowIso),
+				telemetrySurface: "rest",
 				...(body.mode !== undefined
 					? { mode: body.mode as HubCheckInput["mode"] }
 					: {}),
@@ -897,8 +1148,39 @@ export async function handleHubRoute(
 				...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
 				...(passAbsPath !== undefined ? { absPath: passAbsPath } : {}),
 			};
+			const parsedLatencies = parseHookLatencies(request, body);
+			const splitLatency = splitFromParsed(parsedLatencies);
+			const hookLatencyMs =
+				parsedLatencies.hookLatencyMs ??
+				parsedLatencies.clientTotalMs;
 			const data = occupancy.check(checkInput);
-			metrics?.recordHubCheckDecision(data.decision);
+			if (!occupancy.hasDecisionTelemetry()) {
+				const reason =
+					data.reason === "LEASE_REQUIRED"
+						? "LEASE_REQUIRED"
+						: data.report.violations.length > 0
+							? "OCCUPANCY_CONFLICT"
+							: "NONE";
+				metrics?.recordHubCheckDecision(data.decision, {
+					op: data.op,
+					mode: data.report.mode === "enforce" ? "enforce" : "advisory",
+					reason,
+					surface: "rest",
+				});
+			}
+			if (hookLatencyMs !== undefined) {
+				metrics?.recordHubHookLatency(hookLatencyMs);
+			}
+			if (splitLatency) {
+				metrics?.recordHubHookSplitLatency?.(splitLatency);
+			}
+			const hookFailure = parseHookFailure(request, body);
+			if (hookFailure) {
+				metrics?.recordHubHookFailure?.(
+					hookFailure.mode,
+					hookFailure.reason,
+				);
+			}
 			return jsonResponse({ success: true, data });
 		}
 

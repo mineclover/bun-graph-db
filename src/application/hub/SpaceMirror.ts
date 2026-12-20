@@ -54,6 +54,8 @@ export interface SpaceMirrorOptions {
 	writeReports?: Pick<WriteReportService, "onWatcherWrite" | "close">;
 	/** Optional anchor reconciliation target for changed Markdown/TS/JS files. */
 	occupancy?: SpaceMirrorAnchorOccupancy;
+	/** Optional observability callbacks for scan, watcher, and skip telemetry. */
+	telemetry?: SpaceMirrorTelemetry;
 }
 
 export interface SpaceMirrorAnchorOccupancy {
@@ -76,6 +78,30 @@ export interface WatcherStats {
 	reusedWatchers: number;
 }
 
+export type SpaceMirrorSkippedReason = "ignored" | "symlink" | "error";
+export type SpaceMirrorReconcileMode = "incremental" | "full";
+
+export interface SpaceMirrorScanTelemetry {
+	durationMs: number;
+	files: number;
+	dirs: number;
+	skipped: number;
+	skippedByReason: Record<SpaceMirrorSkippedReason, number>;
+}
+
+export interface SpaceMirrorReconcileTelemetry {
+	mode: SpaceMirrorReconcileMode;
+	durationMs: number;
+	pendingPaths: number;
+}
+
+export interface SpaceMirrorTelemetry {
+	onScan?: (event: SpaceMirrorScanTelemetry) => void;
+	onReconcile?: (event: SpaceMirrorReconcileTelemetry) => void;
+	onPendingPaths?: (count: number) => void;
+	onSkipped?: (reason: SpaceMirrorSkippedReason, count: number) => void;
+}
+
 interface DiskEntry {
 	path: string;
 	kind: "dir" | "file";
@@ -89,6 +115,7 @@ interface TreeSnapshot {
 	files: number;
 	dirs: number;
 	skipped: number;
+	skippedByReason: Record<SpaceMirrorSkippedReason, number>;
 }
 
 interface WatchedSpace {
@@ -283,6 +310,11 @@ function buildTreeSnapshot(
 	let files = 0;
 	let dirs = 0;
 	let skipped = 0;
+	const skippedByReason: Record<SpaceMirrorSkippedReason, number> = {
+		ignored: 0,
+		symlink: 0,
+		error: 0,
+	};
 
 	const stack: Array<{ abs: string; rel: string }> = [
 		{ abs: rootRealPath, rel: "" },
@@ -298,6 +330,7 @@ function buildTreeSnapshot(
 			dirents = readdirSync(current.abs, { withFileTypes: true });
 		} catch {
 			skipped += 1;
+			skippedByReason.error += 1;
 			continue;
 		}
 		dirents.sort((a, b) => comparePaths(a.name, b.name));
@@ -309,10 +342,12 @@ function buildTreeSnapshot(
 			const isDirectory = !isSymlink && dirent.isDirectory();
 			if (matcher.isIgnored(rel, isDirectory)) {
 				skipped += 1;
+				skippedByReason.ignored += 1;
 				continue;
 			}
 			if (isSymlink) {
 				skipped += 1;
+				skippedByReason.symlink += 1;
 				continue;
 			}
 			if (isDirectory) {
@@ -321,6 +356,7 @@ function buildTreeSnapshot(
 					mtime = Math.trunc(lstatSync(abs).mtimeMs);
 				} catch {
 					skipped += 1;
+					skippedByReason.error += 1;
 					continue;
 				}
 				entries.set(rel, {
@@ -340,10 +376,12 @@ function buildTreeSnapshot(
 					stat = lstatSync(abs);
 				} catch {
 					skipped += 1;
+					skippedByReason.error += 1;
 					continue;
 				}
 				if (!stat.isFile()) {
 					skipped += 1;
+					skippedByReason.error += 1;
 					continue;
 				}
 				const size = stat.size;
@@ -360,6 +398,7 @@ function buildTreeSnapshot(
 				continue;
 			}
 			skipped += 1;
+			skippedByReason.error += 1;
 		}
 		// LIFO stack: push in reverse so directories are visited in sorted order.
 		for (let index = childDirs.length - 1; index >= 0; index -= 1) {
@@ -367,7 +406,7 @@ function buildTreeSnapshot(
 			if (child) stack.push(child);
 		}
 	}
-	return { entries, files, dirs, skipped };
+	return { entries, files, dirs, skipped, skippedByReason };
 }
 
 function pairMovedFileChanges(
@@ -436,6 +475,7 @@ export class SpaceMirror {
 		| Pick<WriteReportService, "onWatcherWrite" | "close">
 		| undefined;
 	private readonly occupancy: SpaceMirrorAnchorOccupancy | undefined;
+	private telemetry: SpaceMirrorTelemetry | undefined;
 	private readonly watchers = new Map<string, WatchedSpace>();
 	private readonly osWatchers = new Map<string, SharedOsWatcher>();
 
@@ -461,6 +501,33 @@ export class SpaceMirror {
 		this.maxHashBytes = maxHashBytes;
 		this.writeReports = options.writeReports;
 		this.occupancy = options.occupancy;
+		this.telemetry = options.telemetry;
+	}
+
+	/** Installs or replaces optional scan/watch telemetry callbacks. */
+	setTelemetry(telemetry: SpaceMirrorTelemetry | undefined): void {
+		this.telemetry = telemetry;
+		if (telemetry) this.emitPendingPaths();
+	}
+
+	private totalPendingPaths(): number {
+		let total = 0;
+		for (const state of this.watchers.values()) {
+			total += state.pendingPaths.size;
+		}
+		return total;
+	}
+
+	private emitPendingPaths(): void {
+		this.telemetry?.onPendingPaths?.(this.totalPendingPaths());
+	}
+
+	private emitSkipped(
+		reason: SpaceMirrorSkippedReason,
+		count: number,
+	): void {
+		if (!Number.isFinite(count) || count <= 0) return;
+		this.telemetry?.onSkipped?.(reason, count);
 	}
 
 	static resolveCanonicalRoot(rootPath: string): string {
@@ -636,6 +703,14 @@ export class SpaceMirror {
 			pruneMissingExcept: keep,
 		});
 		const finishedMs = Date.now();
+		const durationMs = Math.max(0, finishedMs - startedMs);
+		this.telemetry?.onScan?.({
+			durationMs,
+			files: snapshot.files,
+			dirs: snapshot.dirs,
+			skipped: snapshot.skipped,
+			skippedByReason: snapshot.skippedByReason,
+		});
 		return {
 			id: `scan-${randomUUID()}`,
 			space: space.identifier,
@@ -643,24 +718,39 @@ export class SpaceMirror {
 			files: snapshot.files,
 			dirs: snapshot.dirs,
 			skipped: snapshot.skipped,
-			durationMs: Math.max(0, finishedMs - startedMs),
+			durationMs,
 			startedAt: startedAtDate.toISOString(),
 			finishedAt: new Date(finishedMs).toISOString(),
 		};
 	}
 
 	private reconcileSpace(space: HubSpaceRecord, emitEvents: boolean): void {
-		const rootRealPath = resolveCanonicalRoot(space.rootPath);
-		const snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
-		const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
-		const changes = this.diffSnapshot(space, snapshot, existingNodes, {
-			includeRoot: false,
-			rootMtime: 0,
-			markWatcherEdits: emitEvents,
-		});
-		if (changes.length === 0) return;
-		this.applyWatcherChanges(space, changes, emitEvents);
-		this.reconcileChangedAnchors(space, rootRealPath, changes);
+		const startedMs = Date.now();
+		let snapshot: TreeSnapshot | null = null;
+		try {
+			const rootRealPath = resolveCanonicalRoot(space.rootPath);
+			snapshot = buildTreeSnapshot(space, rootRealPath, this.maxHashBytes);
+			const existingNodes = this.pathIndex.listIndexedPaths(space.tableId);
+			const changes = this.diffSnapshot(space, snapshot, existingNodes, {
+				includeRoot: false,
+				rootMtime: 0,
+				markWatcherEdits: emitEvents,
+			});
+			if (changes.length === 0) return;
+			this.applyWatcherChanges(space, changes, emitEvents);
+			this.reconcileChangedAnchors(space, rootRealPath, changes);
+		} finally {
+			this.telemetry?.onReconcile?.({
+				mode: "full",
+				durationMs: Math.max(0, Date.now() - startedMs),
+				pendingPaths: this.totalPendingPaths(),
+			});
+			if (snapshot) {
+				for (const reason of ["ignored", "symlink", "error"] as const) {
+					this.emitSkipped(reason, snapshot.skippedByReason[reason]);
+				}
+			}
+		}
 	}
 
 	private applyWatcherChanges(
@@ -699,6 +789,13 @@ export class SpaceMirror {
 		rawCandidatePaths: readonly string[],
 		emitEvents: boolean,
 	): void {
+		const startedMs = Date.now();
+		const skippedByReason: Record<SpaceMirrorSkippedReason, number> = {
+			ignored: 0,
+			symlink: 0,
+			error: 0,
+		};
+		try {
 		const candidates = new Set<string>();
 		for (const rawPath of rawCandidatePaths) {
 			if (typeof rawPath !== "string") continue;
@@ -706,10 +803,14 @@ export class SpaceMirror {
 			try {
 				normalized = normalizeRelativePath(rawPath);
 			} catch {
+				skippedByReason.error += 1;
 				continue;
 			}
 			if (normalized === "") continue;
-			if (normalized.split("/").includes(".git")) continue;
+			if (normalized.split("/").includes(".git")) {
+				skippedByReason.ignored += 1;
+				continue;
+			}
 			candidates.add(normalized);
 		}
 		if (candidates.size === 0) return;
@@ -815,6 +916,7 @@ export class SpaceMirror {
 				try {
 					dirents = readdirSync(current.abs, { withFileTypes: true });
 				} catch {
+					skippedByReason.error += 1;
 					continue;
 				}
 				dirents.sort((a, b) => comparePaths(a.name, b.name));
@@ -824,17 +926,22 @@ export class SpaceMirror {
 						current.rel === ""
 							? dirent.name
 							: `${current.rel}/${dirent.name}`;
-					if (rel.split("/").includes(".git")) continue;
+					if (rel.split("/").includes(".git")) {
+						skippedByReason.ignored += 1;
+						continue;
+					}
 					const abs = join(current.abs, dirent.name);
 					let stat: Stats;
 					try {
 						stat = lstatSync(abs);
 					} catch {
+						skippedByReason.error += 1;
 						continue;
 					}
 					const isSymlink = stat.isSymbolicLink();
 					const isDirectory = !isSymlink && stat.isDirectory();
 					if (matcher.isIgnored(rel, isDirectory)) {
+						skippedByReason.ignored += 1;
 						const existing = this.pathIndex.getNodeByPath(space.tableId, rel);
 						if (existing && existing.kind !== "pending") {
 							if (existing.kind === "dir") {
@@ -845,7 +952,10 @@ export class SpaceMirror {
 						}
 						continue;
 					}
-					if (isSymlink) continue;
+					if (isSymlink) {
+						skippedByReason.symlink += 1;
+						continue;
+					}
 					if (isDirectory) {
 						const existing = this.pathIndex.getNodeByPath(space.tableId, rel);
 						if (existing?.kind !== "dir") {
@@ -882,6 +992,7 @@ export class SpaceMirror {
 				if (isMissingPathError(error)) {
 					missing = true;
 				} else {
+					skippedByReason.error += 1;
 					continue;
 				}
 			}
@@ -896,6 +1007,7 @@ export class SpaceMirror {
 				? !stat.isSymbolicLink() && stat.isDirectory()
 				: getIndexed()?.kind === "dir";
 			if (matcher.isIgnored(relPath, isDirectoryForIgnore)) {
+				skippedByReason.ignored += 1;
 				const existing = getIndexed();
 				if (existing && existing.kind !== "pending") {
 					if (existing.kind === "dir") {
@@ -912,8 +1024,14 @@ export class SpaceMirror {
 				queueDeletedWithDescendants(existing);
 				continue;
 			}
-			if (!stat) continue;
-			if (stat.isSymbolicLink()) continue;
+			if (!stat) {
+				skippedByReason.error += 1;
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				skippedByReason.symlink += 1;
+				continue;
+			}
 			if (stat.isFile()) {
 				queueFileState(relPath, absPath, stat);
 				continue;
@@ -958,6 +1076,16 @@ export class SpaceMirror {
 		if (changes.length === 0) return;
 		this.applyWatcherChanges(space, changes, emitEvents);
 		this.reconcileChangedAnchors(space, rootRealPath, changes);
+		} finally {
+			this.telemetry?.onReconcile?.({
+				mode: "incremental",
+				durationMs: Math.max(0, Date.now() - startedMs),
+				pendingPaths: this.totalPendingPaths(),
+			});
+			for (const reason of ["ignored", "symlink", "error"] as const) {
+				this.emitSkipped(reason, skippedByReason[reason]);
+			}
+		}
 	}
 
 	private reconcileChangedAnchors(
@@ -1166,6 +1294,7 @@ export class SpaceMirror {
 				}
 				state.needsFullReconcile = true;
 				this.scheduleWatchedFlush(state);
+				this.emitPendingPaths();
 			}
 			return;
 		}
@@ -1199,6 +1328,7 @@ export class SpaceMirror {
 			if (relPath === "") {
 				state.needsFullReconcile = true;
 				this.scheduleWatchedFlush(state);
+				this.emitPendingPaths();
 				continue;
 			}
 			if (relPath.split("/").includes(".git")) continue;
@@ -1208,6 +1338,7 @@ export class SpaceMirror {
 				state.pendingPaths.add(relPath);
 			}
 			this.scheduleWatchedFlush(state);
+			this.emitPendingPaths();
 		}
 	}
 
@@ -1273,6 +1404,7 @@ export class SpaceMirror {
 			this.absorbChildWatchers(shared, rootRealPath);
 		}
 		this.watchers.set(space.identifier, state);
+		this.emitPendingPaths();
 	}
 
 	private scheduleWatchedFlush(state: WatchedSpace): void {
@@ -1284,6 +1416,7 @@ export class SpaceMirror {
 			const needsFullReconcile = state.needsFullReconcile;
 			state.pendingPaths.clear();
 			state.needsFullReconcile = false;
+			this.emitPendingPaths();
 			try {
 				if (needsFullReconcile) {
 					this.reconcileSpace(state.space, true);
@@ -1311,6 +1444,7 @@ export class SpaceMirror {
 		}
 		const shared = this.osWatchers.get(state.osRoot);
 		this.watchers.delete(state.space.identifier);
+		this.emitPendingPaths();
 		if (!shared) return;
 		const wasOwnerRoot = shared.rootRealPath === state.rootRealPath;
 		shared.spaces.delete(state.space.identifier);
@@ -1385,6 +1519,7 @@ export class SpaceMirror {
 			const needsFullReconcile = state.needsFullReconcile;
 			state.pendingPaths.clear();
 			state.needsFullReconcile = false;
+			this.emitPendingPaths();
 			if (needsFullReconcile || pendingPaths.length === 0) {
 				this.reconcileSpace(state.space, true);
 			} else {
@@ -1420,6 +1555,7 @@ export class SpaceMirror {
 			shared.spaces.clear();
 		}
 		this.osWatchers.clear();
+		this.telemetry?.onPendingPaths?.(0);
 		this.writeReports?.close();
 	}
 

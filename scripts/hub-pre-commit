@@ -13,6 +13,13 @@ function errorMessage(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 
+function nowMs() {
+	return typeof performance !== "undefined" &&
+		typeof performance.now === "function"
+		? performance.now()
+		: Date.now();
+}
+
 function runGit(args, cwd) {
 	const result = spawnSync("git", args, {
 		cwd,
@@ -88,11 +95,14 @@ async function main() {
 	if (entries.length === 0) return 0;
 
 	let denied = false;
+	const telemetrySamples = [];
 	for (const entry of entries) {
+		const startedAt = nowMs();
 		const absPath = resolvePath(repoRoot, entry.path);
 		const op = entry.status === "D" ? "delete" : "write";
 		let response;
 		let payload = null;
+		const fetchStartedAt = nowMs();
 		try {
 			response = await fetch(`${baseUrl}/api/hub/check`, {
 				method: "POST",
@@ -115,6 +125,12 @@ async function main() {
 			);
 			continue;
 		}
+		const afterFetchAt = nowMs();
+		telemetrySamples.push({
+			event: "pre-commit",
+			httpRttMs: Math.max(0, afterFetchAt - fetchStartedAt),
+			clientTotalMs: Math.max(0, afterFetchAt - startedAt),
+		});
 		if (!response.ok || !payload || typeof payload !== "object") {
 			const detail = response.ok
 				? "Invalid Agent Hub check response"
@@ -146,6 +162,25 @@ async function main() {
 				}
 			}
 			if (decision === "deny") denied = true;
+		}
+	}
+	if (
+		telemetrySamples.length > 0 &&
+		process.env.AGENT_HUB_DISABLE_HOOK_TELEMETRY !== "1"
+	) {
+		try {
+			await fetch(`${baseUrl}/api/hub/hook-telemetry`, {
+				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+					...(token ? { Authorization: `Bearer ${token}` } : {}),
+				},
+				body: JSON.stringify({ samples: telemetrySamples.slice(0, 1000) }),
+				signal: AbortSignal.timeout(Math.max(50, Math.min(250, timeoutMs))),
+			});
+		} catch {
+			// Best-effort telemetry must never block or fail a commit.
 		}
 	}
 	if (denied) {

@@ -59,6 +59,27 @@ export type HubCheckOp = "write" | "delete" | "move";
 
 export type HubCheckDecision = "allow" | "warn" | "deny";
 
+export type HubCheckTelemetryReason =
+	| "NONE"
+	| "OCCUPANCY_CONFLICT"
+	| "LEASE_REQUIRED";
+
+export type HubCheckTelemetrySurface = "rest" | "mcp" | "service";
+
+export interface HubCheckDecisionTelemetry {
+	decision: HubCheckDecision;
+	op: HubCheckOp;
+	mode: OccupancyMode;
+	reason: HubCheckTelemetryReason;
+	surface: HubCheckTelemetrySurface;
+}
+
+export interface AnchorReconcileTelemetry {
+	kept: number;
+	renamed: number;
+	missing: number;
+}
+
 export interface PathOccupancyViolation extends OccupancyViolation {
 	/** Path of the occupancy that overlaps the requested path. */
 	path: string;
@@ -169,6 +190,8 @@ export interface HubCheckInput {
 	properties?: readonly string[];
 	anchors?: readonly string[];
 	nowIso?: string;
+	/** Surface attribution for check telemetry; defaults to `service`. */
+	telemetrySurface?: HubCheckTelemetrySurface;
 }
 
 export interface HubContextInput {
@@ -254,7 +277,12 @@ export interface PathOccupancyServiceOptions {
 }
 
 export interface PathOccupancyTelemetry {
-	onCheckDecision?: (decision: HubCheckDecision) => void;
+	onCheckDecision?: (
+		decision: HubCheckDecision,
+		event?: HubCheckDecisionTelemetry,
+	) => void;
+	onCheck?: (event: HubCheckDecisionTelemetry) => void;
+	onAnchorReconcile?: (stats: AnchorReconcileTelemetry) => void;
 }
 
 interface OccupancyEntry {
@@ -634,6 +662,14 @@ export class PathOccupancyService {
 	/** Installs or replaces optional telemetry callbacks (for example metrics). */
 	setTelemetry(telemetry: PathOccupancyTelemetry | undefined): void {
 		this.telemetry = telemetry;
+	}
+
+	/** Whether check decisions are currently routed to a telemetry sink. */
+	hasDecisionTelemetry(): boolean {
+		return (
+			typeof this.telemetry?.onCheck === "function" ||
+			typeof this.telemetry?.onCheckDecision === "function"
+		);
 	}
 
 	/** Event sink shared with the workspace layer (read-only accessor). */
@@ -1374,6 +1410,16 @@ export class PathOccupancyService {
 		if (input.mode !== undefined && !isOccupancyMode(input.mode)) {
 			throw new HubValidationError("mode must be one of: advisory, enforce");
 		}
+		const telemetrySurface = input.telemetrySurface ?? "service";
+		if (
+			telemetrySurface !== "rest" &&
+			telemetrySurface !== "mcp" &&
+			telemetrySurface !== "service"
+		) {
+			throw new HubValidationError(
+				"telemetrySurface must be one of: rest, mcp, service",
+			);
+		}
 		const properties = normalizeInputProperties(input.properties, input.anchors);
 		const now = resolveNow(input.nowIso);
 
@@ -1463,7 +1509,20 @@ export class PathOccupancyService {
 				: effectiveMode === "advisory"
 					? "warn"
 					: "deny";
-		this.telemetry?.onCheckDecision?.(decision);
+		const reason: HubCheckTelemetryReason = leaseRequired
+			? "LEASE_REQUIRED"
+			: finalViolations.length > 0
+				? "OCCUPANCY_CONFLICT"
+				: "NONE";
+		const telemetryEvent: HubCheckDecisionTelemetry = {
+			decision,
+			op: input.op,
+			mode: effectiveMode,
+			reason,
+			surface: telemetrySurface,
+		};
+		this.telemetry?.onCheckDecision?.(decision, telemetryEvent);
+		this.telemetry?.onCheck?.(telemetryEvent);
 		const report = buildOccupancyReport({
 			mode: effectiveMode,
 			dryRun: true,
@@ -1602,6 +1661,11 @@ export class PathOccupancyService {
 			nowIso: now.nowIso,
 		}).sort((left, right) => compareStrings(left.claimId, right.claimId));
 		if (activeClaims.length === 0) {
+			this.telemetry?.onAnchorReconcile?.({
+				kept: 0,
+				renamed: 0,
+				missing: 0,
+			});
 			return {
 				space,
 				path: normalized,
@@ -1709,7 +1773,10 @@ export class PathOccupancyService {
 			);
 		}
 
-		return this.events.atomically(() =>
+		let keptCount = 0;
+		let renamedCount = 0;
+		let missingCount = 0;
+		const result = this.events.atomically(() =>
 			this.db.transaction(() => {
 				const renamedAnchors: AnchorRenameRecord[] = [];
 				const missingAnchors: AnchorMissingRecord[] = [];
@@ -1738,6 +1805,7 @@ export class PathOccupancyService {
 							`${stateIndex}\0${anchorName}`,
 						);
 						if (migratedTo !== undefined) {
+							renamedCount += 1;
 							if (!seenProperties.has(migratedTo)) {
 								seenProperties.add(migratedTo);
 								nextProperties.push(migratedTo);
@@ -1752,6 +1820,7 @@ export class PathOccupancyService {
 							continue;
 						}
 						if (nextByName.has(anchorName)) {
+							keptCount += 1;
 							if (!seenProperties.has(anchorName)) {
 								seenProperties.add(anchorName);
 								nextProperties.push(anchorName);
@@ -1764,6 +1833,7 @@ export class PathOccupancyService {
 							seenProperties.add(anchorName);
 							nextProperties.push(anchorName);
 						}
+						missingCount += 1;
 						nextSnapshots[anchorName] =
 							state.snapshots[anchorName] ?? "";
 						missing.push(anchorName);
@@ -1940,6 +2010,50 @@ export class PathOccupancyService {
 				};
 			})(),
 		);
+		this.telemetry?.onAnchorReconcile?.({
+			kept: keptCount,
+			renamed: renamedCount,
+			missing: missingCount,
+		});
+		return result;
+	}
+
+	/**
+	 * Counts live workspace claims, planned intents, and row locks across every
+	 * registered hub space for live operational gauges.
+	 */
+	getActiveCounts(
+		nowIso?: string,
+	): { claims: number; plans: number; locks: number } {
+		const now = resolveNow(nowIso);
+		const spaces = this.pathIndex.listSpaces();
+		const claimIds = new Set<string>();
+		const planKeys = new Set<string>();
+		const lockKeys = new Set<string>();
+		for (const space of spaces) {
+			for (const claim of this.listSpaceClaims(space, {
+				includeReleased: false,
+				nowIso: now.nowIso,
+			})) {
+				claimIds.add(claim.claimId);
+			}
+			for (const register of this.listSpacePlannedRegisters(
+				space,
+				now.nowMs,
+			)) {
+				planKeys.add(
+					`${register.tableId}\0${register.nodeId}\0${register.agentId}\0${register.planId}`,
+				);
+			}
+			for (const lock of this.listSpaceLocks(space, now.nowIso)) {
+				lockKeys.add(`${lock.tableId}\0${lock.nodeId}`);
+			}
+		}
+		return {
+			claims: claimIds.size,
+			plans: planKeys.size,
+			locks: lockKeys.size,
+		};
 	}
 
 	context(input: HubContextInput): HubContextResult {

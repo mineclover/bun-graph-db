@@ -1,6 +1,9 @@
 import { validateOpenApiProjection } from "@oa-sdk/openapi-projection-contract";
 import type { PathIndexService } from "../../application/hub/PathIndexService.js";
-import type { PathOccupancyService } from "../../application/hub/PathOccupancyService.js";
+import type {
+	HubCheckDecision,
+	PathOccupancyService,
+} from "../../application/hub/PathOccupancyService.js";
 import {
 	directMcpResponse,
 	executeMcpServiceTool,
@@ -82,9 +85,24 @@ export interface McpToolResponse {
 export type McpCustomToolArgs = Record<string, unknown>;
 
 export interface McpHubMetrics {
-	recordHubCheckDecision?: (decision: "allow" | "warn" | "deny") => void;
+	recordHubCheckDecision?: (
+		decision: HubCheckDecision,
+		details?: {
+			op?: "write" | "delete" | "move";
+			mode?: "advisory" | "enforce";
+			reason?: "NONE" | "OCCUPANCY_CONFLICT" | "LEASE_REQUIRED";
+			surface?: "rest" | "mcp" | "service";
+		},
+	) => void;
 	recordHubHookLatency?: (ms: number) => void;
 	recordHubUntracked?: () => void;
+	recordHubMcpToolCall?: (tool: string, outcome: "ok" | "error") => void;
+	recordHubMcpToolDuration?: (tool: string, ms: number) => void;
+	recordHubMcpToolInvocation?: (
+		tool: string,
+		outcome: "ok" | "error",
+		durationMs: number,
+	) => void;
 }
 
 export interface McpHubServices {
@@ -406,7 +424,26 @@ async function handleHubTool(
 		toolName,
 		serviceName: "AgentHub",
 		service: host.hubServices,
-		onTelemetry: (event) => host.debugHotpath?.("mcp-service-tool", event),
+		onTelemetry: (event) => {
+			host.debugHotpath?.("mcp-service-tool", event);
+			if (!event.toolName.startsWith("hub_")) return;
+			const metrics = host.hubServices?.metrics;
+			if (!metrics) return;
+			const outcome = event.status === "ok" ? "ok" : "error";
+			if (typeof metrics.recordHubMcpToolInvocation === "function") {
+				metrics.recordHubMcpToolInvocation(
+					event.toolName,
+					outcome,
+					event.durationMs,
+				);
+			} else {
+				metrics.recordHubMcpToolCall?.(event.toolName, outcome);
+				metrics.recordHubMcpToolDuration?.(
+					event.toolName,
+					event.durationMs,
+				);
+			}
+		},
 		execute: async (hub) => {
 			const agentId = resolveHubAgentId(args, audience);
 			switch (toolName) {
@@ -475,6 +512,7 @@ async function handleHubTool(
 					const result = hub.occupancy.check({
 						agentId,
 						op: args.op as "write" | "delete" | "move",
+						telemetrySurface: "mcp",
 						...(typeof args.space === "string" ? { space: args.space } : {}),
 						...(typeof args.absPath === "string" ? { absPath: args.absPath } : {}),
 						...(typeof args.path === "string" ? { path: args.path } : {}),
@@ -485,7 +523,23 @@ async function handleHubTool(
 							? { properties: args.properties as string[] }
 							: {}),
 					});
-					hub.metrics?.recordHubCheckDecision?.(result.decision);
+					if (!hub.occupancy.hasDecisionTelemetry?.()) {
+						const reason =
+							result.reason === "LEASE_REQUIRED"
+								? "LEASE_REQUIRED"
+								: result.report.violations.length > 0
+									? "OCCUPANCY_CONFLICT"
+									: "NONE";
+						hub.metrics?.recordHubCheckDecision?.(result.decision, {
+							op: result.op,
+							mode:
+								result.report.mode === "enforce"
+									? "enforce"
+									: "advisory",
+							reason,
+							surface: "mcp",
+						});
+					}
 					return result;
 				}
 				case "hub_context":

@@ -1398,7 +1398,9 @@ function classifyApiAccess(
 
 	const safeMethod =
 		isRestReadOnlyOperation(method, pathname) ||
-		(upper === "POST" && pathname === "/api/hub/check");
+		(upper === "POST" &&
+			(pathname === "/api/hub/check" ||
+				pathname === "/api/hub/hook-telemetry"));
 	const isHubWriteReport =
 		upper === "POST" && pathname === "/api/hub/report-write";
 	const requestedTableIds = uniqueStrings([...tableIds]);

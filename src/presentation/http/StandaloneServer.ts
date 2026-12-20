@@ -321,6 +321,14 @@ export async function startStandaloneServer(
 	);
 	writeReportService.setMetrics({
 		onUntracked: () => metrics.recordHubUntracked(),
+		onHookLatency: (ms) => metrics.recordHubHookLatency(ms),
+		onHookSplitLatency: (split) => metrics.recordHubHookSplitLatency(split),
+	});
+	pathOccupancyService.setTelemetry({
+		onCheck: (event) =>
+			metrics.recordHubCheckDecision(event.decision, event),
+		onAnchorReconcile: (stats) =>
+			metrics.recordHubAnchorReconcile(stats),
 	});
 	pathIndexService.ensureSchema();
 
@@ -368,6 +376,25 @@ export async function startStandaloneServer(
 	const spaceMirror = await container.resolve<SpaceMirror>(
 		CommonTokens.SPACE_MIRROR_SERVICE,
 	);
+	spaceMirror.setTelemetry({
+		onScan: (event) => {
+			metrics.recordHubScan({
+				durationMs: event.durationMs,
+				files: event.files,
+				dirs: event.dirs,
+				skipped: event.skipped,
+			});
+		},
+		onReconcile: (event) => {
+			metrics.recordHubWatchReconcile(event.mode, event.durationMs);
+		},
+		onPendingPaths: (count) => {
+			metrics.recordHubWatchPendingPaths(count);
+		},
+		onSkipped: (reason, count) => {
+			metrics.recordHubWatchSkipped(reason, count);
+		},
+	});
 	for (const space of pathIndexService.listSpaces()) {
 		try {
 			spaceMirror.startWatching(space.identifier);
@@ -537,6 +564,20 @@ export async function startStandaloneServer(
 			url,
 			metrics,
 			accessControl,
+			undefined,
+			() => {
+				const active = pathOccupancyService.getActiveCounts();
+				const watcherStats = spaceMirror.getWatcherStats();
+				return {
+					hubActiveSpaces: pathIndexService.listSpaces().length,
+					hubActiveClaims: active.claims,
+					hubActivePlans: active.plans,
+					hubActiveLocks: active.locks,
+					hubWatchedSpaces: watcherStats.watchedSpaces,
+					hubOsWatchers: watcherStats.activeOsWatchers,
+					hubReusedWatchers: watcherStats.reusedWatchers,
+				};
+			},
 		);
 		if (opsResponse) {
 			return record(
@@ -717,6 +758,7 @@ export async function startStandaloneServer(
 				occupancy: pathOccupancyService,
 				writeReports: writeReportService,
 				metrics,
+				eventStreamTelemetry: metrics,
 			});
 			if (hubResponse) {
 				if (
@@ -735,6 +777,7 @@ export async function startStandaloneServer(
 				url,
 				workspaceEvents,
 				dbConnection,
+				{ telemetry: metrics },
 			);
 			if (eventStream) {
 				return record(metrics, request, pathname, eventStream, startedAt);

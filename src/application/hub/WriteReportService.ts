@@ -30,12 +30,20 @@ export type HubWriteReportSource = "hook" | "hub";
 
 export const DEFAULT_UNTRACKED_DELAY_MS = 5_000;
 
+export interface HubHookLatencySplit {
+	hashMs?: number;
+	httpRttMs?: number;
+	clientTotalMs?: number;
+}
+
 export interface WriteReportMetricsSink {
 	onUntracked?: () => void;
 	onHookLatency?: (ms: number) => void;
+	onHookSplitLatency?: (split: HubHookLatencySplit) => void;
 	/** Structural aliases so a MetricsRegistry can be passed directly. */
 	recordHubUntracked?: () => void;
 	recordHubHookLatency?: (ms: number) => void;
+	recordHubHookSplitLatency?: (split: HubHookLatencySplit) => void;
 }
 
 export interface WriteReportServiceOptions {
@@ -57,6 +65,9 @@ export interface HubWriteReportInput {
 	contentHash?: string;
 	source?: HubWriteReportSource;
 	hookLatencyMs?: number;
+	hashMs?: number;
+	httpRttMs?: number;
+	clientTotalMs?: number;
 	nowIso?: string;
 }
 
@@ -163,6 +174,22 @@ export class WriteReportService {
 	/** Installs or replaces the metrics sink (for example after standalone wiring). */
 	setMetrics(metrics: WriteReportMetricsSink | undefined): void {
 		this.metricsSink = metrics;
+	}
+
+	/** Whether a hook-latency sink is installed (prevents route double-counting). */
+	hasHookTelemetry(): boolean {
+		return (
+			typeof this.metricsSink?.onHookLatency === "function" ||
+			typeof this.metricsSink?.recordHubHookLatency === "function"
+		);
+	}
+
+	/** Whether a split hook-latency sink is installed. */
+	hasHookSplitTelemetry(): boolean {
+		return (
+			typeof this.metricsSink?.onHookSplitLatency === "function" ||
+			typeof this.metricsSink?.recordHubHookSplitLatency === "function"
+		);
 	}
 
 	private resolveSpace(space: HubSpaceRecord | string): HubSpaceRecord {
@@ -307,6 +334,21 @@ export class WriteReportService {
 				"hookLatencyMs must be a non-negative finite number",
 			);
 		}
+		const split: HubHookLatencySplit = {};
+		for (const field of ["hashMs", "httpRttMs", "clientTotalMs"] as const) {
+			const value = input[field];
+			if (value === undefined) continue;
+			if (
+				typeof value !== "number" ||
+				!Number.isFinite(value) ||
+				value < 0
+			) {
+				throw new HubValidationError(
+					`${field} must be a non-negative finite number`,
+				);
+			}
+			split[field] = value;
+		}
 		const { nowIso } = resolveNow(input.nowIso);
 		const { space, relPath } = this.resolveWriteTarget(input);
 
@@ -345,9 +387,18 @@ export class WriteReportService {
 		};
 		this.events.publish(event);
 
-		if (hookLatencyMs !== undefined) {
-			this.metricsSink?.onHookLatency?.(hookLatencyMs);
-			this.metricsSink?.recordHubHookLatency?.(hookLatencyMs);
+		const effectiveHookLatencyMs = hookLatencyMs ?? split.clientTotalMs;
+		if (effectiveHookLatencyMs !== undefined) {
+			this.metricsSink?.onHookLatency?.(effectiveHookLatencyMs);
+			this.metricsSink?.recordHubHookLatency?.(effectiveHookLatencyMs);
+		}
+		if (
+			split.hashMs !== undefined ||
+			split.httpRttMs !== undefined ||
+			split.clientTotalMs !== undefined
+		) {
+			this.metricsSink?.onHookSplitLatency?.(split);
+			this.metricsSink?.recordHubHookSplitLatency?.(split);
 		}
 
 		return {

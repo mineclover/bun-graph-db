@@ -25,6 +25,7 @@ import {
 } from "@/presentation/studio/HubViewerHtml.js";
 import {
 	classifyHttpSurface,
+	type MetricsExtraGauges,
 	type MetricsRegistry,
 } from "./MetricsRegistry.js";
 
@@ -87,9 +88,20 @@ export function handleOpsOrStudioRoute(
 	url: URL,
 	metrics: MetricsRegistry,
 	accessControl?: AccessControl,
-	studioTitle?: string,
+	studioTitleOrExtraGauges?:
+		| string
+		| (() => Partial<MetricsExtraGauges>),
+	extraGaugesProvider?: () => Partial<MetricsExtraGauges>,
 ): Response | null {
 	if (request.method !== "GET") return null;
+	const studioTitle =
+		typeof studioTitleOrExtraGauges === "string"
+			? studioTitleOrExtraGauges
+			: undefined;
+	const resolvedExtraGaugesProvider =
+		typeof studioTitleOrExtraGauges === "function"
+			? studioTitleOrExtraGauges
+			: extraGaugesProvider;
 
 	const studioHeaders = {
 		"Content-Type": "text/html; charset=utf-8",
@@ -233,9 +245,21 @@ export function handleOpsOrStudioRoute(
 
 	if (url.pathname === "/metrics") {
 		const activeTokens = accessControl?.listPrincipals().length;
+		let providedGauges: Partial<MetricsExtraGauges> = {};
+		if (resolvedExtraGaugesProvider) {
+			try {
+				providedGauges = resolvedExtraGaugesProvider() ?? {};
+			} catch {
+				providedGauges = {};
+			}
+		}
+		const gauges: Partial<MetricsExtraGauges> = {
+			...providedGauges,
+			activeTokens,
+		};
 		if (url.searchParams.get("format") === "json") {
 			return new Response(
-				JSON.stringify(metrics.toJsonSnapshot({ activeTokens })),
+				JSON.stringify(metrics.toJsonSnapshot(gauges)),
 				{
 					headers: {
 						"Content-Type": "application/json",
@@ -245,7 +269,7 @@ export function handleOpsOrStudioRoute(
 			);
 		}
 
-		return new Response(metrics.renderPrometheus({ activeTokens }), {
+		return new Response(metrics.renderPrometheus(gauges), {
 			headers: {
 				"Content-Type": "text/plain; version=0.0.4; charset=utf-8",
 				"Cache-Control": "no-store",

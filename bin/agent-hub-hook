@@ -106,10 +106,11 @@ function resolveToolAbsPath(rawPath, payload) {
 	return resolvePath(cwd, rawPath);
 }
 
-async function hubRequest(config, method, pathname, body) {
+async function hubRequest(config, method, pathname, body, extraHeaders = {}) {
 	const headers = { Accept: "application/json" };
 	if (config.token) headers.Authorization = `Bearer ${config.token}`;
 	if (body !== undefined) headers["Content-Type"] = "application/json";
+	Object.assign(headers, extraHeaders);
 	const response = await fetch(`${config.baseUrl}${pathname}`, {
 		method,
 		headers,
@@ -194,7 +195,53 @@ function handlePreToolUseFailure(config, absPath, message) {
 	);
 }
 
+function nowMs() {
+	return typeof performance !== "undefined" &&
+		typeof performance.now === "function"
+		? performance.now()
+		: Date.now();
+}
+
+function formatMs(value) {
+	return String(Math.max(0, Math.round(value * 1000) / 1000));
+}
+
+function timingHeaders(split) {
+	const headers = {};
+	if (split.hashMs !== undefined) {
+		headers["X-Hub-Hook-Hash-Ms"] = formatMs(split.hashMs);
+	}
+	if (split.httpRttMs !== undefined) {
+		headers["X-Hub-Hook-Rtt-Ms"] = formatMs(split.httpRttMs);
+	}
+	if (split.clientTotalMs !== undefined) {
+		headers["X-Hub-Hook-Total-Ms"] = formatMs(split.clientTotalMs);
+	}
+	return headers;
+}
+
+async function sendHookTelemetry(config, body) {
+	if (process.env.AGENT_HUB_DISABLE_HOOK_TELEMETRY === "1") return;
+	const headers = {
+		Accept: "application/json",
+		"Content-Type": "application/json",
+	};
+	if (config.token) headers.Authorization = `Bearer ${config.token}`;
+	const telemetryTimeoutMs = Math.max(50, Math.min(250, config.timeoutMs));
+	try {
+		await fetch(`${config.baseUrl}/api/hub/hook-telemetry`, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: AbortSignal.timeout(telemetryTimeoutMs),
+		});
+	} catch {
+		// Best-effort telemetry must never delay or fail a hook invocation.
+	}
+}
+
 async function handlePreToolUse(payload, config) {
+	const handlerStartedAt = nowMs();
 	if (!SUPPORTED_TOOL_NAMES.has(payload.tool_name)) return;
 	const rawPath = extractToolPath(payload.tool_input);
 	if (!rawPath) return;
@@ -202,25 +249,52 @@ async function handlePreToolUse(payload, config) {
 	const agentId = resolveAgentId(payload, config);
 	let response;
 	let body;
+	const fetchStartedAt = nowMs();
 	try {
-		const result = await hubRequest(config, "POST", "/api/hub/check", {
-			absPath,
-			agentId,
-			op: "write",
-		});
+		const result = await hubRequest(
+			config,
+			"POST",
+			"/api/hub/check",
+			{
+				absPath,
+				agentId,
+				op: "write",
+				hashMs: 0,
+			},
+			timingHeaders({ hashMs: 0 }),
+		);
 		response = result.response;
 		body = result.payload;
 	} catch (error) {
 		handlePreToolUseFailure(config, absPath, errorMessage(error));
 		return;
 	}
+	const afterFetchAt = nowMs();
+	const httpRttMs = Math.max(0, afterFetchAt - fetchStartedAt);
+	const clientTotalMs = Math.max(0, afterFetchAt - handlerStartedAt);
 	if (!response.ok || !body || typeof body !== "object") {
 		const detail = response.ok
 			? "Invalid Agent Hub check response"
 			: describeHttpError(response, body, "Agent Hub check failed");
+		await sendHookTelemetry(config, {
+			event: "PreToolUse",
+			hookLatencyMs: clientTotalMs,
+			httpRttMs,
+			clientTotalMs,
+			hookFailure: {
+				mode: config.failClosed ? "fail_closed" : "fail_open",
+				reason: response.ok ? "invalid_json" : `http_${response.status}`,
+			},
+		});
 		handlePreToolUseFailure(config, absPath, detail);
 		return;
 	}
+	await sendHookTelemetry(config, {
+		event: "PreToolUse",
+		hookLatencyMs: clientTotalMs,
+		httpRttMs,
+		clientTotalMs,
+	});
 	const result =
 		body.data && typeof body.data === "object" ? body.data : body;
 	const decision = result.decision;
@@ -253,33 +327,60 @@ function hashFileIfEligible(absPath) {
 }
 
 async function handlePostToolUse(payload, config) {
+	const handlerStartedAt = nowMs();
 	if (!SUPPORTED_TOOL_NAMES.has(payload.tool_name)) return;
 	const rawPath = extractToolPath(payload.tool_input);
 	if (!rawPath) return;
 	const absPath = resolveToolAbsPath(rawPath, payload);
 	const agentId = resolveAgentId(payload, config);
-	const startedAt = Date.now();
+	const hashStartedAt = nowMs();
 	const contentHash = hashFileIfEligible(absPath);
-	const hookLatencyMs = Math.max(0, Date.now() - startedAt);
+	const hashMs = Math.max(0, nowMs() - hashStartedAt);
+	const hookLatencyMs = hashMs;
+	const headers = {
+		...timingHeaders({ hashMs }),
+		"X-Hub-Hook-Latency-Ms": formatMs(hookLatencyMs),
+	};
 	const requestBody = {
 		absPath,
 		agentId,
 		source: "hook",
 		hookLatencyMs,
+		hashMs,
 		...(contentHash !== undefined ? { contentHash } : {}),
 	};
+	const fetchStartedAt = nowMs();
 	try {
 		const { response, payload: body } = await hubRequest(
 			config,
 			"POST",
 			"/api/hub/report-write",
 			requestBody,
+			headers,
 		);
+		const afterFetchAt = nowMs();
+		const httpRttMs = Math.max(0, afterFetchAt - fetchStartedAt);
+		const clientTotalMs = Math.max(0, afterFetchAt - handlerStartedAt);
 		if (!response.ok) {
 			writeErr(
 				`agent-hub-hook: Agent Hub report-write failed (fail-open) for '${absPath}': ${describeHttpError(response, body, "report-write failed")}\n`,
 			);
+			await sendHookTelemetry(config, {
+				event: "PostToolUse",
+				httpRttMs,
+				clientTotalMs,
+				hookFailure: {
+					mode: "fail_open",
+					reason: `http_${response.status}`,
+				},
+			});
+			return;
 		}
+		await sendHookTelemetry(config, {
+			event: "PostToolUse",
+			httpRttMs,
+			clientTotalMs,
+		});
 	} catch (error) {
 		writeErr(
 			`agent-hub-hook: Agent Hub unavailable (fail-open), skipping report-write for '${absPath}': ${errorMessage(error)}\n`,

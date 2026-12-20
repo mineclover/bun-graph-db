@@ -17,6 +17,19 @@ import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePor
 
 export const WORKSPACE_EVENTS_PATH = "/api/workspace/events";
 
+export type WorkspaceEventStreamDropReason = "slow_consumer" | "abort";
+
+export interface WorkspaceEventStreamTelemetry {
+	recordSseClientConnected?: () => void;
+	recordSseClientDisconnected?: () => void;
+	recordSseDroppedClient?: (reason: WorkspaceEventStreamDropReason) => void;
+	recordSseEventSent?: (type: string) => void;
+	onClientConnected?: () => void;
+	onClientDisconnected?: () => void;
+	onDroppedClient?: (reason: WorkspaceEventStreamDropReason) => void;
+	onEventSent?: (type: string) => void;
+}
+
 /** Comment line sent while idle so proxies keep the connection open. */
 const DEFAULT_KEEP_ALIVE_MS = 15_000;
 
@@ -29,6 +42,10 @@ const DEFAULT_MAX_QUEUED_CHUNKS = 2_000;
 export interface WorkspaceEventStreamOptions {
 	keepAliveMs?: number;
 	maxQueuedChunks?: number;
+	/** Optional SSE lifecycle/fanout metrics sink. */
+	telemetry?: WorkspaceEventStreamTelemetry;
+	/** Alias for {@link telemetry}. */
+	metrics?: WorkspaceEventStreamTelemetry;
 }
 
 interface TableKeyRow {
@@ -102,22 +119,33 @@ export function streamWorkspaceEvents(
 	const filterKeys = normalizedKeys ? new Set(normalizedKeys) : null;
 	const keepAliveMs = options.keepAliveMs ?? DEFAULT_KEEP_ALIVE_MS;
 	const maxQueuedChunks = options.maxQueuedChunks ?? DEFAULT_MAX_QUEUED_CHUNKS;
+	const telemetry = options.telemetry ?? options.metrics;
 	const encoder = new TextEncoder();
-	let stop: () => void = () => {};
+	let stop: (reason?: WorkspaceEventStreamDropReason) => void = () => {};
 
 	const body = new ReadableStream<Uint8Array>({
 		start(controller) {
 			let closed = false;
+			let connected = false;
 			let keepAlive: ReturnType<typeof setInterval> | undefined;
 			let unsubscribe: () => void = () => {};
-			const onAbort = () => stop();
+			const onAbort = () => stop("abort");
 
-			stop = () => {
+			stop = (reason?: WorkspaceEventStreamDropReason) => {
 				if (closed) return;
 				closed = true;
 				unsubscribe();
 				if (keepAlive !== undefined) clearInterval(keepAlive);
 				request.signal.removeEventListener("abort", onAbort);
+				if (connected) {
+					connected = false;
+					telemetry?.recordSseClientDisconnected?.();
+					telemetry?.onClientDisconnected?.();
+				}
+				if (reason !== undefined) {
+					telemetry?.recordSseDroppedClient?.(reason);
+					telemetry?.onDroppedClient?.(reason);
+				}
 				try {
 					controller.close();
 				} catch {
@@ -125,17 +153,25 @@ export function streamWorkspaceEvents(
 				}
 			};
 
-			const send = (chunk: string) => {
-				if (closed) return;
+			const send = (chunk: string, eventType?: string) => {
+				if (closed) return false;
 				const queued =
 					controller.desiredSize === null ? 0 : -controller.desiredSize;
 				if (queued > maxQueuedChunks) {
-					stop();
-					return;
+					stop("slow_consumer");
+					return false;
 				}
 				controller.enqueue(encoder.encode(chunk));
+				if (eventType !== undefined) {
+					telemetry?.recordSseEventSent?.(eventType);
+					telemetry?.onEventSent?.(eventType);
+				}
+				return true;
 			};
 
+			connected = true;
+			telemetry?.recordSseClientConnected?.();
+			telemetry?.onClientConnected?.();
 			send("retry: 3000\n\n");
 			send(
 				sseFrame("ready", {
@@ -144,19 +180,19 @@ export function streamWorkspaceEvents(
 			);
 			unsubscribe = bus.subscribe((event: WorkspaceEvent) => {
 				if (filterKeys && !workspaceEventMatchesTable(event, filterKeys)) return;
-				send(sseFrame(event.type, event, event.id));
+				send(sseFrame(event.type, event, event.id), event.type);
 			});
 			if (keepAliveMs > 0) {
 				keepAlive = setInterval(() => send(": keep-alive\n\n"), keepAliveMs);
 			}
 			if (request.signal.aborted) {
-				stop();
+				stop("abort");
 			} else {
 				request.signal.addEventListener("abort", onAbort);
 			}
 		},
 		cancel() {
-			stop();
+			stop("abort");
 		},
 	});
 
