@@ -1442,6 +1442,90 @@ describe("M3 MCP hub_* tools (§7.2)", () => {
 			{ space: symlinkSpace.identifier },
 			"hub_tree symlinked root",
 		);
+		await expectOutsideCode(
+			"hub_context",
+			{ space: escapedSpace.identifier, path: "escape.md" },
+			"hub_context symlink file",
+		);
+		await expectOutsideCode(
+			"hub_context",
+			{ space: escapedSpace.identifier, path: "escape-dir/secret.md" },
+			"hub_context symlink directory",
+		);
+		await expectOutsideCode(
+			"hub_context",
+			{ space: symlinkSpace.identifier, path: "inside.md" },
+			"hub_context symlinked root",
+		);
+	});
+
+	it("fails closed when the MCP hub mirror port is missing (N-05)", async () => {
+		const env = await makeEnv();
+		const { space } = registerSpace(
+			env,
+			{ "src/a.ts": "a" },
+			{ identifier: "mcp-no-mirror-space", mode: "advisory" },
+		);
+		const mcpServer = new McpHttpServer(
+			"http://127.0.0.1:1/graphql",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				metrics: env.metrics,
+			},
+		);
+		servers.push({
+			port: 0,
+			hostname: "127.0.0.1",
+			stop: async () => {
+				await mcpServer.close();
+			},
+		});
+		const audience = {
+			id: "mcp-principal",
+			role: "writer" as const,
+			tableIds: ["*"],
+		};
+		const cases: Array<[string, Record<string, unknown>]> = [
+			["hub_tree", { space: space.identifier }],
+			["hub_plan", { space: space.identifier, paths: ["src/a.ts"] }],
+			["hub_claim", { space: space.identifier, paths: ["src/a.ts"] }],
+			[
+				"hub_check",
+				{
+					space: space.identifier,
+					path: "src/a.ts",
+					agentId: "mcp-principal",
+					op: "write",
+				},
+			],
+			[
+				"hub_context",
+				{ space: space.identifier, path: "src/a.ts" },
+			],
+		];
+		for (const [name, args] of cases) {
+			const { status, body } = await mcpRequest(
+				mcpServer,
+				"tools/call",
+				{ name, arguments: args },
+				audience,
+			);
+			expect(status, name).toBe(200);
+			expect(body.result?.isError, name).toBe(true);
+			const payload = JSON.parse(
+				body.result?.content?.[0]?.text ?? "{}",
+			) as { code?: string };
+			expect(payload.code, name).toBe("PATH_VALIDATION_UNAVAILABLE");
+		}
 	});
 });
 
@@ -1706,6 +1790,7 @@ describe("M3 access control, portability, and lifecycle", () => {
 			hub: {
 				pathIndex: env.pathIndex,
 				occupancy: env.occupancy,
+				mirror: env.mirror,
 				metrics: env.metrics,
 			},
 		});
@@ -1900,6 +1985,325 @@ describe("M3 access control, portability, and lifecycle", () => {
 					surface.resourceAccessResolver,
 				),
 			).toMatchObject({ allowed: false, status: 403, code: "forbidden" });
+		} finally {
+			await surface.dispose();
+		}
+	});
+
+	it("blocks REST hub scope spoofing and matches MCP unscoped abort-all ACL (N-01, N-06)", async () => {
+		const env = await makeEnv();
+		const rootX = makeTempDir("agent-hub-n01-x-");
+		const rootY = makeTempDir("agent-hub-n01-y-");
+		write(rootX, "src/x.ts", "x");
+		write(rootY, "src/y.ts", "y");
+		const spaceX = env.mirror.registerAndScanSpace({
+			identifier: "spoof-space-x",
+			rootPath: rootX,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const spaceY = env.mirror.registerAndScanSpace({
+			identifier: "spoof-space-y",
+			rootPath: rootY,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const claimY = env.occupancy.claim({
+			space: spaceY,
+			paths: ["src/y.ts"],
+			agentId: "agent-y",
+		}).claims[0];
+		if (!claimY) {
+			throw new Error("Expected a claim in spoof-space-y");
+		}
+		const fileX = join(rootX, "src/x.ts");
+		const fileY = join(rootY, "src/y.ts");
+		const surface = await createGraphDbRuntimeSurface(env.container, {
+			graphqlEndpointUrl: "http://127.0.0.1:0/graphql",
+			restApiBaseUrl: "http://127.0.0.1:0/api",
+			port: 0,
+			inProcessFetch: async () => new Response("unused"),
+			hub: {
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				mirror: env.mirror,
+				metrics: env.metrics,
+			},
+		});
+		try {
+			const control = AccessControl.fromEnvironment({
+				NODE_ENV: "production",
+				BUN_GRAPH_DB_ACCESS_TOKENS: JSON.stringify({
+					writerX: {
+						id: "writer-x",
+						role: "writer",
+						tableIds: [spaceX.identifier],
+					},
+					readerX: {
+						id: "reader-x",
+						role: "reader",
+						tableIds: [spaceX.identifier],
+					},
+					globalWriter: {
+						id: "global-writer",
+						role: "writer",
+						tableIds: ["*"],
+					},
+				}),
+			});
+			const resolveTool = (name: string, args: unknown) =>
+				surface.mcpServer.resolveToolAccess(name, args);
+			const request = (
+				method: string,
+				path: string,
+				token: string,
+				body?: Record<string, unknown>,
+			) =>
+				new Request(`http://localhost${path}`, {
+					method,
+					headers: {
+						Authorization: `Bearer ${token}`,
+						...(body !== undefined
+							? { "Content-Type": "application/json" }
+							: {}),
+					},
+					...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+				});
+			const authorize = (request: Request) =>
+				authorizeExternalRequest(
+					control,
+					request,
+					resolveTool,
+					surface.resourceAccessResolver,
+				);
+
+			// Legitimate table-scoped calls still pass.
+			expect(
+				await authorize(
+					request("POST", "/api/hub/report-write", "writerX", {
+						space: spaceX.identifier,
+						absPath: fileX,
+						agentId: "writer-x",
+					}),
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorize(
+					request(
+						"GET",
+						`/api/hub/events?space=${spaceX.identifier}`,
+						"readerX",
+					),
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorize(
+					request("POST", "/api/hub/report-write", "globalWriter", {
+						absPath: fileX,
+						agentId: "global-writer",
+					}),
+				),
+			).toMatchObject({ allowed: true });
+
+			// Query-space spoofing with body absPath resolving to another space.
+			expect(
+				await authorize(
+					request(
+						"POST",
+						`/api/hub/report-write?space=${spaceX.identifier}`,
+						"writerX",
+						{ absPath: fileY, agentId: "writer-x" },
+					),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request(
+						"POST",
+						`/api/hub/check?space=${spaceX.identifier}`,
+						"writerX",
+						{ absPath: fileY, agentId: "writer-x", op: "write" },
+					),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request(
+						"POST",
+						`/api/hub/abort?space=${spaceX.identifier}`,
+						"writerX",
+						{ agentId: "agent-y", all: true },
+					),
+				),
+			).toMatchObject({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+
+			// Body tableId spoofing is ignored like query tableId*.
+			expect(
+				await authorize(
+					request("POST", "/api/hub/check", "writerX", {
+						tableId: spaceX.identifier,
+						absPath: fileY,
+						agentId: "writer-x",
+						op: "write",
+					}),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request("POST", "/api/hub/report-write", "writerX", {
+						tableId: spaceX.identifier,
+						absPath: fileY,
+						agentId: "writer-x",
+					}),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request("POST", "/api/hub/abort", "writerX", {
+						tableId: spaceX.identifier,
+						all: true,
+						agentId: "writer-x",
+					}),
+				),
+			).toMatchObject({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+			expect(
+				await authorize(
+					request("POST", "/api/hub/heartbeat", "writerX", {
+						space: spaceX.identifier,
+						tableId: spaceX.identifier,
+						agentId: "writer-x",
+						claimIds: [claimY.claimId],
+					}),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request("POST", "/api/hub/complete", "writerX", {
+						space: spaceX.identifier,
+						agentId: "writer-x",
+						claimIds: [claimY.claimId],
+						handoffSummary: "done",
+					}),
+				),
+			).toMatchObject({ allowed: false });
+			expect(
+				await authorize(
+					request(
+						"POST",
+						`/api/hub/plan?space=${spaceX.identifier}`,
+						"writerX",
+						{
+							space: spaceY.identifier,
+							paths: ["src/y.ts"],
+							agentId: "writer-x",
+						},
+					),
+				),
+			).toMatchObject({ allowed: false });
+
+			// GET /spaces and tableId-scoped event queries require global scope.
+			expect(
+				await authorize(
+					request(
+						"GET",
+						`/api/hub/spaces?space=${spaceX.identifier}`,
+						"readerX",
+					),
+				),
+			).toEqual({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+			expect(
+				await authorize(
+					request(
+						"GET",
+						`/api/hub/events?tableId=${spaceX.identifier}`,
+						"readerX",
+					),
+				),
+			).toEqual({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+
+			// SCOPED abort all:true works with body space and matches MCP.
+			const restGlobalAbort = await authorize(
+				request("POST", "/api/hub/abort", "globalWriter", {
+					agentId: "global-writer",
+					all: true,
+				}),
+			);
+			expect(restGlobalAbort).toMatchObject({ allowed: true });
+			expect(
+				await authorize(
+					request("POST", "/api/hub/abort", "writerX", {
+						agentId: "writer-x",
+						all: true,
+					}),
+				),
+			).toEqual({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+			expect(
+				await authorize(
+					request("POST", "/api/hub/abort", "writerX", {
+						agentId: "writer-x",
+						all: true,
+						space: spaceX.identifier,
+					}),
+				),
+			).toMatchObject({ allowed: true });
+
+			const mcpAbortRequest = (
+				token: string,
+				args: Record<string, unknown>,
+			) =>
+				new Request("http://localhost/mcp", {
+					method: "POST",
+					headers: {
+						Authorization: `Bearer ${token}`,
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "hub_abort", arguments: args },
+					}),
+				});
+			expect(
+				await authorize(
+					mcpAbortRequest("globalWriter", { all: true }),
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorize(mcpAbortRequest("writerX", { all: true })),
+			).toEqual({
+				allowed: false,
+				status: 403,
+				code: "forbidden",
+			});
+			expect(
+				await authorize(
+					mcpAbortRequest("writerX", {
+						all: true,
+						space: spaceX.identifier,
+					}),
+				),
+			).toMatchObject({ allowed: true });
 		} finally {
 			await surface.dispose();
 		}

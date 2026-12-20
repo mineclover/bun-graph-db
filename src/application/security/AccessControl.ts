@@ -864,38 +864,16 @@ export async function authorizeExternalRequest(
 		nodeIds = apiAccess.nodeIds;
 		relationIds = apiAccess.relationIds;
 		requiresGlobalScope = apiAccess.requiresGlobalScope;
-		const upperMethod = request.method.toUpperCase();
-		if (
-			upperMethod === "POST" &&
-			pathname.startsWith("/api/hub/") &&
-			isRecord(jsonPayload)
-		) {
-			if (
-				(pathname === "/api/hub/check" ||
-					pathname === "/api/hub/report-write") &&
-				requestedTableIds.length === 0 &&
-				typeof jsonPayload.absPath === "string" &&
-				jsonPayload.absPath.trim().length > 0 &&
-				resourceResolver?.resolveHubPathTableId
-			) {
-				hubAbsPathToResolve = jsonPayload.absPath.trim();
-				hubPendingScopeResolution = true;
-			}
-			const isRestHubClaimLifecycle =
-				pathname === "/api/hub/heartbeat" ||
-				pathname === "/api/hub/complete" ||
-				(pathname === "/api/hub/abort" && jsonPayload.all !== true);
-			if (
-				isRestHubClaimLifecycle &&
-				Array.isArray(jsonPayload.claimIds) &&
-				jsonPayload.claimIds.length > 0 &&
-				resourceResolver?.resolveHubClaimTableId
-			) {
-				const parsed = collectHubClaimIds(jsonPayload.claimIds);
-				hubClaimIdsToResolve = parsed.claimIds;
-				hubHasInvalidClaimId = parsed.hasInvalid;
-				hubPendingScopeResolution = true;
-			}
+		if (apiAccess.hubAbsPathToResolve !== undefined) {
+			hubAbsPathToResolve = apiAccess.hubAbsPathToResolve;
+			hubPendingScopeResolution = true;
+		}
+		if (apiAccess.hubClaimIdsToResolve !== undefined) {
+			hubClaimIdsToResolve = apiAccess.hubClaimIdsToResolve;
+			hubHasInvalidClaimId = Boolean(apiAccess.hubHasInvalidClaimId);
+			hubPendingScopeResolution = true;
+		} else if (apiAccess.hubHasInvalidClaimId) {
+			hubHasInvalidClaimId = true;
 		}
 	}
 
@@ -959,8 +937,10 @@ export async function authorizeExternalRequest(
 	}
 
 	if (hubHasInvalidClaimId) {
-		unresolvedTableScopedResource = true;
-		requiresGlobalScope = false;
+		if (resourceResolver?.resolveHubClaimTableId) {
+			unresolvedTableScopedResource = true;
+			requiresGlobalScope = false;
+		}
 	} else if (
 		hubClaimIdsToResolve.length > 0 &&
 		resourceResolver?.resolveHubClaimTableId
@@ -1548,15 +1528,15 @@ function classifyApiAccess(
 	nodeIds: string[];
 	relationIds: string[];
 	requiresGlobalScope: boolean;
+	hubAbsPathToResolve?: string;
+	hubClaimIdsToResolve?: string[];
+	hubHasInvalidClaimId?: boolean;
 } {
 	const upper = method.toUpperCase();
-	const isHubSpaceSettingsPatch =
-		upper === "PATCH" && /^\/api\/hub\/spaces\/[^/]+$/.test(pathname);
-	if (
-		isRestAdminRoute(method, pathname) ||
-		(pathname === "/api/hub/spaces" && upper !== "GET") ||
-		isHubSpaceSettingsPatch
-	) {
+	if (pathname === "/api/hub" || pathname.startsWith("/api/hub/")) {
+		return classifyHubApiAccess(method, pathname, url, body);
+	}
+	if (isRestAdminRoute(method, pathname)) {
 		return {
 			action: "admin",
 			tableIds: [],
@@ -1571,14 +1551,6 @@ function classifyApiAccess(
 	url.searchParams.forEach((value, key) => {
 		collectTableIds(value, tableIds, key);
 	});
-	if (pathname.startsWith("/api/hub/")) {
-		const spaceQuery = url.searchParams.get("space")?.trim();
-		if (spaceQuery) tableIds.add(spaceQuery);
-		if (isRecord(body) && typeof body.space === "string") {
-			const spaceBody = body.space.trim();
-			if (spaceBody) tableIds.add(spaceBody);
-		}
-	}
 	const nodeIds = new Set<string>(collectNodeIds(body));
 	const pathNodeId = extractRestNodePathParam(pathname);
 	if (pathNodeId) nodeIds.add(pathNodeId);
@@ -1595,8 +1567,6 @@ function classifyApiAccess(
 		if (relationId) relationIds.add(relationId);
 	}
 
-	const isHubHookTelemetry =
-		upper === "POST" && pathname === "/api/hub/hook-telemetry";
 	const isWorkspaceApi =
 		pathname === "/api/workspace" || pathname.startsWith("/api/workspace/");
 	const isWorkspaceWrite =
@@ -1607,11 +1577,7 @@ function classifyApiAccess(
 			upper === "DELETE");
 	const safeMethod =
 		isRestReadOnlyOperation(method, pathname) ||
-		(upper === "POST" &&
-			(pathname === "/api/hub/check" || isHubHookTelemetry)) ||
 		(isWorkspaceApi && upper === "GET");
-	const isHubWriteReport =
-		upper === "POST" && pathname === "/api/hub/report-write";
 	const requestedTableIds = uniqueStrings([...tableIds]);
 	const requestedNodeIds = uniqueStrings([...nodeIds]);
 	const requestedRelationIds = uniqueStrings([...relationIds]);
@@ -1624,14 +1590,129 @@ function classifyApiAccess(
 			? "read"
 			: isWorkspaceWrite
 				? "write"
-				: isHubWriteReport || hasScope
+				: hasScope
 					? "write"
 					: "admin",
 		tableIds: requestedTableIds,
 		nodeIds: requestedNodeIds,
 		relationIds: requestedRelationIds,
-		requiresGlobalScope: isHubHookTelemetry ? false : !hasScope,
+		requiresGlobalScope: !hasScope,
 	};
+}
+
+interface HubApiAccessClassification {
+	action: AccessAction;
+	tableIds: string[];
+	nodeIds: string[];
+	relationIds: string[];
+	requiresGlobalScope: boolean;
+	hubAbsPathToResolve?: string;
+	hubClaimIdsToResolve?: string[];
+	hubHasInvalidClaimId?: boolean;
+}
+
+function classifyHubApiAccess(
+	method: string,
+	pathname: string,
+	url: URL,
+	body: unknown,
+): HubApiAccessClassification {
+	const upper = method.toUpperCase();
+	const result = (
+		action: AccessAction,
+		tableIds: string[],
+		requiresGlobalScope: boolean,
+		extra?: Pick<
+			HubApiAccessClassification,
+			"hubAbsPathToResolve" | "hubClaimIdsToResolve" | "hubHasInvalidClaimId"
+		>,
+	): HubApiAccessClassification => ({
+		action,
+		tableIds,
+		nodeIds: [],
+		relationIds: [],
+		requiresGlobalScope,
+		...extra,
+	});
+	const failClosed = (): HubApiAccessClassification =>
+		result("admin", [], true);
+	const readBodySpace = (): string =>
+		isRecord(body) && typeof body.space === "string"
+			? body.space.trim()
+			: "";
+	const fromClaimIds = (action: AccessAction): HubApiAccessClassification => {
+		const rawClaimIds = isRecord(body) ? body.claimIds : undefined;
+		if (!Array.isArray(rawClaimIds) || rawClaimIds.length === 0) {
+			return result(action, [], true);
+		}
+		const parsed = collectHubClaimIds(rawClaimIds);
+		return result(action, [], true, {
+			hubClaimIdsToResolve: parsed.claimIds,
+			...(parsed.hasInvalid ? { hubHasInvalidClaimId: true } : {}),
+		});
+	};
+
+	if (pathname === "/api/hub/spaces") {
+		if (upper === "GET") return result("read", [], true);
+		return result("admin", [], true);
+	}
+	if (/^\/api\/hub\/spaces\/[^/]+$/.test(pathname)) {
+		if (upper === "PATCH") return result("admin", [], true);
+		return failClosed();
+	}
+	if (
+		pathname === "/api/hub/tree" ||
+		pathname === "/api/hub/board" ||
+		pathname === "/api/hub/anchors" ||
+		pathname === "/api/hub/context" ||
+		pathname === "/api/hub/events"
+	) {
+		if (upper !== "GET") return failClosed();
+		const space = url.searchParams.get("space")?.trim() ?? "";
+		return result("read", space ? [space] : [], space.length === 0);
+	}
+	if (pathname === "/api/hub/plan" || pathname === "/api/hub/claim") {
+		if (upper !== "POST") return failClosed();
+		const space = readBodySpace();
+		return result("write", space ? [space] : [], space.length === 0);
+	}
+	if (
+		pathname === "/api/hub/check" ||
+		pathname === "/api/hub/report-write"
+	) {
+		if (upper !== "POST") return failClosed();
+		const action: AccessAction =
+			pathname === "/api/hub/check" ? "read" : "write";
+		const space = readBodySpace();
+		if (space) return result(action, [space], false);
+		const absPath =
+			isRecord(body) && typeof body.absPath === "string"
+				? body.absPath.trim()
+				: "";
+		return result(
+			action,
+			[],
+			true,
+			absPath ? { hubAbsPathToResolve: absPath } : undefined,
+		);
+	}
+	if (pathname === "/api/hub/heartbeat" || pathname === "/api/hub/complete") {
+		if (upper !== "POST") return failClosed();
+		return fromClaimIds("write");
+	}
+	if (pathname === "/api/hub/abort") {
+		if (upper !== "POST") return failClosed();
+		if (isRecord(body) && body.all === true) {
+			const space = readBodySpace();
+			return result("write", space ? [space] : [], space.length === 0);
+		}
+		return fromClaimIds("write");
+	}
+	if (pathname === "/api/hub/hook-telemetry") {
+		if (upper !== "POST") return failClosed();
+		return result("read", [], false);
+	}
+	return failClosed();
 }
 
 function collectHubClaimIds(values: unknown[]): {

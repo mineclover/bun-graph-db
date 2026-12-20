@@ -375,10 +375,34 @@ function hashBytes(content: Buffer): string {
 	return createHash("sha256").update(content).digest("hex");
 }
 
-function readFdUpTo(fd: number, maxBytes: number): Buffer | null {
-	const chunks: Buffer[] = [];
-	const buffer = Buffer.allocUnsafe(64 * 1024);
-	let total = 0;
+const GROWTH_CHUNK_BYTES = 64 * 1024;
+const growthProbeBuffer = Buffer.allocUnsafe(1);
+
+function readFdUpTo(fd: number, size: number, maxBytes: number): Buffer | null {
+	if (size === 0) return Buffer.alloc(0);
+	if (size > maxBytes) return null;
+
+	const initial = Buffer.allocUnsafe(size);
+	let offset = 0;
+	while (offset < size) {
+		const bytesRead = readSync(fd, initial, offset, size - offset, null);
+		if (bytesRead <= 0) break;
+		offset += bytesRead;
+	}
+	if (offset < size) {
+		return initial.subarray(0, offset);
+	}
+
+	const probed = readSync(fd, growthProbeBuffer, 0, 1, null);
+	if (probed <= 0) return initial;
+	let total = size + probed;
+	if (total > maxBytes) return null;
+
+	const chunks: Buffer[] = [
+		initial,
+		Buffer.from(growthProbeBuffer.subarray(0, probed)),
+	];
+	const buffer = Buffer.allocUnsafe(GROWTH_CHUNK_BYTES);
 	for (;;) {
 		const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
 		if (bytesRead <= 0) break;
@@ -420,7 +444,12 @@ export function readRegularFileNoFollow(
 		}
 		const size = stat.size;
 		const mtime = Math.trunc(stat.mtimeMs);
-		const content = size > maxBytes ? null : readFdUpTo(fd, maxBytes);
+		const content =
+			size === 0
+				? Buffer.alloc(0)
+				: size > maxBytes
+					? null
+					: readFdUpTo(fd, size, maxBytes);
 		return { ok: true, size, mtime, content };
 	} catch {
 		return { ok: false, reason: "error" };
@@ -569,7 +598,7 @@ function pairMovedFileChanges(
 } {
 	const usedDeleted = new Set<number>();
 	const usedCreated = new Set<number>();
-	const moved: MirrorChange[] = [];
+	const movedFiles: MirrorChange[] = [];
 	const createdOrdered = created
 		.map((change, index) => ({ change, index }))
 		.sort((a, b) => comparePaths(a.change.path, b.change.path));
@@ -600,7 +629,7 @@ function pairMovedFileChanges(
 		if (!deletedChange) continue;
 		usedDeleted.add(matchIndex);
 		usedCreated.add(createdIndex);
-		moved.push({
+		movedFiles.push({
 			op: "moved",
 			fromPath: deletedChange.path,
 			path: createdChange.path,
@@ -610,10 +639,141 @@ function pairMovedFileChanges(
 			contentHash: createdChange.contentHash,
 		});
 	}
+	const remainingDeleted = deleted.filter((_, index) => !usedDeleted.has(index));
+	const remainingCreated = created.filter((_, index) => !usedCreated.has(index));
+	const isStrictChild = (parent: string, candidate: string): boolean =>
+		candidate.startsWith(`${parent}/`);
+	const deletedDirPaths = new Set(
+		remainingDeleted
+			.filter((change) => change.kind === "dir")
+			.map((change) => change.path),
+	);
+	const createdDirPaths = new Set(
+		remainingCreated
+			.filter((change) => change.kind === "dir")
+			.map((change) => change.path),
+	);
+	const deletedDirCandidates = [...deletedDirPaths].sort(comparePaths);
+	const createdDirCandidates = [...createdDirPaths].sort(comparePaths);
+	const dirMoveCandidates: Array<{ fromDir: string; toDir: string }> = [];
+
+	for (const fromDir of deletedDirCandidates) {
+		if (fromDir === "") continue;
+		for (const toDir of createdDirCandidates) {
+			if (toDir === "" || fromDir === toDir) continue;
+			let movedUnderFrom = 0;
+			let movedUnderTo = 0;
+			let matches = true;
+			for (const movedChange of movedFiles) {
+				const fromPath = movedChange.fromPath;
+				if (typeof fromPath !== "string") continue;
+				if (isStrictChild(fromDir, fromPath)) {
+					movedUnderFrom += 1;
+					const suffix = fromPath.slice(fromDir.length);
+					if (movedChange.path !== `${toDir}${suffix}`) {
+						matches = false;
+						break;
+					}
+				}
+				if (isStrictChild(toDir, movedChange.path)) {
+					movedUnderTo += 1;
+					const suffix = movedChange.path.slice(toDir.length);
+					if (fromPath !== `${fromDir}${suffix}`) {
+						matches = false;
+						break;
+					}
+				}
+			}
+			if (
+				!matches ||
+				movedUnderFrom === 0 ||
+				movedUnderTo !== movedUnderFrom
+			) {
+				continue;
+			}
+			if (
+				remainingDeleted.some(
+					(change) =>
+						change.kind === "file" &&
+						isStrictChild(fromDir, change.path),
+				) ||
+				remainingCreated.some(
+					(change) =>
+						change.kind === "file" &&
+						isStrictChild(toDir, change.path),
+				)
+			) {
+				continue;
+			}
+			let dirsMatch = true;
+			for (const deletedDir of deletedDirPaths) {
+				if (!isStrictChild(fromDir, deletedDir)) continue;
+				const mapped = `${toDir}${deletedDir.slice(fromDir.length)}`;
+				if (!createdDirPaths.has(mapped)) {
+					dirsMatch = false;
+					break;
+				}
+			}
+			if (!dirsMatch) continue;
+			for (const createdDir of createdDirPaths) {
+				if (!isStrictChild(toDir, createdDir)) continue;
+				const mapped = `${fromDir}${createdDir.slice(toDir.length)}`;
+				if (!deletedDirPaths.has(mapped)) {
+					dirsMatch = false;
+					break;
+				}
+			}
+			if (!dirsMatch) continue;
+			dirMoveCandidates.push({ fromDir, toDir });
+		}
+	}
+
+	const acceptedDirMoves: Array<{ fromDir: string; toDir: string }> = [];
+	dirMoveCandidates.sort((a, b) => {
+		const depthDiff =
+			pathDepth(a.fromDir) - pathDepth(b.fromDir);
+		return depthDiff !== 0
+			? depthDiff
+			: comparePaths(a.fromDir, b.fromDir) ||
+					comparePaths(a.toDir, b.toDir);
+	});
+	for (const candidate of dirMoveCandidates) {
+		const coveredByAncestor = acceptedDirMoves.some(
+			(accepted) =>
+				isStrictChild(accepted.fromDir, candidate.fromDir) &&
+				candidate.toDir ===
+					`${accepted.toDir}${candidate.fromDir.slice(accepted.fromDir.length)}`,
+		);
+		if (!coveredByAncestor) acceptedDirMoves.push(candidate);
+	}
+	const isCoveredByDirMove = (
+		path: string,
+		dirMoves: readonly { fromDir: string; toDir: string }[],
+		side: "from" | "to",
+	): boolean =>
+		dirMoves.some((move) => {
+			const dir = side === "from" ? move.fromDir : move.toDir;
+			return path === dir || isStrictChild(dir, path);
+		});
+	const moved: MirrorChange[] = [
+		...acceptedDirMoves.map(({ fromDir, toDir }) => ({
+			op: "moved" as const,
+			fromPath: fromDir,
+			path: toDir,
+			kind: "dir" as const,
+		})),
+		...movedFiles,
+	];
 	return {
 		moved,
-		deleted: deleted.filter((_, index) => !usedDeleted.has(index)),
-		created: created.filter((_, index) => !usedCreated.has(index)),
+		deleted: remainingDeleted.filter(
+			(change) =>
+				!isCoveredByDirMove(change.path, acceptedDirMoves, "from"),
+		),
+		created: remainingCreated.filter(
+			(change) =>
+				!isCoveredByDirMove(change.path, acceptedDirMoves, "to"),
+		),
 	};
 }
 

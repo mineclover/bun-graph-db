@@ -1419,6 +1419,8 @@ export class PathIndexService {
 				);
 
 				const pathCache = new Map<string, NodeInfo | null>();
+				const appliedDirMoves: Array<{ fromPath: string; toPath: string }> =
+					[];
 				let allExistingLoaded = false;
 				{
 					const countRow = this.db
@@ -1614,7 +1616,9 @@ export class PathIndexService {
 					pathCache.delete(path);
 				};
 
-				const deleteSubtreeAll = (path: string): void => {
+				const deleteSubtreeAll = (
+					path: string,
+				): Array<{ id: string; path: string; kind: PathNodeKind }> => {
 					const { lower, upper } = subtreePathRange(path);
 					const rows = selectSubtreeWithKindStmt.all(
 						table.numericId,
@@ -1622,9 +1626,21 @@ export class PathIndexService {
 						lower,
 						upper,
 					);
+					const deleted: Array<{
+						id: string;
+						path: string;
+						kind: PathNodeKind;
+					}> = [];
 					for (const row of rows) {
-						deleteNodeById(toNumericId(row.id), row.content);
+						const id = toNumericId(row.id);
+						deleted.push({
+							id: String(id),
+							path: row.content,
+							kind: parseNodeKind(row.kind ?? undefined, "file"),
+						});
+						deleteNodeById(id, row.content);
 					}
+					return deleted;
 				};
 
 				const deleteStaleDescendantsPreservingPending = (
@@ -1848,14 +1864,54 @@ export class PathIndexService {
 							`Cannot replace ancestor path '${toPath}' with '${fromPath}'`,
 						);
 					}
+					const ancestorDirMove = appliedDirMoves.find((dirMove) => {
+						if (!fromPath.startsWith(`${dirMove.fromPath}/`)) {
+							return false;
+						}
+						return (
+							`${dirMove.toPath}${fromPath.slice(dirMove.fromPath.length)}` ===
+							toPath
+						);
+					});
+					if (
+						ancestorDirMove &&
+						lookupNode(fromPath) === null &&
+						lookupNode(toPath) !== null
+					) {
+						result.moved += 1;
+						if (emitEvents) {
+							const event: WorkspacePathEvent = {
+								type: "path",
+								tableId: table.id,
+								tableIdentifier: table.identifier,
+								op: "moved",
+								path: toPath,
+								fromPath,
+								kind: change.kind ?? "file",
+							};
+							pendingEvents.push(event);
+						}
+						return;
+					}
 					const source = lookupNode(fromPath);
 					if (!source) {
 						throw new PathNotFoundError(fromPath, table.identifier);
 					}
 					const destinationParent = parentRelativePath(toPath);
 					const parent = ensureParent(destinationParent);
+					let overwritten: Array<{
+						id: string;
+						path: string;
+						kind: PathNodeKind;
+					}> = [];
 					if (lookupNode(toPath)) {
-						deleteSubtreeAll(toPath);
+						overwritten = deleteSubtreeAll(toPath);
+					}
+					if (overwritten.length > 0) {
+						this.cleanupOverwrittenOccupancy(
+							table,
+							overwritten.map((entry) => entry.id),
+						);
 					}
 					const props = resolveProps(
 						source.kind === "pending" ? null : source,
@@ -1920,6 +1976,12 @@ export class PathIndexService {
 						mtime: props.mtime,
 						contentHash: props.contentHash,
 					});
+					if (movedDescendants.length > 0 || movedKind === "dir") {
+						allExistingLoaded = false;
+					}
+					if (source.kind === "dir" || movedKind === "dir") {
+						appliedDirMoves.push({ fromPath, toPath });
+					}
 					result.moved += 1;
 					if (emitEvents) {
 						const event: WorkspacePathEvent = {
@@ -2114,6 +2176,73 @@ export class PathIndexService {
 						);
 					}
 				}
+			}
+		}
+	}
+
+	/**
+	 * Aborts active workspace claims and tombstones live CRDT intents owned by
+	 * destination nodes that a move overwrote, inside the enclosing transaction.
+	 */
+	private cleanupOverwrittenOccupancy(
+		table: { id: string; identifier: string },
+		rawNodeIds: readonly string[],
+	): void {
+		const nodeIds = [...new Set(rawNodeIds.filter(Boolean))];
+		if (nodeIds.length === 0) return;
+		const nowIso = new Date().toISOString();
+		const reason = "Path overwritten by move";
+		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 4);
+
+		if (this.hasTable("agent_workspace_claims")) {
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const statement = this.db.query<
+					unknown,
+					[string, string, string, string, string, string, ...string[]]
+				>(
+					`UPDATE agent_workspace_claims
+					 SET status = 'aborted',
+					     notice = ?,
+					     handoff_summary = ?,
+					     updated_at = ?,
+					     released_at = ?
+					 WHERE table_id IN (?, ?)
+					   AND status IN ('claimed', 'updating')
+					   AND node_id IN (${placeholders})`,
+				);
+				statement.run(
+					reason,
+					reason,
+					nowIso,
+					nowIso,
+					table.id,
+					table.identifier,
+					...chunk,
+				);
+			}
+		}
+
+		if (this.hasTable("agent_crdt_intents")) {
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const statement = this.db.query<
+					unknown,
+					[string, string, string, ...string[]]
+				>(
+					`UPDATE agent_crdt_intents
+					 SET deleted = 1,
+					     phase = 'aborted',
+					     expires_at = NULL,
+					     hlc_ts = ?
+					 WHERE table_id IN (?, ?)
+					   AND deleted = 0
+					   AND phase IN ('planned', 'claimed', 'updating')
+					   AND node_id IN (${placeholders})`,
+				);
+				statement.run(nowIso, table.id, table.identifier, ...chunk);
 			}
 		}
 	}

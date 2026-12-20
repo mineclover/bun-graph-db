@@ -160,6 +160,17 @@ export interface McpHubServices {
 	metrics?: McpHubMetrics;
 }
 
+class McpHubPathValidationUnavailableError extends Error {
+	readonly code = "PATH_VALIDATION_UNAVAILABLE" as const;
+
+	constructor() {
+		super(
+			"Hub path validation is unavailable: mirror port is not configured",
+		);
+		this.name = "McpHubPathValidationUnavailableError";
+	}
+}
+
 export interface McpWorkspaceMetrics {
 	recordWorkspaceMcpToolCall?: (tool: string, outcome: "ok" | "error") => void;
 	recordWorkspaceMcpToolDuration?: (tool: string, durationMs: number) => void;
@@ -576,6 +587,7 @@ async function resolveMcpHubCheckTarget(
 	hub: McpHubServices,
 	args: McpCustomToolArgs,
 ): Promise<ResolvedMcpHubCheckTarget> {
+	const mirror = requireMcpHubMirror(hub);
 	const rawSpace = args.space;
 	if (rawSpace !== undefined && typeof rawSpace !== "string") {
 		throw new HubValidationError("space must be a string");
@@ -592,7 +604,6 @@ async function resolveMcpHubCheckTarget(
 	if (rawSpace !== undefined && !spaceKey) {
 		throw new HubValidationError("space must be a non-empty string");
 	}
-	const mirror = hub.mirror;
 	let resolvedSpace: HubSpaceRecord | undefined;
 	let resolvedPath: string | undefined;
 	let passAbsPath: string | undefined;
@@ -607,18 +618,14 @@ async function resolveMcpHubCheckTarget(
 						`Path '${rawAbsPath}' is outside space root '${space.rootPath}'`,
 					);
 				}
-				if (mirror) {
-					await mirror.resolveValidatedTreePath(space, relative);
-				}
+				await mirror.resolveValidatedTreePath(space, relative);
 				resolvedPath = normalizeRelativePath(relative);
 			} else {
-				if (mirror) {
-					await mirror.resolveValidatedTreePath(space, rawAbsPath);
-				}
+				await mirror.resolveValidatedTreePath(space, rawAbsPath);
 				resolvedPath = normalizeRelativePath(rawAbsPath);
 			}
 		} else if (
-			mirror?.resolveSpaceForValidatedPath &&
+			mirror.resolveSpaceForValidatedPath &&
 			isAbsolutePathString(rawAbsPath)
 		) {
 			const validated = await mirror.resolveSpaceForValidatedPath(rawAbsPath);
@@ -634,9 +641,7 @@ async function resolveMcpHubCheckTarget(
 	} else if (typeof rawPath === "string") {
 		if (spaceKey) {
 			const space = hub.pathIndex.requireSpace(spaceKey);
-			if (mirror) {
-				await mirror.resolveValidatedTreePath(space, rawPath);
-			}
+			await mirror.resolveValidatedTreePath(space, rawPath);
 			resolvedSpace = space;
 			resolvedPath = normalizeRelativePath(rawPath);
 		} else {
@@ -652,19 +657,25 @@ async function resolveMcpHubCheckTarget(
 	};
 }
 
+function requireMcpHubMirror(hub: McpHubServices): McpHubMirrorPort {
+	if (!hub.mirror) {
+		throw new McpHubPathValidationUnavailableError();
+	}
+	return hub.mirror;
+}
+
 async function validateMcpHubTreePath(
 	hub: McpHubServices,
 	rawSpace: unknown,
 	rawPath: unknown,
 ): Promise<{ space: HubSpaceRecord; path: string }> {
+	const mirror = requireMcpHubMirror(hub);
 	if (typeof rawSpace !== "string" || rawSpace.trim().length === 0) {
 		throw new HubValidationError("space must be a non-empty string");
 	}
 	const space = hub.pathIndex.requireSpace(rawSpace.trim());
 	const pathInput = typeof rawPath === "string" ? rawPath : "";
-	if (hub.mirror) {
-		await hub.mirror.resolveValidatedTreePath(space, pathInput);
-	}
+	await mirror.resolveValidatedTreePath(space, pathInput);
 	return { space, path: normalizeRelativePath(pathInput) };
 }
 
@@ -673,13 +684,13 @@ async function validateMcpHubSpacePaths(
 	rawSpace: unknown,
 	rawPaths: unknown,
 ): Promise<void> {
-	if (!hub.mirror) return;
+	const mirror = requireMcpHubMirror(hub);
 	if (typeof rawSpace !== "string" || rawSpace.trim().length === 0) return;
 	if (!Array.isArray(rawPaths)) return;
 	const space = hub.pathIndex.requireSpace(rawSpace.trim());
 	for (const rawPath of rawPaths) {
 		if (typeof rawPath !== "string") continue;
-		await hub.mirror.resolveValidatedTreePath(space, rawPath);
+		await mirror.resolveValidatedTreePath(space, rawPath);
 	}
 }
 
@@ -909,14 +920,20 @@ async function handleHubTool(
 					}
 					return result;
 				}
-				case "hub_context":
+				case "hub_context": {
+					const target = await validateMcpHubTreePath(
+						hub,
+						args.space,
+						typeof args.path === "string" ? args.path : "",
+					);
 					return hub.occupancy.context({
-						space: args.space as string,
-						...(typeof args.path === "string" ? { path: args.path } : {}),
+						space: target.space,
+						path: target.path,
 						...(typeof args.handoffLimit === "number"
 							? { handoffLimit: args.handoffLimit }
 							: {}),
 					});
+				}
 			}
 		},
 	});

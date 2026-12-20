@@ -1974,6 +1974,248 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 			planContext.plannedIntents.some((plan) => plan.value?.path === "plan-moved"),
 		).toBe(true);
 	});
+
+	it("emits directory moves with child moves without double-moving or orphaning directory claims (N-02)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-n02-");
+		const space = env.pathIndex.createSpace({
+			identifier: "n02-space",
+			rootPath: resolveCanonicalRoot(root),
+			mode: "enforce",
+		});
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "created", path: "old", kind: "dir" },
+				{ op: "created", path: "old/nested", kind: "dir" },
+				{
+					op: "created",
+					path: "old/nested/a.ts",
+					kind: "file",
+					size: 1,
+					mtime: 1,
+					contentHash: "hash-a",
+				},
+			],
+			{ emitEvents: false },
+		);
+		const nowIso = "2026-12-20T00:00:00.000Z";
+		env.occupancy.claim({
+			space,
+			paths: ["old"],
+			scope: "subtree",
+			agentId: "agent-owner",
+			nowIso,
+		});
+		env.occupancy.claim({
+			space,
+			paths: ["old/nested/a.ts"],
+			agentId: "agent-owner",
+			nowIso,
+		});
+		env.occupancy.plan({
+			space,
+			paths: ["old"],
+			scope: "subtree",
+			agentId: "agent-owner",
+			planId: "plan-dir",
+			nowIso,
+		});
+		const beforeFile = env.pathIndex.getNodeByPath(
+			space.tableId,
+			"old/nested/a.ts",
+		);
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "moved", fromPath: "old", path: "new", kind: "dir" },
+				{
+					op: "moved",
+					fromPath: "old/nested/a.ts",
+					path: "new/nested/a.ts",
+					kind: "file",
+				},
+			],
+			{ emitEvents: false },
+		);
+		expect(env.pathIndex.getNodeByPath(space.tableId, "old")).toBeNull();
+		expect(
+			env.pathIndex.getNodeByPath(space.tableId, "old/nested/a.ts"),
+		).toBeNull();
+		expect(
+			env.pathIndex.getNodeByPath(space.tableId, "new/nested/a.ts")?.id,
+		).toBe(beforeFile?.id);
+
+		const denied = env.occupancy.check({
+			space,
+			path: "new/nested/a.ts",
+			agentId: "agent-check",
+			op: "write",
+			nowIso,
+		});
+		expect(denied.decision).toBe("deny");
+		expect(
+			denied.report.violations.some(
+				(violation) =>
+					violation.path === "new" &&
+					violation.holderId === "agent-owner",
+			),
+		).toBe(true);
+		expect(
+			env.occupancy.check({
+				space,
+				path: "old/nested/a.ts",
+				agentId: "agent-check",
+				op: "write",
+				nowIso,
+			}).decision,
+		).toBe("allow");
+		const movedContext = env.occupancy.context({
+			space,
+			path: "new",
+			nowIso,
+		});
+		expect(
+			movedContext.activeClaims.some(
+				(claim) => claim.metadata?.path === "new",
+			),
+		).toBe(true);
+		expect(
+			movedContext.plannedIntents.some(
+				(plan) => plan.value?.path === "new",
+			),
+		).toBe(true);
+	});
+
+	it("cleans active destination claims and planned intents overwritten by a move (N-03)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-n03-");
+		const space = env.pathIndex.createSpace({
+			identifier: "n03-space",
+			rootPath: resolveCanonicalRoot(root),
+			mode: "enforce",
+		});
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "created", path: "src", kind: "dir" },
+				{
+					op: "created",
+					path: "src/a.ts",
+					kind: "file",
+					size: 4,
+					mtime: 1,
+					contentHash: "srch",
+				},
+				{ op: "created", path: "dst", kind: "dir" },
+				{
+					op: "created",
+					path: "dst/a.ts",
+					kind: "file",
+					size: 4,
+					mtime: 1,
+					contentHash: "dsth",
+				},
+			],
+			{ emitEvents: false },
+		);
+		const nowIso = "2026-12-20T00:00:00.000Z";
+		env.occupancy.claim({
+			space,
+			paths: ["src/a.ts"],
+			agentId: "agent-src",
+			nowIso,
+		});
+		const overwrittenClaim = env.occupancy.claim({
+			space,
+			paths: ["dst/a.ts"],
+			agentId: "agent-dst",
+			nowIso,
+		}).claims[0];
+		const sourcePlan = env.occupancy.plan({
+			space,
+			paths: ["src/a.ts"],
+			agentId: "agent-src",
+			planId: "plan-src",
+			nowIso,
+		}).plans[0];
+		const overwrittenPlan = env.occupancy.plan({
+			space,
+			paths: ["dst/a.ts"],
+			agentId: "agent-dst",
+			planId: "plan-dst",
+			nowIso,
+		}).plans[0];
+		if (!overwrittenClaim || !sourcePlan || !overwrittenPlan) {
+			throw new Error("Expected seeded claims and plans");
+		}
+
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[{ op: "moved", fromPath: "src", path: "dst", kind: "dir" }],
+			{ emitEvents: false },
+		);
+
+		const checked = env.occupancy.check({
+			space,
+			path: "dst/a.ts",
+			agentId: "agent-check",
+			op: "write",
+			nowIso,
+		});
+		expect(checked.decision).toBe("deny");
+		const holders = checked.report.violations.map(
+			(violation) => violation.holderId,
+		);
+		expect(holders).toContain("agent-src");
+		expect(holders).not.toContain("agent-dst");
+
+		const context = env.occupancy.context({
+			space,
+			path: "dst/a.ts",
+			nowIso,
+		});
+		expect(
+			context.activeClaims.map((claim) => claim.agentId),
+		).toContain("agent-src");
+		expect(
+			context.activeClaims.map((claim) => claim.agentId),
+		).not.toContain("agent-dst");
+		expect(
+			context.plannedIntents.map((plan) => plan.agentId),
+		).toContain("agent-src");
+		expect(
+			context.plannedIntents.map((plan) => plan.agentId),
+		).not.toContain("agent-dst");
+		expect(
+			context.plannedIntents.some(
+				(plan) =>
+					plan.agentId === sourcePlan.agentId &&
+					plan.planId === sourcePlan.planId &&
+					plan.value?.path === "dst/a.ts",
+			),
+		).toBe(true);
+
+		const claimRow = env.db
+			.query<{ status: string }, [string]>(
+				`SELECT status FROM agent_workspace_claims WHERE claim_id = ?`,
+			)
+			.get(overwrittenClaim.claimId);
+		expect(claimRow?.status).toBe("aborted");
+		const intentRow = env.db
+			.query<{ deleted: number | bigint; phase: string }, [string, string, string, string]>(
+				`SELECT deleted, phase FROM agent_crdt_intents
+				 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+			)
+			.get(
+				overwrittenPlan.tableId,
+				overwrittenPlan.nodeId,
+				overwrittenPlan.agentId,
+				overwrittenPlan.planId,
+			);
+		expect(Number(intentRow?.deleted)).toBe(1);
+		expect(intentRow?.phase).toBe("aborted");
+	});
 });
 
 describe("M2 Wave 1 regressions (F-09, F-14)", () => {

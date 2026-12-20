@@ -33,6 +33,7 @@ import {
 } from "@/application/security/AccessControl.js";
 import type {
 	HubSpaceRecord,
+	MirrorChange,
 	PathIndexNode,
 	PathIndexService,
 	PathNodeKind,
@@ -1895,5 +1896,140 @@ describe("M4 Wave 1 regression (F-10)", () => {
 			planCount: 1,
 		});
 		expect(subData.occupancy.nodes["src/deep/b.ts"]?.directClaimCount).toBe(1);
+	});
+});
+
+describe("M4 tree occupancy rollup scale (N-04)", () => {
+	it("computes 10,000-node tree occupancy counts in linear time", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-n04-");
+		const space = env.pathIndex.createSpace({
+			identifier: "n04-scale-space",
+			rootPath: root,
+			mode: "advisory",
+		});
+		const pad = (value: number): string => String(value).padStart(3, "0");
+		const created: MirrorChange[] = [];
+		for (let dirIndex = 0; dirIndex < 100; dirIndex += 1) {
+			const dir = `dir-${pad(dirIndex)}`;
+			created.push({
+				op: "created",
+				path: dir,
+				kind: "dir",
+				size: 0,
+				mtime: 1,
+				contentHash: "",
+			});
+			for (let fileIndex = 0; fileIndex < 99; fileIndex += 1) {
+				created.push({
+					op: "created",
+					path: `${dir}/file-${pad(fileIndex)}.ts`,
+					kind: "file",
+					size: 1,
+					mtime: 1,
+					contentHash: `h-${dirIndex}-${fileIndex}`,
+				});
+			}
+		}
+		env.pathIndex.applyMirrorChanges(space.tableId, created, {
+			emitEvents: false,
+		});
+		const indexed = env.pathIndex.listIndexedPaths(space.tableId);
+		const nodeByPath = new Map(
+			indexed.map((node) => [node.path, node] as const),
+		);
+		const nodePaths = indexed.map((node) => node.path);
+		const nowIso = "2026-12-20T00:00:00.000Z";
+		const laterIso = "2026-12-20T00:00:01.000Z";
+		const ttlMs = 60 * 60_000;
+		const claimPaths = Array.from(
+			{ length: 100 },
+			(_, index) => `dir-${pad(index)}/file-000.ts`,
+		);
+		const planPaths = Array.from(
+			{ length: 100 },
+			(_, index) => `dir-${pad(index)}/file-001.ts`,
+		);
+		const lockPaths = Array.from(
+			{ length: 100 },
+			(_, index) => `dir-${pad(index)}/file-002.ts`,
+		);
+		env.occupancy.claim({
+			space,
+			paths: claimPaths,
+			agentId: "scale-claim",
+			ttlMs,
+			nowIso,
+		});
+		env.occupancy.plan({
+			space,
+			paths: planPaths,
+			agentId: "scale-plan",
+			planId: "scale-plan",
+			ttlMs,
+			nowIso,
+		});
+		for (const lockPath of lockPaths) {
+			const node = nodeByPath.get(lockPath);
+			if (!node) throw new Error(`Missing node for ${lockPath}`);
+			env.concurrency.claimLock({
+				tableId: space.tableId,
+				nodeId: node.id,
+				ownerId: "scale-lock",
+				ttlMs,
+				nowIso,
+			});
+		}
+
+		const startedAt = performance.now();
+		const summary = env.occupancy.treeOccupancy({
+			space,
+			path: "",
+			nodePaths,
+			nowIso: laterIso,
+		});
+		const elapsedMs = performance.now() - startedAt;
+		console.log(
+			`TREE_OCCUPANCY_10K ${JSON.stringify({
+				nodes: nodePaths.length,
+				claims: summary.claimCount,
+				plans: summary.planCount,
+				locks: summary.lockCount,
+				elapsedMs,
+			})}`,
+		);
+
+		expect(summary.claimCount).toBe(100);
+		expect(summary.planCount).toBe(100);
+		expect(summary.lockCount).toBe(200);
+		expect(summary.nodes[""]).toMatchObject({
+			directClaimCount: 0,
+			subtreeClaimCount: 100,
+			directPlanCount: 0,
+			subtreePlanCount: 100,
+			subtreeLockCount: 200,
+		});
+		expect(summary.nodes["dir-000"]).toMatchObject({
+			directClaimCount: 0,
+			subtreeClaimCount: 1,
+			directPlanCount: 0,
+			subtreePlanCount: 1,
+			subtreeLockCount: 2,
+		});
+		expect(summary.nodes["dir-000/file-000.ts"]).toMatchObject({
+			directClaimCount: 1,
+			subtreeClaimCount: 1,
+			directPlanCount: 0,
+			subtreePlanCount: 0,
+			directLockCount: 1,
+		});
+		expect(summary.nodes["dir-000/file-001.ts"]).toMatchObject({
+			directClaimCount: 0,
+			subtreeClaimCount: 0,
+			directPlanCount: 1,
+			subtreePlanCount: 1,
+		});
+		expect(summary.nodes["dir-000/file-002.ts"]?.directLockCount).toBe(1);
+		expect(elapsedMs).toBeLessThan(250);
 	});
 });

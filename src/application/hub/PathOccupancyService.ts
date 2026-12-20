@@ -2251,41 +2251,73 @@ export class PathOccupancyService {
 				// Ignore malformed node paths.
 			}
 		}
-		for (const path of [...claimPaths, ...planPaths, ...lockPaths]) {
+		interface OccupancyCounts {
+			claims: number;
+			plans: number;
+			locks: number;
+		}
+		const directCounts = new Map<string, OccupancyCounts>();
+		const bumpDirect = (
+			path: string,
+			key: keyof OccupancyCounts,
+		): void => {
 			nodePathSet.add(path);
+			const counts = directCounts.get(path) ?? {
+				claims: 0,
+				plans: 0,
+				locks: 0,
+			};
+			counts[key] += 1;
+			directCounts.set(path, counts);
+		};
+		for (const path of claimPaths) bumpDirect(path, "claims");
+		for (const path of planPaths) bumpDirect(path, "plans");
+		for (const path of lockPaths) bumpDirect(path, "locks");
+		const subtreeCounts = new Map<string, OccupancyCounts>();
+		for (const [path, counts] of directCounts) {
+			let current: string | null = path;
+			while (current !== null) {
+				const bucket = subtreeCounts.get(current) ?? {
+					claims: 0,
+					plans: 0,
+					locks: 0,
+				};
+				bucket.claims += counts.claims;
+				bucket.plans += counts.plans;
+				bucket.locks += counts.locks;
+				subtreeCounts.set(current, bucket);
+				if (current === "") {
+					current = null;
+				} else {
+					const slash = current.lastIndexOf("/");
+					current = slash < 0 ? "" : current.slice(0, slash);
+				}
+			}
 		}
 		if (input.path !== undefined) nodePathSet.add(targetPath);
 		const nodes: Record<string, PathTreeOccupancyNodeRollup> = {};
 		for (const nodePath of nodePathSet) {
-			let directClaimCount = 0;
-			let directPlanCount = 0;
-			let directLockCount = 0;
-			let subtreeClaimCount = 0;
-			let subtreePlanCount = 0;
-			let subtreeLockCount = 0;
-			for (const path of claimPaths) {
-				if (path === nodePath) directClaimCount += 1;
-				if (isDescendantOrSelf(nodePath, path)) subtreeClaimCount += 1;
-			}
-			for (const path of planPaths) {
-				if (path === nodePath) directPlanCount += 1;
-				if (isDescendantOrSelf(nodePath, path)) subtreePlanCount += 1;
-			}
-			for (const path of lockPaths) {
-				if (path === nodePath) directLockCount += 1;
-				if (isDescendantOrSelf(nodePath, path)) subtreeLockCount += 1;
-			}
+			const direct = directCounts.get(nodePath) ?? {
+				claims: 0,
+				plans: 0,
+				locks: 0,
+			};
+			const subtree = subtreeCounts.get(nodePath) ?? {
+				claims: 0,
+				plans: 0,
+				locks: 0,
+			};
 			nodes[nodePath] = {
 				path: nodePath,
-				claimCount: directClaimCount,
-				planCount: directPlanCount,
-				lockCount: directLockCount,
-				directClaimCount,
-				directPlanCount,
-				directLockCount,
-				subtreeClaimCount,
-				subtreePlanCount,
-				subtreeLockCount,
+				claimCount: direct.claims,
+				planCount: direct.plans,
+				lockCount: direct.locks,
+				directClaimCount: direct.claims,
+				directPlanCount: direct.plans,
+				directLockCount: direct.locks,
+				subtreeClaimCount: subtree.claims,
+				subtreePlanCount: subtree.plans,
+				subtreeLockCount: subtree.locks,
 			};
 		}
 		return {

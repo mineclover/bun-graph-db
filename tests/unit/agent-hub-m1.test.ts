@@ -34,6 +34,7 @@ import {
 	SpaceAlreadyExistsError,
 	SpaceNotFoundError,
 } from "@/application/hub/PathIndexService.js";
+import type { PathOccupancyService } from "@/application/hub/PathOccupancyService.js";
 import {
 	SpaceMirror,
 	hashFile,
@@ -1108,6 +1109,98 @@ describe("M1 filesystem mirror watcher", () => {
 		unsubscribe();
 	});
 
+	it("keeps directory and child claims and plans attached across a real filesystem rename (N-02)", async () => {
+		const { container, pathIndex, mirror, bus } = await makeEnv();
+		const occupancy = await container.resolve<PathOccupancyService>(
+			CommonTokens.PATH_OCCUPANCY_SERVICE,
+		);
+		const root = makeTempDir("agent-hub-n02-watch-");
+		write(root, "old/nested/a.ts", "payload-a");
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "n02-watch-space",
+			rootPath: root,
+			mode: "enforce",
+		});
+		const { events, unsubscribe } = collectEvents(bus);
+		await sleep(50);
+		const beforeFile = pathIndex.getNodeByPath(
+			space.tableId,
+			"old/nested/a.ts",
+		);
+		expect(beforeFile?.id).toBeTruthy();
+		const dirClaim = occupancy.claim({
+			space,
+			paths: ["old"],
+			scope: "subtree",
+			agentId: "agent-owner",
+		}).claims[0];
+		const fileClaim = occupancy.claim({
+			space,
+			paths: ["old/nested/a.ts"],
+			agentId: "agent-owner",
+		}).claims[0];
+		const dirPlan = occupancy.plan({
+			space,
+			paths: ["old"],
+			scope: "subtree",
+			agentId: "agent-owner",
+			planId: "plan-dir",
+		}).plans[0];
+		expect(dirClaim?.metadata?.path).toBe("old");
+		expect(fileClaim?.metadata?.path).toBe("old/nested/a.ts");
+		expect(dirPlan?.value?.path).toBe("old");
+
+		renameSync(join(root, "old"), join(root, "new"));
+		await waitFor(() =>
+			events.find(
+				(event) =>
+					event.type === "path" &&
+					event.op === "moved" &&
+					event.path === "new/nested/a.ts" &&
+					event.fromPath === "old/nested/a.ts",
+			),
+		);
+		await waitFor(() =>
+			pathIndex.getNodeByPath(space.tableId, "new/nested/a.ts"),
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "old")).toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "old/nested/a.ts")).toBeNull();
+		expect(
+			pathIndex.getNodeByPath(space.tableId, "new/nested/a.ts")?.id,
+		).toBe(beforeFile?.id);
+
+		const denied = occupancy.check({
+			space,
+			path: "new/nested/a.ts",
+			agentId: "agent-check",
+			op: "write",
+		});
+		expect(denied.decision).toBe("deny");
+		expect(
+			denied.report.violations.some(
+				(violation) =>
+					violation.path === "new" &&
+					violation.holderId === "agent-owner",
+			),
+		).toBe(true);
+		expect(
+			occupancy.check({
+				space,
+				path: "old/nested/a.ts",
+				agentId: "agent-check",
+				op: "write",
+			}).decision,
+		).toBe("allow");
+		const context = occupancy.context({ space, path: "new" });
+		expect(
+			context.activeClaims.some((claim) => claim.metadata?.path === "new"),
+		).toBe(true);
+		expect(
+			context.plannedIntents.some((plan) => plan.value?.path === "new"),
+		).toBe(true);
+		unsubscribe();
+	});
+
 	it("reloads modified .gitignore via full reconciliation without spurious created events", async () => {
 		const { pathIndex, mirror, bus } = await makeEnv();
 		const root = makeTempDir();
@@ -1776,6 +1869,67 @@ describe("M1 Wave 1 regressions (F-11, F-13)", () => {
 			"md:hello",
 		]);
 		expect(pathIndex.getNodeByPath(space.tableId, "outside-link.md")).toBeNull();
+	});
+
+	it("reads zero-byte and bounded files without the 64 KiB buffer allocation (readFdUpTo)", () => {
+		const root = makeTempDir("agent-hub-readfd-");
+		const outside = makeTempDir("agent-hub-readfd-outside-");
+		const empty = write(root, "empty.bin", "");
+		const smallContent = "small-file-content";
+		const small = write(root, "small.bin", smallContent);
+		const exactContent = "0123456789";
+		const exact = write(root, "exact.bin", exactContent);
+		const over = write(root, "over.bin", `${exactContent}!`);
+		const outsideFile = write(outside, "secret.txt", "secret");
+		const link = join(root, "link.bin");
+		symlinkSync(outsideFile, link);
+		const dir = join(root, "folder");
+		mkdirSync(dir);
+
+		const emptyRead = readRegularFileNoFollow(empty, 0);
+		expect(emptyRead).toMatchObject({ ok: true, size: 0 });
+		if (!emptyRead.ok) throw new Error("Expected empty file read to succeed");
+		expect(Buffer.isBuffer(emptyRead.content)).toBe(true);
+		expect(emptyRead.content?.length).toBe(0);
+
+		const smallRead = readRegularFileNoFollow(small, 1024);
+		expect(smallRead).toMatchObject({
+			ok: true,
+			size: Buffer.byteLength(smallContent),
+		});
+		if (!smallRead.ok) throw new Error("Expected small file read to succeed");
+		expect(smallRead.content?.toString("utf8")).toBe(smallContent);
+
+		const exactRead = readRegularFileNoFollow(
+			exact,
+			Buffer.byteLength(exactContent),
+		);
+		expect(exactRead).toMatchObject({
+			ok: true,
+			size: Buffer.byteLength(exactContent),
+		});
+		if (!exactRead.ok) throw new Error("Expected exact-limit read to succeed");
+		expect(exactRead.content?.toString("utf8")).toBe(exactContent);
+
+		expect(
+			readRegularFileNoFollow(over, Buffer.byteLength(exactContent)),
+		).toMatchObject({
+			ok: true,
+			size: Buffer.byteLength(exactContent) + 1,
+			content: null,
+		});
+		expect(readRegularFileNoFollow(join(root, "missing.bin"), 10)).toEqual({
+			ok: false,
+			reason: "missing",
+		});
+		expect(readRegularFileNoFollow(dir, 10)).toEqual({
+			ok: false,
+			reason: "not-regular",
+		});
+		expect(readRegularFileNoFollow(link, 10)).toEqual({
+			ok: false,
+			reason: "symlink",
+		});
 	});
 
 	it("removes indexed nodes and subtrees when a watcher candidate becomes a symlink (F-11)", async () => {
