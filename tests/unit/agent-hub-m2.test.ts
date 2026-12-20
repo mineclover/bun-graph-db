@@ -1790,3 +1790,188 @@ describe("M2 portability and exports", () => {
 		expect(indexSource).not.toContain("SpaceMirror");
 	});
 });
+
+describe("M2 P1 regressions (F-03, F-04)", () => {
+	it("does not truncate active claims at 500 during check, claim, abort-all, or counts (F-03)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-f03-");
+		const { space } = env.mirror.registerAndScanSpace({
+			identifier: "f03-space",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		});
+
+		const ownedFile = env.occupancy.claim({
+			space,
+			paths: ["target.txt"],
+			agentId: "agent-a",
+			nowIso: "2026-12-20T00:00:00.000Z",
+		});
+		const ownedDir = env.occupancy.claim({
+			space,
+			paths: ["d"],
+			scope: "subtree",
+			agentId: "agent-a",
+			nowIso: "2026-12-20T00:00:01.000Z",
+		});
+		expect(ownedFile.claims).toHaveLength(1);
+		expect(ownedDir.claims).toHaveLength(1);
+
+		const extraPaths = Array.from(
+			{ length: 505 },
+			(_, idx) => `bulk/file-${String(idx).padStart(3, "0")}.ts`,
+		);
+		env.occupancy.claim({
+			space,
+			paths: extraPaths,
+			agentId: "agent-b",
+			nowIso: "2026-12-20T00:00:02.000Z",
+		});
+
+		const checkResult = env.occupancy.check({
+			space,
+			path: "target.txt",
+			agentId: "agent-c",
+			op: "write",
+			nowIso: "2026-12-20T00:01:00.000Z",
+		});
+		expect(checkResult.decision).toBe("deny");
+		expect(checkResult.report.violations[0]?.holderId).toBe("agent-a");
+
+		expect(() =>
+			env.occupancy.claim({
+				space,
+				paths: ["d/x.txt"],
+				agentId: "agent-c",
+				nowIso: "2026-12-20T00:01:00.000Z",
+			}),
+		).toThrowError(PathClaimConflictError);
+
+		expect(
+			env.occupancy.getActiveCounts("2026-12-20T00:01:00.000Z").claims,
+		).toBe(507);
+
+		const aborted = env.occupancy.abort({
+			space,
+			agentId: "agent-a",
+			all: true,
+			nowIso: "2026-12-20T00:01:00.000Z",
+		});
+		expect(aborted.claims).toHaveLength(2);
+	});
+
+	it("updates active claim and plan metadata paths atomically on file and directory moves (F-04)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-f04-");
+		const space = env.pathIndex.createSpace({
+			identifier: "f04-space",
+			rootPath: resolveCanonicalRoot(root),
+			mode: "enforce",
+		});
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "created", path: "src", kind: "dir" },
+				{ op: "created", path: "src/a.ts", kind: "file", size: 1, mtime: 1 },
+				{ op: "created", path: "SRC", kind: "dir" },
+				{ op: "created", path: "SRC/b.ts", kind: "file", size: 1, mtime: 1 },
+				{ op: "created", path: "single", kind: "dir" },
+				{ op: "created", path: "single/old.ts", kind: "file", size: 1, mtime: 1 },
+				{ op: "created", path: "plan-dir", kind: "dir" },
+				{ op: "created", path: "plan-dir/p.ts", kind: "file", size: 1, mtime: 1 },
+			],
+			{ emitEvents: false },
+		);
+
+		const nowIso = "2026-12-20T00:00:00.000Z";
+		env.occupancy.claim({
+			space,
+			paths: ["src", "SRC", "single/old.ts"],
+			agentId: "agent-a",
+			nowIso,
+		});
+		env.occupancy.plan({
+			space,
+			paths: ["plan-dir"],
+			agentId: "agent-a",
+			nowIso,
+		});
+
+		env.pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "moved", fromPath: "src", path: "moved", kind: "dir" },
+				{ op: "moved", fromPath: "single/old.ts", path: "single/new.ts", kind: "file" },
+				{ op: "moved", fromPath: "plan-dir", path: "plan-moved", kind: "dir" },
+			],
+			{ emitEvents: false },
+		);
+
+		const movedDirDeny = env.occupancy.check({
+			space,
+			path: "moved/a.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso,
+		});
+		expect(movedDirDeny.decision).toBe("deny");
+		expect(movedDirDeny.report.violations[0]?.path).toBe("moved");
+
+		const oldDirAllow = env.occupancy.check({
+			space,
+			path: "src/a.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso,
+		});
+		expect(oldDirAllow.decision).toBe("allow");
+
+		const upperStillDenied = env.occupancy.check({
+			space,
+			path: "SRC/b.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso,
+		});
+		expect(upperStillDenied.decision).toBe("deny");
+		expect(upperStillDenied.report.violations[0]?.path).toBe("SRC");
+
+		const movedFileDeny = env.occupancy.check({
+			space,
+			path: "single/new.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso,
+		});
+		expect(movedFileDeny.decision).toBe("deny");
+		expect(movedFileDeny.report.violations[0]?.path).toBe("single/new.ts");
+
+		const oldFileAllow = env.occupancy.check({
+			space,
+			path: "single/old.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso,
+		});
+		expect(oldFileAllow.decision).toBe("allow");
+
+		const movedContext = env.occupancy.context({
+			space,
+			path: "moved/a.ts",
+			nowIso,
+		});
+		expect(
+			movedContext.activeClaims.some((claim) => claim.metadata?.path === "moved"),
+		).toBe(true);
+
+		const planContext = env.occupancy.context({
+			space,
+			path: "plan-moved",
+			nowIso,
+		});
+		expect(
+			planContext.plannedIntents.some((plan) => plan.value?.path === "plan-moved"),
+		).toBe(true);
+	});
+});

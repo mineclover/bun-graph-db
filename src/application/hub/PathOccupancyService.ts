@@ -30,12 +30,12 @@ import type {
 import type { WorkspaceEventSink } from "@/application/services/WorkspaceEvents.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
-	escapeSqlLike,
 	HubValidationError,
 	isAbsolutePathString,
 	isDescendantOrSelf,
 	normalizeRelativePath,
 	PathOutsideSpaceError,
+	subtreePathRange,
 } from "./PathNormalization.js";
 import {
 	type ExtractedAnchor,
@@ -716,12 +716,19 @@ export class PathOccupancyService {
 		const seen = new Set<string>();
 		const claims: WorkspaceClaimRecord[] = [];
 		for (const key of this.spaceTableKeys(space)) {
-			for (const claim of this.workspace.listClaims({
-				tableId: key,
-				includeReleased: options.includeReleased,
-				nowIso: options.nowIso,
-				limit: options.limit,
-			})) {
+			const listed =
+				options.includeReleased !== true && options.limit === undefined
+					? this.workspace.listActiveClaims({
+							tableId: key,
+							nowIso: options.nowIso,
+						})
+					: this.workspace.listClaims({
+							tableId: key,
+							includeReleased: options.includeReleased,
+							nowIso: options.nowIso,
+							limit: options.limit,
+						});
+			for (const claim of listed) {
 				if (seen.has(claim.claimId)) continue;
 				seen.add(claim.claimId);
 				claims.push(claim);
@@ -1053,12 +1060,16 @@ export class PathOccupancyService {
 				.get(tableId);
 			return Boolean(row);
 		}
+		const { lower, upper } = subtreePathRange(relPath);
 		const row = this.db
-			.query<{ found: number }, [string, string]>(
+			.query<{ found: number }, [string, string, string]>(
 				`SELECT 1 AS found FROM nodes
-				 WHERE table_id = ? AND content LIKE ? ESCAPE '\\' LIMIT 1`,
+				 WHERE table_id = ?
+				   AND content COLLATE BINARY >= ?
+				   AND content COLLATE BINARY < ?
+				 LIMIT 1`,
 			)
-			.get(tableId, `${escapeSqlLike(relPath)}/%`);
+			.get(tableId, lower, upper);
 		return Boolean(row);
 	}
 
@@ -1167,7 +1178,7 @@ export class PathOccupancyService {
 					// rejects overlapping claims from another plan of the same
 					// agent. Supersede those own claims before claiming again.
 					const ownClaims = this.workspace
-						.listClaims({
+						.listActiveClaims({
 							tableId: space.tableId,
 							nodeId: node.id,
 							nowIso: now.nowIso,

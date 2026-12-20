@@ -1725,6 +1725,37 @@ export class AgentWorkspaceCrdtService {
 	}
 
 	/**
+	 * Lists every live (unexpired `claimed`/`updating`) claim without the handoff
+	 * history cap so occupancy overlap checks, counts, and abort-all stay exact.
+	 */
+	listActiveClaims(
+		options: { tableId?: string; nodeId?: string; nowIso?: string } = {},
+	): WorkspaceClaimRecord[] {
+		this.ensureSchema();
+		const { nowMs } = resolveNow(options.nowIso);
+		const conds: string[] = ["status IN ('claimed', 'updating')"];
+		const params: string[] = [];
+		if (options.tableId) {
+			conds.push("table_id = ?");
+			params.push(options.tableId);
+		}
+		if (options.nodeId) {
+			conds.push("node_id = ?");
+			params.push(options.nodeId);
+		}
+		const rows = this.db
+			.query<WorkspaceClaimRow, string[]>(
+				`SELECT * FROM agent_workspace_claims
+				 WHERE ${conds.join(" AND ")}
+				 ORDER BY updated_at DESC, lamport DESC`,
+			)
+			.all(...params);
+		return rows
+			.filter((row) => !isExpired(row.expires_at, nowMs))
+			.map((row) => toClaimRecord(row, nowMs));
+	}
+
+	/**
 	 * Returns the consolidated agent-facing context brief for a table, node, or
 	 * specific property: live occupancy claims, live planned intents, finished or
 	 * lapsed claims as handoffs, all merged CRDT registers, and overlap conflicts
