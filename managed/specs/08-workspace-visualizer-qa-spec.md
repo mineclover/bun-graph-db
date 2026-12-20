@@ -38,7 +38,7 @@ invariants:
 ```yaml meta
 id: REQ-WVIS-002
 ttscReqId: REQ-WVIS-002
-status: planned
+status: implemented
 requires: REQ-WVIS-001
 layer: verification
 responsibility: 임시 SQLite 복사본을 물린 serve-visualizer.mjs에 대해 실브라우저로 CRDT 경합·드로어·테마·필터·콘솔 무결성을 검증
@@ -61,7 +61,7 @@ invariants:
 ```yaml meta
 id: REQ-WVIS-003
 ttscReqId: REQ-WVIS-003
-status: partial
+status: implemented
 requires: REQ-WVIS-001, REQ-WS-003
 layer: external-consumer
 responsibility: preview-html.ts에 선택형 SSE 스트림 구독을 추가해 변경 발생 즉시 뷰어 상태를 갱신하고 SSE 미지원 서버에서는 기존 폴링으로 안전 폴백
@@ -74,7 +74,7 @@ invariants:
 **구현 현황**:
 
 - 완료 (`tfg-toolkit` `66eb75e`): `packages/template-table-bridge/src/preview-html.ts`에 `TablePreviewHtmlOptions.liveSse?: boolean`, `liveEventsPath?: string`, 150ms 디바운스 갱신, `1s -> 15s` 지수 백오프 재연결, 폴링 폴백, `Pause/Resume` 연동 완료 (`vitest` 60/60).
-- 잔여: `gpt_space/projects/identifier-matrix/serve-visualizer.mjs`에 `handleWorkspaceEventStream` 연결(선택형 `WorkspaceEventBus` 공유) 또는 `bun-graph-db` 본체 서버 직접 연동.
+- 완료 (`identifier-matrix` `f688fff`): `serve-visualizer.mjs`에 `streamWorkspaceEvents` 기반 `GET /api/workspace/events` SSE 라우트(POST `405`, 인프로세스 이벤트 버스 공유, `liveSse: true`) 연결 및 브라우저 `Live SSE CRDT` 연동 확인.
 
 ### REQ-WVIS-004 — 생태계 거버넌스·의존성 잔여 정렬
 
@@ -96,8 +96,8 @@ invariants:
 | --- | --- | --- |
 | `OFL-` Gate 2/3 등록 | 사용자 승인 대기 (`OFL-1..11` vs `00/07A/07B` 정규식 완화) | `spec-management-platform`·`google-tools`·parity 테스트 원자적 반영 |
 | Tier 0-5 권위 슬러그 및 교차 표기 | `gpt_space/projects/IDENTIFIER-SYSTEM.md` 초안 | 옵션 A/B/C/D 확정 및 파서(`categorizeScheme`/`isExternalLink`) 정렬 |
-| `identifier-matrix` `needs-audit` 6건 | `MR/MC/CM`, `DRIVE-*`, `STS-005`, `T001..T144` | Space 원본/외부 원장 대조 후 `verified` 전환 |
-| `bun-graph-db/package.json` `file:` 경로 | `@oa-sdk/openapi-projection-contract` 경로 정합성 확인 필요 | 클린 `pnpm install` 및 `pnpm run check:static` 정상 통과 |
+| `identifier-matrix` `needs-audit` 4건 (외부 의존) | `MR-*`/`MC-*`/`CM-*`(비공개 Google Sheet `gid=110`/`116`), `STS-005`(Space 원본 `3/25`↔`10/25`) — `T45-004`·`T45-056`은 `1f04231`에서 `verified` 전환 완료 | 외부 원장/Space 원본 갱신 후 `verified` 전환 |
+| `bun-graph-db/package.json` `file:` 경로 | 해소됨 (`"@oa-sdk/openapi-projection-contract": "0.2.0"`) | 완료 |
 
 ---
 
