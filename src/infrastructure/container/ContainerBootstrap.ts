@@ -84,16 +84,24 @@ export async function resetContainer(): Promise<void> {
   await disposeContainer()
 }
 
+export interface CreateTestContainerOptions {
+  /** SQLite file path; defaults to an in-memory database. */
+  databasePath?: string
+}
+
 /**
- * Create an isolated test container backed by an in-memory SQLite database.
+ * Create an isolated test container backed by an in-memory SQLite database,
+ * or by a real file database when `databasePath` is provided.
  */
-export async function createTestContainer(): Promise<DIContainer> {
+export async function createTestContainer(
+  options: CreateTestContainerOptions = {},
+): Promise<DIContainer> {
   const container = new DIContainer()
 
   registerCoreModule(container)
   registerDatabaseModule(container)
   container.registerSingleton(DatabaseTokens.DATABASE_CONFIG, async () => ({
-    url: ':memory:',
+    url: options.databasePath ?? ':memory:',
     type: 'sqlite' as const,
   }))
   registerRepositoryModule(container)
