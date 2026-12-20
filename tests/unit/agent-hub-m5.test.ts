@@ -128,6 +128,43 @@ async function makeEnv(): Promise<TestEnv> {
 	};
 }
 
+/**
+ * macOS FSEvents streams opened when child watchers are promoted after the
+ * owner root closes need a short warm-up before they deliver the first event.
+ * Probe with a scratch file (retrying with fresh content if the initial event
+ * lands before the stream is ready) until the promoted space observes it.
+ */
+async function waitForPromotedWatcher(
+	env: TestEnv,
+	space: HubSpaceRecord,
+	root: string,
+	probeName = "watcher-probe.md",
+): Promise<void> {
+	const probePath = join(root, probeName);
+	const deadline = Date.now() + 5_000;
+	let attempt = 0;
+	while (Date.now() < deadline) {
+		attempt += 1;
+		const content = `# watcher probe ${attempt}\n`;
+		writeFileSync(probePath, content, "utf8");
+		const expectedHash = sha256Hex(content);
+		const attemptDeadline = Date.now() + 350;
+		while (Date.now() < attemptDeadline) {
+			if (
+				env.pathIndex.getNodeByPath(space.tableId, probeName)?.contentHash ===
+				expectedHash
+			) {
+				return;
+			}
+			await sleep(15);
+		}
+		await sleep(40);
+	}
+	throw new Error(
+		`Timed out waiting for promoted watcher on '${space.identifier}'`,
+	);
+}
+
 interface SpaceOptions {
 	identifier?: string;
 	mode?: "advisory" | "enforce";
@@ -1674,7 +1711,8 @@ describe("M5 multi-space watch consolidation", () => {
 			activeOsWatchers: 2,
 			reusedWatchers: 1,
 		});
-		await sleep(40);
+		await waitForPromotedWatcher(env, spaceA, aRoot);
+		await waitForPromotedWatcher(env, spaceB, bRoot);
 		const rootTargetBefore = env.pathIndex.getNodeByPath(
 			rootSpace.tableId,
 			"a/deep/target.ts",
