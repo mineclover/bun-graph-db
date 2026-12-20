@@ -1351,9 +1351,12 @@ function classifyApiAccess(
 	requiresGlobalScope: boolean;
 } {
 	const upper = method.toUpperCase();
+	const isHubSpaceSettingsPatch =
+		upper === "PATCH" && /^\/api\/hub\/spaces\/[^/]+$/.test(pathname);
 	if (
 		isRestAdminRoute(method, pathname) ||
-		(pathname === "/api/hub/spaces" && upper !== "GET")
+		(pathname === "/api/hub/spaces" && upper !== "GET") ||
+		isHubSpaceSettingsPatch
 	) {
 		return {
 			action: "admin",

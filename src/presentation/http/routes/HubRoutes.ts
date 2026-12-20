@@ -12,6 +12,10 @@ import {
 	PathOutsideSpaceError,
 } from "@/application/hub/PathNormalization.js";
 import {
+	type ExtractedAnchor,
+	normalizeAnchorName,
+} from "@/application/hub/AnchorExtractor.js";
+import {
 	type HubSpaceRecord,
 	PathNotFoundError,
 	SpaceAlreadyExistsError,
@@ -19,6 +23,7 @@ import {
 	type PathIndexService,
 	type RegisterHubSpaceInput,
 	type RegisterAndScanSpaceResult,
+	type UpdateHubSpaceSettingsInput,
 } from "@/application/hub/PathIndexService.js";
 import {
 	type HubCheckDecision,
@@ -58,6 +63,10 @@ export interface HubMirrorPort {
 	resolveSpaceForValidatedPath?(
 		absPath: string,
 	): ResolvedHubSpacePath | null | Promise<ResolvedHubSpacePath | null>;
+	extractAnchors?(
+		space: HubSpaceRecord | string,
+		path: string,
+	): ExtractedAnchor[] | Promise<ExtractedAnchor[]>;
 }
 
 export interface HubRouteDependencies {
@@ -309,6 +318,9 @@ export async function handleHubRoute(
 	const isHubCheck = pathname === "/api/hub/check";
 	const isHubContext = pathname === "/api/hub/context";
 	const isHubReportWrite = pathname === "/api/hub/report-write";
+	const isHubAnchors = pathname === "/api/hub/anchors";
+	const spaceSettingsMatch = /^\/api\/hub\/spaces\/([^/]+)$/.exec(pathname);
+	const isHubSpaceSettings = spaceSettingsMatch !== null;
 	const isM2Route =
 		isHubPlan ||
 		isHubClaim ||
@@ -323,6 +335,8 @@ export async function handleHubRoute(
 		!isHubBoard &&
 		!isHubTree &&
 		!isHubEvents &&
+		!isHubAnchors &&
+		!isHubSpaceSettings &&
 		!isM2Route
 	) {
 		return null;
@@ -377,6 +391,9 @@ export async function handleHubRoute(
 				if (body.ignoreGlobs !== undefined) {
 					input.ignoreGlobs = body.ignoreGlobs as readonly string[];
 				}
+				if (body.requireLease !== undefined) {
+					input.requireLease = body.requireLease as boolean;
+				}
 				if (typeof body.autoWatch === "boolean") {
 					input.autoWatch = body.autoWatch;
 				}
@@ -384,6 +401,61 @@ export async function handleHubRoute(
 				return jsonResponse({ success: true, data }, 201);
 			}
 			return methodNotAllowed();
+		}
+
+		if (isHubSpaceSettings && spaceSettingsMatch) {
+			if (method !== "PATCH") return methodNotAllowed();
+			const body = await parseJsonObject(request);
+			if (!body) {
+				return validationError("Request body must be a valid JSON object.");
+			}
+			const rawSpaceKey = spaceSettingsMatch[1] ?? "";
+			let spaceKey = rawSpaceKey;
+			try {
+				spaceKey = decodeURIComponent(rawSpaceKey);
+			} catch {
+				spaceKey = rawSpaceKey;
+			}
+			const settings: UpdateHubSpaceSettingsInput = {};
+			if (body.mode !== undefined) {
+				settings.mode =
+					body.mode as UpdateHubSpaceSettingsInput["mode"];
+			}
+			if (body.requireLease !== undefined) {
+				settings.requireLease = body.requireLease as boolean;
+			}
+			if (body.ignoreGlobs !== undefined) {
+				settings.ignoreGlobs = body.ignoreGlobs as readonly string[];
+			}
+			const data = pathIndex.updateSpaceSettings(spaceKey, settings);
+			return jsonResponse({ success: true, data });
+		}
+
+		if (isHubAnchors) {
+			if (method !== "GET") return methodNotAllowed();
+			const spaceKey = url.searchParams.get("space")?.trim() ?? "";
+			if (spaceKey.length === 0) {
+				throw new HubValidationError("space query parameter is required");
+			}
+			const space = pathIndex.requireSpace(spaceKey);
+			const rawPath = url.searchParams.get("path") ?? "";
+			await mirror.resolveValidatedTreePath(space, rawPath);
+			const path = normalizeRelativePath(rawPath);
+			if (!mirror.extractAnchors) {
+				return jsonResponse(
+					{
+						success: false,
+						error: "Anchor extraction is not configured",
+						code: "NOT_IMPLEMENTED",
+					},
+					501,
+				);
+			}
+			const anchors = await mirror.extractAnchors(space, path);
+			return jsonResponse({
+				success: true,
+				data: { space, path, anchors },
+			});
 		}
 
 		if (isHubBoard) {
@@ -608,6 +680,7 @@ export async function handleHubRoute(
 				notice: body.notice as string | undefined,
 				ttlMs: body.ttlMs as number | undefined,
 				properties: body.properties as string[] | undefined,
+				anchors: body.anchors as string[] | undefined,
 				scope: body.scope as Parameters<PathOccupancyService["plan"]>[0]["scope"],
 				nowIso: optionalNowIso(body.nowIso),
 			});
@@ -620,12 +693,65 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			let anchorSnapshots = body.anchorSnapshots as
+				| Record<string, string>
+				| undefined;
+			if (
+				anchorSnapshots === undefined &&
+				Array.isArray(body.anchors) &&
+				mirror.extractAnchors &&
+				typeof body.space === "string" &&
+				body.space.trim().length > 0 &&
+				Array.isArray(body.paths)
+			) {
+				try {
+					const space = pathIndex.requireSpace(body.space.trim());
+					const wanted = new Set(
+						body.anchors
+							.filter(
+								(anchor): anchor is string =>
+									typeof anchor === "string",
+							)
+							.map(normalizeAnchorName)
+							.filter((anchor) => anchor.length > 0),
+					);
+					const captured: Record<string, string> = {};
+					for (const rawPath of body.paths) {
+						if (typeof rawPath !== "string") continue;
+						let relPath: string;
+						try {
+							relPath = normalizeRelativePath(rawPath);
+						} catch {
+							continue;
+						}
+						const anchors = await mirror.extractAnchors(
+							space,
+							relPath,
+						);
+						for (const anchor of anchors) {
+							if (
+								wanted.size === 0 ||
+								wanted.has(anchor.name)
+							) {
+								captured[anchor.name] = anchor.contentHash;
+							}
+						}
+					}
+					if (Object.keys(captured).length > 0) {
+						anchorSnapshots = captured;
+					}
+				} catch {
+					// Leave snapshots unset; claim validation still runs below.
+				}
+			}
 			const data = occupancy.claim({
 				space: body.space as string,
 				paths: body.paths as string[],
-				agentId: body.agentId as string,
+                agentId: body.agentId as string,
 				scope: body.scope as Parameters<PathOccupancyService["claim"]>[0]["scope"],
 				properties: body.properties as string[] | undefined,
+				anchors: body.anchors as string[] | undefined,
+				anchorSnapshots,
 				ttlMs: body.ttlMs as number | undefined,
 				notice: body.notice as string | undefined,
 				planId: body.planId as string | undefined,
@@ -763,6 +889,9 @@ export async function handleHubRoute(
 					: {}),
 				...(body.properties !== undefined
 					? { properties: body.properties as string[] }
+					: {}),
+				...(body.anchors !== undefined
+					? { anchors: body.anchors as string[] }
 					: {}),
 				...(resolvedSpace ? { space: resolvedSpace } : {}),
 				...(resolvedPath !== undefined ? { path: resolvedPath } : {}),

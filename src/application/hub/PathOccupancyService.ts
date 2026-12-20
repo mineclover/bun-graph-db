@@ -38,6 +38,10 @@ import {
 	PathOutsideSpaceError,
 } from "./PathNormalization.js";
 import {
+	type ExtractedAnchor,
+	normalizeAnchorName,
+} from "./AnchorExtractor.js";
+import {
 	type HubSpaceRecord,
 	type PathIndexNode,
 	type PathIndexService,
@@ -66,6 +70,7 @@ export interface PathOccupancyViolation extends OccupancyViolation {
 
 export type PathOccupancyReport = OccupancyReport & {
 	violations: PathOccupancyViolation[];
+	reason?: "LEASE_REQUIRED";
 };
 
 export interface PathClaimConflict {
@@ -111,6 +116,7 @@ export interface HubPlanInput {
 	notice?: string;
 	ttlMs?: number;
 	properties?: readonly string[];
+	anchors?: readonly string[];
 	scope?: PathOccupancyScope;
 	nowIso?: string;
 }
@@ -121,6 +127,8 @@ export interface HubClaimInput {
 	agentId: string;
 	scope?: PathOccupancyScope;
 	properties?: readonly string[];
+	anchors?: readonly string[];
+	anchorSnapshots?: Record<string, string>;
 	ttlMs?: number;
 	notice?: string;
 	planId?: string;
@@ -159,6 +167,7 @@ export interface HubCheckInput {
 	op: HubCheckOp;
 	mode?: OccupancyMode;
 	properties?: readonly string[];
+	anchors?: readonly string[];
 	nowIso?: string;
 }
 
@@ -199,6 +208,32 @@ export interface HubCheckResult {
 	op: HubCheckOp;
 	decision: HubCheckDecision;
 	report: PathOccupancyReport;
+	reason?: "LEASE_REQUIRED";
+}
+
+export interface AnchorRenameRecord {
+	claimId: string;
+	from: string;
+	to: string;
+	reason: "content-hash-match";
+}
+
+export interface AnchorMissingRecord {
+	claimId: string;
+	anchors: string[];
+}
+
+export interface ReconcileAnchorsOptions {
+	nowIso?: string;
+}
+
+export interface HubReconcileAnchorsResult {
+	space: HubSpaceRecord;
+	path: string;
+	claims: WorkspaceClaimRecord[];
+	renamedAnchors: AnchorRenameRecord[];
+	missingAnchors: AnchorMissingRecord[];
+	updatedClaimIds: string[];
 }
 
 export interface HubContextResult {
@@ -327,17 +362,138 @@ function normalizeIdList(value: unknown, field: string): string[] {
 	return result;
 }
 
-function normalizeProperties(value: unknown): string[] {
-	if (value === undefined) {
+function normalizeInputProperties(
+	properties: unknown,
+	anchors: unknown,
+): string[] {
+	if (properties === undefined && anchors === undefined) {
 		return normalizePropertyScope(undefined);
 	}
 	if (
-		!Array.isArray(value) ||
-		value.some((item) => typeof item !== "string")
+		properties !== undefined &&
+		(!Array.isArray(properties) ||
+			properties.some((item) => typeof item !== "string"))
 	) {
 		throw new HubValidationError("properties must be an array of strings");
 	}
-	return normalizePropertyScope(value as string[]);
+	if (
+		anchors !== undefined &&
+		(!Array.isArray(anchors) ||
+			anchors.some((item) => typeof item !== "string"))
+	) {
+		throw new HubValidationError("anchors must be an array of strings");
+	}
+	const combined: string[] = [];
+	if (Array.isArray(properties)) combined.push(...(properties as string[]));
+	if (Array.isArray(anchors)) combined.push(...(anchors as string[]));
+	return normalizePropertyScope(combined);
+}
+
+function normalizeAnchorSnapshotsInput(
+	value: unknown,
+): Record<string, string> | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new HubValidationError(
+			"anchorSnapshots must be an object mapping anchor names to content hashes",
+		);
+	}
+	const result: Record<string, string> = {};
+	for (const [rawKey, rawValue] of Object.entries(
+		value as Record<string, unknown>,
+	)) {
+		if (typeof rawValue !== "string") {
+			throw new HubValidationError("anchorSnapshots values must be strings");
+		}
+		const key = normalizeAnchorName(rawKey);
+		if (key.length === 0) continue;
+		result[key] = rawValue;
+	}
+	return result;
+}
+
+function readAnchorSnapshots(value: unknown): Record<string, string> {
+	const result: Record<string, string> = {};
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		return result;
+	}
+	for (const [rawKey, rawValue] of Object.entries(
+		value as Record<string, unknown>,
+	)) {
+		if (typeof rawValue !== "string") continue;
+		const key = normalizeAnchorName(rawKey);
+		if (key.length === 0) continue;
+		result[key] = rawValue;
+	}
+	return result;
+}
+
+function readRenamedAnchors(
+	value: unknown,
+): Array<{ from: string; to: string; reason: "content-hash-match" }> {
+	if (!Array.isArray(value)) return [];
+	const result: Array<{
+		from: string;
+		to: string;
+		reason: "content-hash-match";
+	}> = [];
+	for (const item of value) {
+		if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+		const record = item as Record<string, unknown>;
+		if (
+			typeof record.from !== "string" ||
+			typeof record.to !== "string" ||
+			record.reason !== "content-hash-match"
+		) {
+			continue;
+		}
+		result.push({
+			from: record.from,
+			to: record.to,
+			reason: "content-hash-match",
+		});
+	}
+	return result;
+}
+
+function readMissingAnchors(value: unknown): string[] {
+	if (!Array.isArray(value)) return [];
+	const result: string[] = [];
+	for (const item of value) {
+		if (typeof item === "string" && item.length > 0 && !result.includes(item)) {
+			result.push(item);
+		}
+	}
+	return result;
+}
+
+function sameStringList(
+	left: readonly string[],
+	right: readonly string[],
+): boolean {
+	return (
+		left.length === right.length &&
+		left.every((value, index) => value === right[index])
+	);
+}
+
+function sameSnapshotRecord(
+	left: Record<string, string>,
+	right: Record<string, string>,
+	leftKeys: readonly string[],
+	rightKeys: readonly string[],
+): boolean {
+	if (leftKeys.length !== rightKeys.length) return false;
+	const leftSorted = [...leftKeys].sort();
+	const rightSorted = [...rightKeys].sort();
+	if (!sameStringList(leftSorted, rightSorted)) return false;
+	for (const key of leftKeys) {
+		if ((left[key] ?? "") !== (right[key] ?? "")) return false;
+	}
+	for (const key of rightKeys) {
+		if (left[key] === undefined && right[key] !== undefined) return false;
+	}
+	return true;
 }
 
 function resolvePathTtlMs(value: unknown, fallback: number): number {
@@ -875,7 +1031,7 @@ export class PathOccupancyService {
 		const agentId = requireNonEmptyString(input.agentId, "agentId");
 		const requestedScope = parseOptionalScope(input.scope);
 		const ttlMs = resolvePathTtlMs(input.ttlMs, DEFAULT_PLAN_TTL_MS);
-		const properties = normalizeProperties(input.properties);
+		const properties = normalizeInputProperties(input.properties, input.anchors);
 		const notice = readOptionalString(input.notice, "notice");
 		const planId =
 			input.planId !== undefined
@@ -922,7 +1078,8 @@ export class PathOccupancyService {
 		const paths = normalizePathList(input.paths);
 		const agentId = requireNonEmptyString(input.agentId, "agentId");
 		const requestedScope = parseOptionalScope(input.scope);
-		const properties = normalizeProperties(input.properties);
+		const properties = normalizeInputProperties(input.properties, input.anchors);
+		const anchorSnapshots = normalizeAnchorSnapshotsInput(input.anchorSnapshots);
 		const ttlMs = resolvePathTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const notice = readOptionalString(input.notice, "notice");
 		const planId =
@@ -997,6 +1154,31 @@ export class PathOccupancyService {
 							nowIso: now.nowIso,
 						});
 					}
+					let effectiveSnapshots = anchorSnapshots;
+					if (
+						!properties.includes(WILDCARD_PROPERTY) &&
+						effectiveSnapshots === undefined
+					) {
+						const samePlanClaim = ownClaims.find(
+							(ownClaim) => ownClaim.planId === planId,
+						);
+						const existingSnapshots = readAnchorSnapshots(
+							samePlanClaim?.metadata?.anchorSnapshots,
+						);
+						if (Object.keys(existingSnapshots).length > 0) {
+							effectiveSnapshots = existingSnapshots;
+						}
+					}
+					const claimMetadata: Record<string, unknown> = {
+						scope,
+						path: target.path,
+					};
+					if (
+						!properties.includes(WILDCARD_PROPERTY) &&
+						effectiveSnapshots !== undefined
+					) {
+						claimMetadata.anchorSnapshots = { ...effectiveSnapshots };
+					}
 					const result = this.workspace.claimWorkspace({
 						tableId: space.tableId,
 						nodeId: node.id,
@@ -1005,7 +1187,7 @@ export class PathOccupancyService {
 						properties,
 						ttlMs,
 						notice,
-						metadata: { scope, path: target.path },
+						metadata: claimMetadata,
 						nowIso: now.nowIso,
 					});
 					claims.push(result.claim);
@@ -1192,7 +1374,7 @@ export class PathOccupancyService {
 		if (input.mode !== undefined && !isOccupancyMode(input.mode)) {
 			throw new HubValidationError("mode must be one of: advisory, enforce");
 		}
-		const properties = normalizeProperties(input.properties);
+		const properties = normalizeInputProperties(input.properties, input.anchors);
 		const now = resolveNow(input.nowIso);
 
 		let space: HubSpaceRecord | null =
@@ -1249,8 +1431,34 @@ export class PathOccupancyService {
 			this.concurrency.getOccupancyMode(),
 		);
 		const effectiveMode = resolveOccupancyMode(serverMode, input.mode);
+		let finalViolations = violations;
+		let leaseRequired = false;
+		if (
+			violations.length === 0 &&
+			effectiveMode === "enforce" &&
+			space.requireLease === true &&
+			!this.hasOwnCoveringLease(entries, agentId, relPath, properties)
+		) {
+			leaseRequired = true;
+			finalViolations = [
+				{
+					kind: "workspace-claim",
+					tableId: space.tableId,
+					nodeId: targetNode?.id ?? "",
+					holderId: "lease-required",
+					holderClaimId: null,
+					holderPlanId: null,
+					path: relPath,
+					requestedPath: relPath,
+					scope: targetScope,
+					overlappingProperties: properties,
+					notice: "Space requires an active lease before writing",
+					expiresAt: "",
+				},
+			];
+		}
 		const decision: HubCheckDecision =
-			violations.length === 0
+			finalViolations.length === 0
 				? "allow"
 				: effectiveMode === "advisory"
 					? "warn"
@@ -1260,15 +1468,478 @@ export class PathOccupancyService {
 			mode: effectiveMode,
 			dryRun: true,
 			properties,
-			violations,
+			violations: finalViolations,
 		});
 		return {
 			space,
 			path: relPath,
 			op: input.op,
 			decision,
-			report: { ...report, violations },
+			...(leaseRequired ? { reason: "LEASE_REQUIRED" as const } : {}),
+			report: {
+				...report,
+				...(leaseRequired ? { reason: "LEASE_REQUIRED" as const } : {}),
+				violations: finalViolations,
+			},
 		};
+	}
+
+	private hasOwnCoveringLease(
+		entries: readonly OccupancyEntry[],
+		agentId: string,
+		relPath: string,
+		requestedProperties: readonly string[],
+	): boolean {
+		for (const entry of entries) {
+			if (entry.holderId !== agentId) continue;
+			if (entry.path === relPath) {
+				if (entry.properties.includes(WILDCARD_PROPERTY)) return true;
+				if (requestedProperties.includes(WILDCARD_PROPERTY)) continue;
+				if (
+					requestedProperties.length > 0 &&
+					requestedProperties.every((property) =>
+						entry.properties.includes(property),
+					)
+				) {
+					return true;
+				}
+				continue;
+			}
+			if (
+				entry.scope === "subtree" &&
+				isDescendantOrSelf(entry.path, relPath)
+			) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/** Lists live anchor-scoped (non-wildcard) claims on one space path. */
+	listActiveAnchorClaims(
+		spaceInput: HubSpaceRecord | string,
+		relPath: string,
+		options: { nowIso?: string } = {},
+	): WorkspaceClaimRecord[] {
+		const space = this.resolveSpace(spaceInput);
+		const normalized = normalizeRelativePath(relPath);
+		const now = resolveNow(options.nowIso);
+		const node = this.pathIndex.getNodeByPath(space.tableId, normalized);
+		if (!node) return [];
+		const seen = new Set<string>();
+		const claims: WorkspaceClaimRecord[] = [];
+		for (const claim of this.listSpaceClaims(space, {
+			includeReleased: false,
+			nowIso: now.nowIso,
+		})) {
+			if (claim.nodeId !== node.id) continue;
+			const properties = normalizePropertyScope(claim.properties);
+			if (
+				properties.length === 0 ||
+				properties.includes(WILDCARD_PROPERTY)
+			) {
+				continue;
+			}
+			if (seen.has(claim.claimId)) continue;
+			seen.add(claim.claimId);
+			claims.push(claim);
+		}
+		return claims;
+	}
+
+	hasActiveAnchorClaims(
+		spaceInput: HubSpaceRecord | string,
+		relPath: string,
+		options: { nowIso?: string } = {},
+	): boolean {
+		return (
+			this.listActiveAnchorClaims(spaceInput, relPath, options).length > 0
+		);
+	}
+
+	/**
+	 * Reconciles anchor-scoped claims on `relPath` with the anchors extracted
+	 * after a file change. A disappeared anchor migrates to a newly appeared
+	 * anchor only on a unique 1:1 non-empty content-hash match that is not
+	 * claimed by any other active claim; every other case keeps the old anchor
+	 * and records it in `metadata.missingAnchors`.
+	 */
+	reconcileAnchors(
+		spaceInput: HubSpaceRecord | string,
+		relPath: string,
+		nextAnchors: readonly (ExtractedAnchor | { name: string; contentHash: string })[],
+		options: ReconcileAnchorsOptions = {},
+	): HubReconcileAnchorsResult {
+		const space = this.resolveSpace(spaceInput);
+		const normalized = normalizeRelativePath(relPath);
+		const now = resolveNow(options.nowIso);
+		if (!Array.isArray(nextAnchors)) {
+			throw new HubValidationError("anchors must be an array");
+		}
+		const nextByName = new Map<
+			string,
+			{ name: string; contentHash: string }
+		>();
+		for (const rawAnchor of nextAnchors) {
+			if (
+				!rawAnchor ||
+				typeof rawAnchor !== "object" ||
+				typeof rawAnchor.name !== "string"
+			) {
+				continue;
+			}
+			const name = normalizeAnchorName(rawAnchor.name);
+			if (name.length === 0 || name === WILDCARD_PROPERTY) continue;
+			const contentHash =
+				typeof rawAnchor.contentHash === "string"
+					? rawAnchor.contentHash
+					: "";
+			if (!nextByName.has(name)) {
+				nextByName.set(name, { name, contentHash });
+			}
+		}
+		const activeClaims = this.listActiveAnchorClaims(space, normalized, {
+			nowIso: now.nowIso,
+		}).sort((left, right) => compareStrings(left.claimId, right.claimId));
+		if (activeClaims.length === 0) {
+			return {
+				space,
+				path: normalized,
+				claims: [],
+				renamedAnchors: [],
+				missingAnchors: [],
+				updatedClaimIds: [],
+			};
+		}
+
+		interface ClaimState {
+			claim: WorkspaceClaimRecord;
+			oldProperties: string[];
+			metadata: Record<string, unknown>;
+			snapshots: Record<string, string>;
+		}
+		const states: ClaimState[] = activeClaims.map((claim) => ({
+			claim,
+			oldProperties: normalizePropertyScope(claim.properties),
+			metadata: claim.metadata ? { ...claim.metadata } : {},
+			snapshots: readAnchorSnapshots(claim.metadata?.anchorSnapshots),
+		}));
+		const oldClaimedNames = new Set<string>();
+		for (const state of states) {
+			for (const name of state.oldProperties) oldClaimedNames.add(name);
+		}
+		const node = this.pathIndex.getNodeByPath(space.tableId, normalized);
+		let wholeFileOccupied = false;
+		if (node) {
+			for (const claim of this.listSpaceClaims(space, {
+				includeReleased: false,
+				nowIso: now.nowIso,
+			})) {
+				if (claim.nodeId !== node.id) continue;
+				if (
+					normalizePropertyScope(claim.properties).includes(
+						WILDCARD_PROPERTY,
+					)
+				) {
+					wholeFileOccupied = true;
+					break;
+				}
+			}
+			if (!wholeFileOccupied) {
+				for (const lock of this.listSpaceLocks(space, now.nowIso)) {
+					if (lock.nodeId === node.id) {
+						wholeFileOccupied = true;
+						break;
+					}
+				}
+			}
+		}
+
+		interface DisappearedEntry {
+			stateIndex: number;
+			anchorName: string;
+			snapshotHash: string;
+			candidates: string[];
+		}
+		const disappeared: DisappearedEntry[] = [];
+		for (let stateIndex = 0; stateIndex < states.length; stateIndex += 1) {
+			const state = states[stateIndex];
+			if (!state) continue;
+			for (const anchorName of state.oldProperties) {
+				if (nextByName.has(anchorName)) continue;
+				const snapshotHash = state.snapshots[anchorName] ?? "";
+				const candidates: string[] = [];
+				if (!wholeFileOccupied && snapshotHash.length > 0) {
+					for (const [candidateName, candidate] of nextByName) {
+						if (oldClaimedNames.has(candidateName)) continue;
+						if (candidate.contentHash.length === 0) continue;
+						if (candidate.contentHash === snapshotHash) {
+							candidates.push(candidateName);
+						}
+					}
+				}
+				disappeared.push({
+					stateIndex,
+					anchorName,
+					snapshotHash,
+					candidates,
+				});
+			}
+		}
+
+		const uniqueCandidateCounts = new Map<string, number>();
+		for (const entry of disappeared) {
+			if (entry.candidates.length !== 1) continue;
+			const target = entry.candidates[0];
+			if (target === undefined) continue;
+			uniqueCandidateCounts.set(
+				target,
+				(uniqueCandidateCounts.get(target) ?? 0) + 1,
+			);
+		}
+		const migrationByStateAnchor = new Map<string, string>();
+		for (const entry of disappeared) {
+			if (entry.candidates.length !== 1) continue;
+			const target = entry.candidates[0];
+			if (target === undefined) continue;
+			if ((uniqueCandidateCounts.get(target) ?? 0) !== 1) continue;
+			migrationByStateAnchor.set(
+				`${entry.stateIndex}\0${entry.anchorName}`,
+				target,
+			);
+		}
+
+		return this.events.atomically(() =>
+			this.db.transaction(() => {
+				const renamedAnchors: AnchorRenameRecord[] = [];
+				const missingAnchors: AnchorMissingRecord[] = [];
+				const updatedClaimIds: string[] = [];
+				const resultingClaims: WorkspaceClaimRecord[] = [];
+
+				for (
+					let stateIndex = 0;
+					stateIndex < states.length;
+					stateIndex += 1
+				) {
+					const state = states[stateIndex];
+					if (!state) continue;
+					const nextProperties: string[] = [];
+					const seenProperties = new Set<string>();
+					const nextSnapshots: Record<string, string> = {};
+					const newRenames: Array<{
+						from: string;
+						to: string;
+						reason: "content-hash-match";
+					}> = [];
+					const missing: string[] = [];
+
+					for (const anchorName of state.oldProperties) {
+						const migratedTo = migrationByStateAnchor.get(
+							`${stateIndex}\0${anchorName}`,
+						);
+						if (migratedTo !== undefined) {
+							if (!seenProperties.has(migratedTo)) {
+								seenProperties.add(migratedTo);
+								nextProperties.push(migratedTo);
+							}
+							nextSnapshots[migratedTo] =
+								nextByName.get(migratedTo)?.contentHash ?? "";
+							newRenames.push({
+								from: anchorName,
+								to: migratedTo,
+								reason: "content-hash-match",
+							});
+							continue;
+						}
+						if (nextByName.has(anchorName)) {
+							if (!seenProperties.has(anchorName)) {
+								seenProperties.add(anchorName);
+								nextProperties.push(anchorName);
+							}
+							nextSnapshots[anchorName] =
+								nextByName.get(anchorName)?.contentHash ?? "";
+							continue;
+						}
+						if (!seenProperties.has(anchorName)) {
+							seenProperties.add(anchorName);
+							nextProperties.push(anchorName);
+						}
+						nextSnapshots[anchorName] =
+							state.snapshots[anchorName] ?? "";
+						missing.push(anchorName);
+					}
+
+					const sortedProperties = normalizePropertyScope(nextProperties);
+					const oldSnapshotsForProperties: Record<string, string> = {};
+					for (const anchorName of state.oldProperties) {
+						if (
+							Object.hasOwn(state.snapshots, anchorName)
+						) {
+							oldSnapshotsForProperties[anchorName] =
+								state.snapshots[anchorName] ?? "";
+						}
+					}
+					const propertiesChanged = !sameStringList(
+						state.oldProperties,
+						sortedProperties,
+					);
+					const snapshotsChanged = !sameSnapshotRecord(
+						oldSnapshotsForProperties,
+						nextSnapshots,
+						state.oldProperties,
+						nextProperties,
+					);
+					const existingRenames = readRenamedAnchors(
+						state.metadata.renamedAnchors,
+					);
+					const mergedRenames = [...existingRenames];
+					let addedRename = false;
+					for (const rename of newRenames) {
+						const alreadyRecorded = mergedRenames.some(
+							(existing) =>
+								existing.from === rename.from &&
+								existing.to === rename.to &&
+								existing.reason === rename.reason,
+						);
+						if (alreadyRecorded) continue;
+						mergedRenames.push(rename);
+						addedRename = true;
+					}
+					const existingMissing = readMissingAnchors(
+						state.metadata.missingAnchors,
+					);
+					const missingChanged = !sameStringList(
+						[...existingMissing].sort(),
+						[...missing].sort(),
+					);
+
+					if (
+						propertiesChanged ||
+						snapshotsChanged ||
+						addedRename ||
+						missingChanged
+					) {
+						const nextMetadata: Record<string, unknown> = {
+							...state.metadata,
+						};
+						if (mergedRenames.length > 0) {
+							nextMetadata.renamedAnchors = mergedRenames;
+						} else {
+							delete nextMetadata.renamedAnchors;
+						}
+						if (missing.length > 0) {
+							nextMetadata.missingAnchors = missing;
+						} else {
+							delete nextMetadata.missingAnchors;
+						}
+						nextMetadata.anchorSnapshots = nextSnapshots;
+						const metadataJson =
+							Object.keys(nextMetadata).length > 0
+								? JSON.stringify(nextMetadata)
+								: null;
+						this.db.run(
+							`UPDATE agent_workspace_claims
+							 SET properties_json = ?, metadata_json = ?, updated_at = ?
+							 WHERE claim_id = ?`,
+							[
+								JSON.stringify(sortedProperties),
+								metadataJson,
+								now.nowIso,
+								state.claim.claimId,
+							],
+						);
+						const registerRow = this.db
+							.query<{ value_json: string | null }, [string, string, string, string]>(
+								`SELECT value_json FROM agent_crdt_intents
+								 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+							)
+							.get(
+								state.claim.tableId,
+								state.claim.nodeId,
+								state.claim.agentId,
+								state.claim.planId,
+							);
+						if (registerRow) {
+							let existingValue: Record<string, unknown> = {};
+							if (
+								typeof registerRow.value_json === "string" &&
+								registerRow.value_json.length > 0
+							) {
+								try {
+									const parsed = JSON.parse(
+										registerRow.value_json,
+									) as unknown;
+									if (
+										parsed &&
+										typeof parsed === "object" &&
+										!Array.isArray(parsed)
+									) {
+										existingValue = parsed as Record<string, unknown>;
+									}
+								} catch {
+									existingValue = {};
+								}
+							}
+							const nextValue = {
+								...existingValue,
+								...nextMetadata,
+								claimId: state.claim.claimId,
+							};
+							this.db.run(
+								`UPDATE agent_crdt_intents
+								 SET target_properties_json = ?, value_json = ?
+								 WHERE table_id = ? AND node_id = ? AND agent_id = ? AND plan_id = ?`,
+								[
+									JSON.stringify(sortedProperties),
+									JSON.stringify(nextValue),
+									state.claim.tableId,
+									state.claim.nodeId,
+									state.claim.agentId,
+									state.claim.planId,
+								],
+							);
+						}
+						const expiresMs = Date.parse(state.claim.expiresAt);
+						const remainingTtlMs = Number.isFinite(expiresMs)
+							? Math.max(1, expiresMs - now.nowMs)
+							: DEFAULT_CLAIM_TTL_MS;
+						const updated = this.workspace.heartbeatClaim({
+							claimId: state.claim.claimId,
+							agentId: state.claim.agentId,
+							ttlMs: remainingTtlMs,
+							nowIso: now.nowIso,
+						});
+						resultingClaims.push(updated);
+						updatedClaimIds.push(state.claim.claimId);
+					} else {
+						resultingClaims.push(state.claim);
+					}
+					for (const rename of newRenames) {
+						renamedAnchors.push({
+							claimId: state.claim.claimId,
+							from: rename.from,
+							to: rename.to,
+							reason: rename.reason,
+						});
+					}
+					if (missing.length > 0) {
+						missingAnchors.push({
+							claimId: state.claim.claimId,
+							anchors: missing,
+						});
+					}
+				}
+
+				return {
+					space,
+					path: normalized,
+					claims: resultingClaims,
+					renamedAnchors,
+					missingAnchors,
+					updatedClaimIds,
+				};
+			})(),
+		);
 	}
 
 	context(input: HubContextInput): HubContextResult {

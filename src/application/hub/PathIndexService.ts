@@ -42,6 +42,7 @@ export interface HubSpaceRecord {
 	rootPath: string;
 	mode: HubSpaceMode;
 	ignoreGlobs: string[];
+	requireLease: boolean;
 	createdAt: string;
 }
 
@@ -101,6 +102,7 @@ export interface CreateSpaceInput {
 	rootPath: string;
 	mode?: HubSpaceMode;
 	ignoreGlobs?: readonly string[];
+	requireLease?: boolean;
 	/** Optional non-canonical spelling of rootPath used for in-process lookup. */
 	sourceRootPath?: string;
 }
@@ -136,7 +138,14 @@ export interface RegisterHubSpaceInput {
 	rootPath: string;
 	mode?: HubSpaceMode;
 	ignoreGlobs?: readonly string[];
+	requireLease?: boolean;
 	autoWatch?: boolean;
+}
+
+export interface UpdateHubSpaceSettingsInput {
+	mode?: HubSpaceMode;
+	requireLease?: boolean;
+	ignoreGlobs?: readonly string[];
 }
 
 export interface RegisterAndScanSpaceResult {
@@ -201,6 +210,7 @@ interface SpaceRow {
 	root_path: string;
 	mode: string;
 	ignore_globs: string;
+	require_lease: number | bigint | null;
 	created_at: string;
 }
 
@@ -278,6 +288,7 @@ const HUB_SPACE_DDL = `CREATE TABLE IF NOT EXISTS hub_spaces (
   root_path    TEXT NOT NULL UNIQUE,
   mode         TEXT NOT NULL DEFAULT 'advisory' CHECK (mode IN ('advisory','enforce')),
   ignore_globs TEXT NOT NULL DEFAULT '[]',
+  require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1)),
   created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );`;
 
@@ -379,6 +390,14 @@ export class PathIndexService {
 		if (this.schemaReady) return;
 		this.db.transaction(() => {
 			this.db.exec(HUB_SPACE_DDL);
+			const columns = this.db
+				.query<{ name: string }, []>("PRAGMA table_info(hub_spaces)")
+				.all();
+			if (!columns.some((column) => column.name === "require_lease")) {
+				this.db.exec(
+					`ALTER TABLE hub_spaces ADD COLUMN require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1))`,
+				);
+			}
 			this.db.run(
 				`INSERT OR IGNORE INTO relation_types (identifier, description, category)
 				 VALUES ('parentOf', 'Parent-child relationship', 'hierarchy')`,
@@ -395,6 +414,7 @@ export class PathIndexService {
 			rootPath: row.root_path,
 			mode,
 			ignoreGlobs: parseIgnoreGlobs(row.ignore_globs),
+			requireLease: Number(row.require_lease ?? 0) === 1,
 			createdAt: row.created_at,
 		};
 	}
@@ -403,7 +423,7 @@ export class PathIndexService {
 		this.ensureSchema();
 		const rows = this.db
 			.query<SpaceRow, []>(
-				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.created_at
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
 				 FROM hub_spaces hs
 				 JOIN tables t ON t.id = hs.table_id
 				 ORDER BY hs.table_id ASC`,
@@ -420,7 +440,7 @@ export class PathIndexService {
 		const key = spaceKey.trim();
 		const row = this.db
 			.query<SpaceRow, [string, string]>(
-				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.created_at
+				`SELECT hs.table_id, t.identifier, hs.root_path, hs.mode, hs.ignore_globs, hs.require_lease, hs.created_at
 				 FROM hub_spaces hs
 				 JOIN tables t ON t.id = hs.table_id
 				 WHERE CAST(hs.table_id AS TEXT) = ? OR t.identifier = ?
@@ -582,6 +602,10 @@ export class PathIndexService {
 			throw new HubValidationError("ignoreGlobs must be an array of strings");
 		}
 		const ignoreGlobs = [...rawGlobs];
+		const requireLease = input.requireLease ?? false;
+		if (typeof requireLease !== "boolean") {
+			throw new HubValidationError("requireLease must be a boolean");
+		}
 
 		return this.db.transaction(() => {
 			const existingTable = this.db
@@ -643,9 +667,15 @@ export class PathIndexService {
 			}
 
 			this.db.run(
-				`INSERT INTO hub_spaces (table_id, root_path, mode, ignore_globs)
-				 VALUES (?, ?, ?, ?)`,
-				[tableIdNum, rootPath, mode, JSON.stringify(ignoreGlobs)],
+				`INSERT INTO hub_spaces (table_id, root_path, mode, ignore_globs, require_lease)
+				 VALUES (?, ?, ?, ?, ?)`,
+				[
+					tableIdNum,
+					rootPath,
+					mode,
+					JSON.stringify(ignoreGlobs),
+					requireLease ? 1 : 0,
+				],
 			);
 			if (
 				typeof input.sourceRootPath === "string" &&
@@ -690,6 +720,63 @@ export class PathIndexService {
 			);
 
 			return this.requireSpace(tableId);
+		})();
+	}
+
+	/**
+	 * Updates mutable space settings (`mode`, `requireLease`, `ignoreGlobs`)
+	 * without recreating the space table or its path index.
+	 */
+	updateSpaceSettings(
+		spaceKey: string,
+		settings: UpdateHubSpaceSettingsInput,
+	): HubSpaceRecord {
+		this.ensureSchema();
+		if (
+			typeof settings !== "object" ||
+			settings === null ||
+			Array.isArray(settings)
+		) {
+			throw new HubValidationError("space settings must be an object");
+		}
+		const current = this.requireSpace(spaceKey);
+		let nextMode: HubSpaceMode = current.mode;
+		if (settings.mode !== undefined) {
+			if (!isOccupancyMode(settings.mode)) {
+				throw new HubValidationError("mode must be one of: advisory, enforce");
+			}
+			nextMode = settings.mode;
+		}
+		let nextRequireLease = current.requireLease;
+		if (settings.requireLease !== undefined) {
+			if (typeof settings.requireLease !== "boolean") {
+				throw new HubValidationError("requireLease must be a boolean");
+			}
+			nextRequireLease = settings.requireLease;
+		}
+		let nextIgnoreGlobs = current.ignoreGlobs;
+		if (settings.ignoreGlobs !== undefined) {
+			if (
+				!Array.isArray(settings.ignoreGlobs) ||
+				settings.ignoreGlobs.some((glob) => typeof glob !== "string")
+			) {
+				throw new HubValidationError("ignoreGlobs must be an array of strings");
+			}
+			nextIgnoreGlobs = [...settings.ignoreGlobs];
+		}
+		return this.db.transaction(() => {
+			this.db.run(
+				`UPDATE hub_spaces
+				 SET mode = ?, require_lease = ?, ignore_globs = ?
+				 WHERE table_id = ?`,
+				[
+					nextMode,
+					nextRequireLease ? 1 : 0,
+					JSON.stringify(nextIgnoreGlobs),
+					Number(current.tableId),
+				],
+			);
+			return this.requireSpace(current.tableId);
 		})();
 	}
 

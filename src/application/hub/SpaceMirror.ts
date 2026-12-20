@@ -17,6 +17,11 @@ import {
 	watch,
 } from "node:fs";
 import { dirname, join, relative as relativePath, sep } from "node:path";
+import {
+	type ExtractedAnchor,
+	extractAnchorsFromContent,
+	isAnchorExtractableFile,
+} from "./AnchorExtractor.js";
 import { IgnoreMatcher } from "./IgnoreMatcher.js";
 import {
 	HubValidationError,
@@ -47,6 +52,28 @@ export interface SpaceMirrorOptions {
 	maxHashBytes?: number;
 	/** Receives watcher-detected file writes for untracked correlation. */
 	writeReports?: Pick<WriteReportService, "onWatcherWrite" | "close">;
+	/** Optional anchor reconciliation target for changed Markdown/TS/JS files. */
+	occupancy?: SpaceMirrorAnchorOccupancy;
+}
+
+export interface SpaceMirrorAnchorOccupancy {
+	hasActiveAnchorClaims?(
+		space: HubSpaceRecord,
+		relPath: string,
+		options?: { nowIso?: string },
+	): boolean;
+	reconcileAnchors(
+		space: HubSpaceRecord,
+		relPath: string,
+		anchors: readonly ExtractedAnchor[],
+		options?: { nowIso?: string },
+	): unknown;
+}
+
+export interface WatcherStats {
+	watchedSpaces: number;
+	activeOsWatchers: number;
+	reusedWatchers: number;
 }
 
 interface DiskEntry {
@@ -67,10 +94,16 @@ interface TreeSnapshot {
 interface WatchedSpace {
 	space: HubSpaceRecord;
 	rootRealPath: string;
-	watcher: FSWatcher;
+	osRoot: string;
 	timer: ReturnType<typeof setTimeout> | undefined;
 	pendingPaths: Set<string>;
 	needsFullReconcile: boolean;
+}
+
+interface SharedOsWatcher {
+	rootRealPath: string;
+	watcher: FSWatcher;
+	spaces: Set<string>;
 }
 
 function comparePaths(a: string, b: string): number {
@@ -92,16 +125,6 @@ function isMissingPathError(error: unknown): boolean {
 	if (typeof error !== "object" || error === null) return false;
 	const code = (error as { code?: unknown }).code;
 	return code === "ENOENT" || code === "ENOTDIR";
-}
-
-function fileNameToRelativePath(filename: string | Buffer | null): string | null {
-	if (!filename) return null;
-	const raw = typeof filename === "string" ? filename : filename.toString("utf8");
-	try {
-		return normalizeRelativePath(raw);
-	} catch {
-		return null;
-	}
 }
 
 /**
@@ -412,7 +435,9 @@ export class SpaceMirror {
 	private readonly writeReports:
 		| Pick<WriteReportService, "onWatcherWrite" | "close">
 		| undefined;
+	private readonly occupancy: SpaceMirrorAnchorOccupancy | undefined;
 	private readonly watchers = new Map<string, WatchedSpace>();
+	private readonly osWatchers = new Map<string, SharedOsWatcher>();
 
 	constructor(pathIndex: PathIndexService, options: SpaceMirrorOptions = {}) {
 		this.pathIndex = pathIndex;
@@ -435,6 +460,7 @@ export class SpaceMirror {
 		this.debounceMs = debounceMs;
 		this.maxHashBytes = maxHashBytes;
 		this.writeReports = options.writeReports;
+		this.occupancy = options.occupancy;
 	}
 
 	static resolveCanonicalRoot(rootPath: string): string {
@@ -453,6 +479,36 @@ export class SpaceMirror {
 		return resolveContainedPath(rootRealPath, inputPath);
 	}
 
+	/** Extracts anchors from a tracked file without modifying the index. */
+	extractAnchors(
+		spaceKeyOrSpace: string | HubSpaceRecord,
+		relPath: string,
+	): ExtractedAnchor[] {
+		const space =
+			typeof spaceKeyOrSpace === "string"
+				? this.pathIndex.requireSpace(spaceKeyOrSpace)
+				: spaceKeyOrSpace;
+		const normalized = normalizeRelativePath(relPath);
+		const rootRealPath = resolveCanonicalRoot(space.rootPath);
+		const absPath = resolveContainedPath(rootRealPath, normalized);
+		try {
+			const stat = lstatSync(absPath);
+			if (
+				!stat.isFile() ||
+				stat.isSymbolicLink() ||
+				stat.size > this.maxHashBytes
+			) {
+				return [];
+			}
+			return extractAnchorsFromContent(
+				normalized,
+				readFileSync(absPath, "utf8"),
+			);
+		} catch {
+			return [];
+		}
+	}
+
 	registerAndScanSpace(input: RegisterHubSpaceInput): RegisterAndScanSpaceResult {
 		const canonicalRoot = resolveCanonicalRoot(input.rootPath);
 		const space = this.pathIndex.createSpace({
@@ -461,6 +517,7 @@ export class SpaceMirror {
 			sourceRootPath: input.rootPath.trim(),
 			mode: input.mode,
 			ignoreGlobs: input.ignoreGlobs,
+			requireLease: input.requireLease,
 		});
 		const scan = this.runScan(space);
 		if (input.autoWatch !== false) {
@@ -603,6 +660,7 @@ export class SpaceMirror {
 		});
 		if (changes.length === 0) return;
 		this.applyWatcherChanges(space, changes, emitEvents);
+		this.reconcileChangedAnchors(space, rootRealPath, changes);
 	}
 
 	private applyWatcherChanges(
@@ -899,6 +957,46 @@ export class SpaceMirror {
 		];
 		if (changes.length === 0) return;
 		this.applyWatcherChanges(space, changes, emitEvents);
+		this.reconcileChangedAnchors(space, rootRealPath, changes);
+	}
+
+	private reconcileChangedAnchors(
+		space: HubSpaceRecord,
+		rootRealPath: string,
+		changes: readonly MirrorChange[],
+	): void {
+		const occupancy = this.occupancy;
+		if (!occupancy) return;
+		const seen = new Set<string>();
+		for (const change of changes) {
+			if (change.kind !== "file") continue;
+			if (change.op !== "created" && change.op !== "modified") continue;
+			if (seen.has(change.path)) continue;
+			seen.add(change.path);
+			if (!isAnchorExtractableFile(change.path)) continue;
+			if (
+				occupancy.hasActiveAnchorClaims &&
+				!occupancy.hasActiveAnchorClaims(space, change.path)
+			) {
+				continue;
+			}
+			const absPath = absolutePathForRelative(rootRealPath, change.path);
+			try {
+				const stat = lstatSync(absPath);
+				if (
+					!stat.isFile() ||
+					stat.isSymbolicLink() ||
+					stat.size > this.maxHashBytes
+				) {
+					continue;
+				}
+				const content = readFileSync(absPath, "utf8");
+				const anchors = extractAnchorsFromContent(change.path, content);
+				occupancy.reconcileAnchors(space, change.path, anchors);
+			} catch {
+				// A transient missing/unreadable file is retried on the next event.
+			}
+		}
 	}
 
 	private diffSnapshot(
@@ -1028,6 +1126,114 @@ export class SpaceMirror {
 		return null;
 	}
 
+	private createSharedOsWatcher(rootRealPath: string): SharedOsWatcher {
+		const shared: SharedOsWatcher = {
+			rootRealPath,
+			watcher: null as unknown as FSWatcher,
+			spaces: new Set<string>(),
+		};
+		const watcher = watch(
+			rootRealPath,
+			{ recursive: true },
+			(_eventType, filename) => {
+				this.handleSharedWatcherEvent(shared, filename);
+			},
+		);
+		watcher.on("error", () => {
+			// Keep the process alive; the next explicit startWatching replaces it.
+		});
+		shared.watcher = watcher;
+		this.osWatchers.set(rootRealPath, shared);
+		return shared;
+	}
+
+	private handleSharedWatcherEvent(
+		shared: SharedOsWatcher,
+		filename: string | Buffer | null,
+	): void {
+		if (this.osWatchers.get(shared.rootRealPath) !== shared) return;
+		const attachedIds = [...shared.spaces];
+		if (attachedIds.length === 0) return;
+		if (!filename) {
+			for (const spaceId of attachedIds) {
+				const state = this.watchers.get(spaceId);
+				if (
+					!state ||
+					state.osRoot !== shared.rootRealPath ||
+					!shared.spaces.has(spaceId)
+				) {
+					continue;
+				}
+				state.needsFullReconcile = true;
+				this.scheduleWatchedFlush(state);
+			}
+			return;
+		}
+		const rawFilename =
+			typeof filename === "string"
+				? filename
+				: filename.toString("utf8");
+		const absPath = isAbsolutePathString(rawFilename)
+			? rawFilename
+			: join(shared.rootRealPath, rawFilename);
+		for (const spaceId of attachedIds) {
+			const state = this.watchers.get(spaceId);
+			if (
+				!state ||
+				state.osRoot !== shared.rootRealPath ||
+				!shared.spaces.has(spaceId)
+			) {
+				continue;
+			}
+			if (!isWithin(state.rootRealPath, absPath)) continue;
+			const relative = relativePath(state.rootRealPath, absPath)
+				.split(sep)
+				.join("/");
+			if (relative.startsWith("..")) continue;
+			let relPath: string;
+			try {
+				relPath = normalizeRelativePath(relative);
+			} catch {
+				continue;
+			}
+			if (relPath === "") {
+				state.needsFullReconcile = true;
+				this.scheduleWatchedFlush(state);
+				continue;
+			}
+			if (relPath.split("/").includes(".git")) continue;
+			if (baseNameOf(relPath) === ".gitignore") {
+				state.needsFullReconcile = true;
+			} else {
+				state.pendingPaths.add(relPath);
+			}
+			this.scheduleWatchedFlush(state);
+		}
+	}
+
+	private absorbChildWatchers(
+		targetShared: SharedOsWatcher,
+		rootRealPath: string,
+	): void {
+		for (const [childRoot, childShared] of [...this.osWatchers.entries()]) {
+			if (childShared === targetShared) continue;
+			if (!isWithin(rootRealPath, childRoot) || childRoot === rootRealPath) {
+				continue;
+			}
+			for (const childSpaceId of childShared.spaces) {
+				targetShared.spaces.add(childSpaceId);
+				const childState = this.watchers.get(childSpaceId);
+				if (childState) childState.osRoot = targetShared.rootRealPath;
+			}
+			try {
+				childShared.watcher.close();
+			} catch {
+				// Already closed.
+			}
+			this.osWatchers.delete(childRoot);
+		}
+	}
+
 	startWatching(spaceKey: string): void {
 		const space = this.pathIndex.requireSpace(spaceKey);
 		const existing = this.findWatcher(space.identifier);
@@ -1038,29 +1244,34 @@ export class SpaceMirror {
 		const state: WatchedSpace = {
 			space,
 			rootRealPath,
+			osRoot: "",
 			timer: undefined,
 			pendingPaths: new Set<string>(),
 			needsFullReconcile: false,
-			watcher: watch(rootRealPath, { recursive: true }, (_eventType, filename) => {
-				if (this.watchers.get(space.identifier) !== state) return;
-				if (!filename) {
-					state.needsFullReconcile = true;
-				} else {
-					const relPath = fileNameToRelativePath(filename);
-					if (relPath === null) return;
-					if (relPath.split("/").includes(".git")) return;
-					if (baseNameOf(relPath) === ".gitignore") {
-						state.needsFullReconcile = true;
-					} else {
-						state.pendingPaths.add(relPath);
-					}
-				}
-				this.scheduleWatchedFlush(state);
-			}),
 		};
-		state.watcher.on("error", () => {
-			// Keep the process alive; the next explicit startWatching replaces it.
-		});
+		let shared = this.osWatchers.get(rootRealPath) ?? null;
+		if (!shared) {
+			for (const candidate of this.osWatchers.values()) {
+				if (!isWithin(candidate.rootRealPath, rootRealPath)) continue;
+				if (
+					!shared ||
+					candidate.rootRealPath.length >
+						shared.rootRealPath.length
+				) {
+					shared = candidate;
+				}
+			}
+		}
+		if (shared) {
+			shared.spaces.add(space.identifier);
+			state.osRoot = shared.rootRealPath;
+			this.absorbChildWatchers(shared, rootRealPath);
+		} else {
+			shared = this.createSharedOsWatcher(rootRealPath);
+			shared.spaces.add(space.identifier);
+			state.osRoot = rootRealPath;
+			this.absorbChildWatchers(shared, rootRealPath);
+		}
 		this.watchers.set(space.identifier, state);
 	}
 
@@ -1098,12 +1309,69 @@ export class SpaceMirror {
 			clearTimeout(state.timer);
 			state.timer = undefined;
 		}
+		const shared = this.osWatchers.get(state.osRoot);
+		this.watchers.delete(state.space.identifier);
+		if (!shared) return;
+		const wasOwnerRoot = shared.rootRealPath === state.rootRealPath;
+		shared.spaces.delete(state.space.identifier);
+		if (!wasOwnerRoot) return;
 		try {
-			state.watcher.close();
+			shared.watcher.close();
 		} catch {
 			// Already closed.
 		}
-		this.watchers.delete(state.space.identifier);
+		this.osWatchers.delete(shared.rootRealPath);
+		if (shared.spaces.size === 0) return;
+
+		const remainingStates: WatchedSpace[] = [];
+		for (const spaceId of shared.spaces) {
+			const remaining = this.watchers.get(spaceId);
+			if (remaining) remainingStates.push(remaining);
+		}
+		shared.spaces.clear();
+		for (const remaining of remainingStates) remaining.osRoot = "";
+		remainingStates.sort((left, right) => {
+			const lengthDiff =
+				left.rootRealPath.length - right.rootRealPath.length;
+			return lengthDiff !== 0
+				? lengthDiff
+				: comparePaths(left.rootRealPath, right.rootRealPath);
+		});
+		const rebuiltWatchers = new Set<SharedOsWatcher>();
+		for (const remaining of remainingStates) {
+			let covering: SharedOsWatcher | null = null;
+			for (const candidate of rebuiltWatchers) {
+				if (!isWithin(candidate.rootRealPath, remaining.rootRealPath)) {
+					continue;
+				}
+				if (
+					!covering ||
+					candidate.rootRealPath.length >
+						covering.rootRealPath.length
+				) {
+					covering = candidate;
+				}
+			}
+			if (covering) {
+				covering.spaces.add(remaining.space.identifier);
+				remaining.osRoot = covering.rootRealPath;
+				continue;
+			}
+			const created = this.createSharedOsWatcher(remaining.rootRealPath);
+			created.spaces.add(remaining.space.identifier);
+			remaining.osRoot = remaining.rootRealPath;
+			rebuiltWatchers.add(created);
+		}
+	}
+
+	getWatcherStats(): WatcherStats {
+		const watchedSpaces = this.watchers.size;
+		const activeOsWatchers = this.osWatchers.size;
+		return {
+			watchedSpaces,
+			activeOsWatchers,
+			reusedWatchers: Math.max(0, watchedSpaces - activeOsWatchers),
+		};
 	}
 
 	flush(spaceKey: string): void {
@@ -1134,9 +1402,24 @@ export class SpaceMirror {
 	}
 
 	close(): void {
-		for (const identifier of [...this.watchers.keys()]) {
-			this.stopWatching(identifier);
+		for (const state of this.watchers.values()) {
+			if (state.timer !== undefined) {
+				clearTimeout(state.timer);
+				state.timer = undefined;
+			}
+			state.pendingPaths.clear();
+			state.needsFullReconcile = false;
 		}
+		this.watchers.clear();
+		for (const shared of this.osWatchers.values()) {
+			try {
+				shared.watcher.close();
+			} catch {
+				// Already closed.
+			}
+			shared.spaces.clear();
+		}
+		this.osWatchers.clear();
 		this.writeReports?.close();
 	}
 
