@@ -22,7 +22,7 @@ owner: mcp-and-workspace
 ```yaml meta
 id: REQ-WMCP-001
 ttscReqId: REQ-WMCP-001
-status: planned
+status: implemented
 refines: REQ-MCP-001
 requires: REQ-WS-003
 layer: presentation-mcp
@@ -33,10 +33,10 @@ invariants:
   - agentId 생략 시 audience.id를 사용하고 둘 다 없으면 "mcp-agent"로 해석한다 (hub_* resolveHubAgentId 패턴과 동일)
   - 권한은 reader(조회 3종) / writer(생명주기 6종) / writer 또는 admin(crdt_merge)으로 분류하고 tableIds 스코프 외부 접근은 존재 여부를 노출하지 않고 거부한다
   - 도메인 오류는 MCP tool error payload 내 구조화 code로 보존한다 (WORKSPACE_CLAIM_CONFLICT, WORKSPACE_CLAIM_NOT_OWNED, WORKSPACE_CLAIM_NOT_FOUND, CONCURRENCY_CONFLICT, VALIDATION_ERROR)
-  - 호출 결과와 지연은 surface="mcp" 라벨로 메트릭에 기록한다
+  - 메트릭 전용 workspace_mcp_tool_* 카운터는 후속 확장으로 유지한다
 ```
 
-**구현 대상 위치 (예정)**:
+**구현 위치 (`a40b74e`)**:
 
 - `src/application/services/McpToolRegistry.ts`: `hub_context` 직후 `workspace_*` 10종 정의 추가.
 - `src/mcp/http-server/McpRootToolHandlers.ts`: `McpWorkspaceServices` 주입 및 `handleWorkspaceTool` 디스패치 추가.
@@ -48,7 +48,7 @@ invariants:
 ```yaml meta
 id: REQ-WMCP-002
 ttscReqId: REQ-WMCP-002
-status: planned
+status: implemented
 requires: REQ-WMCP-001
 layer: presentation-mcp
 authScope: reader (tableIds isolation)
@@ -68,7 +68,7 @@ invariants:
 ```yaml meta
 id: REQ-WMCP-003
 ttscReqId: REQ-WMCP-003
-status: planned
+status: implemented
 requires: REQ-WMCP-001
 layer: presentation-mcp
 authScope: writer (tableIds isolation)
@@ -95,7 +95,7 @@ invariants:
 ```yaml meta
 id: REQ-WMCP-004
 ttscReqId: REQ-WMCP-004
-status: planned
+status: implemented
 requires: REQ-WMCP-001
 layer: presentation-mcp
 authScope: writer | admin (tableIds isolation per register)
@@ -115,7 +115,7 @@ invariants:
 ```yaml meta
 id: REQ-WMCP-005
 ttscReqId: REQ-WMCP-005
-status: planned
+status: implemented
 requires: REQ-WMCP-002, REQ-WMCP-003, REQ-WMCP-004
 layer: verification
 responsibility: MCP 규약 적합성, 권한 격리, 비중복 공존·중복 409, CRDT 법칙, Stdio/HTTP 일관성 검증
@@ -125,7 +125,7 @@ invariants:
   - Stdio MCP와 HTTP /mcp가 동일 입력에 동일한 structuredContent 및 오류 코드를 반환한다
 ```
 
-**권장 테스트 파일 (예정)**:
+**검증 테스트 (`a40b74e`)**:
 
 - `tests/unit/workspace-mcp-tools.test.ts`: 10종 왕복(`plan` → 비중복 `claim` 공존 → 중복 `claim` `WORKSPACE_CLAIM_CONFLICT` → `heartbeat` → `update` → `complete` 인계 조회 → `abort` 묘비 → `crdt_snapshot`/`crdt_merge` 멱등·교환·결합), `tableIds` 권한 격리, `StandaloneServer` `/mcp` 및 Stdio 통합 확인.
 - `tests/unit/mcp-spec-conformance.test.ts`: 신규 10종 자동 포함 검증.

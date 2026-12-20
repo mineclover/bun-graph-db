@@ -61,7 +61,7 @@ invariants:
 ```yaml meta
 id: REQ-WVIS-003
 ttscReqId: REQ-WVIS-003
-status: planned
+status: partial
 requires: REQ-WVIS-001, REQ-WS-003
 layer: external-consumer
 responsibility: preview-html.ts에 선택형 SSE 스트림 구독을 추가해 변경 발생 즉시 뷰어 상태를 갱신하고 SSE 미지원 서버에서는 기존 폴링으로 안전 폴백
@@ -71,10 +71,10 @@ invariants:
   - 외부 CDN/의존성 없이 순수 브라우저 API만 사용한다
 ```
 
-**변경 예정 범위**:
+**구현 현황**:
 
-- `tfg-toolkit/packages/template-table-bridge/src/preview-html.ts`: `TablePreviewHtmlOptions.liveSse?: boolean`, `liveEventsPath?: string` 추가 및 이벤트 수신 시 `pollLive()` 디바운스/증분 반영.
-- `gpt_space/projects/identifier-matrix/serve-visualizer.mjs`: `handleWorkspaceEventStream` 연결(선택형 `WorkspaceEventBus` 인스턴스 공유) 또는 `bun-graph-db` 본체 서버 직접 연동.
+- 완료 (`tfg-toolkit` `66eb75e`): `packages/template-table-bridge/src/preview-html.ts`에 `TablePreviewHtmlOptions.liveSse?: boolean`, `liveEventsPath?: string`, 150ms 디바운스 갱신, `1s -> 15s` 지수 백오프 재연결, 폴링 폴백, `Pause/Resume` 연동 완료 (`vitest` 60/60).
+- 잔여: `gpt_space/projects/identifier-matrix/serve-visualizer.mjs`에 `handleWorkspaceEventStream` 연결(선택형 `WorkspaceEventBus` 공유) 또는 `bun-graph-db` 본체 서버 직접 연동.
 
 ### REQ-WVIS-004 — 생태계 거버넌스·의존성 잔여 정렬
 
