@@ -2,7 +2,7 @@
 docType: how-to
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-11-29"
+lastVerified: "2026-12-20"
 owner: "Bun Graph DB maintainers"
 sources:
   - index.ts
@@ -20,6 +20,7 @@ sources:
   - src/application/hub/PathNormalization.ts
   - src/application/hub/IgnoreMatcher.ts
   - src/application/hub/PathIndexService.ts
+  - src/application/hub/PathOccupancyService.ts
   - src/application/hub/SpaceMirror.ts
   - src/presentation/http/routes/HubRoutes.ts
   - scripts/benchmark-hub-scan.ts
@@ -34,6 +35,7 @@ tests:
   - tests/unit/observability-studio-and-security-ops.test.ts
   - tests/unit/workspace-event-feed.test.ts
   - tests/unit/agent-hub-m1.test.ts
+  - tests/unit/agent-hub-m2.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -145,7 +147,7 @@ pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo -
 
 ### 에이전트 허브 경로 색인 및 미러 (M1)
 
-에이전트 허브 M1은 공간(작업 트리 루트 하나)마다 표 하나를 만들어 경로 색인과 파일 시스템 미러를 유지한다. 이 단계에서는 공간 등록·조회·트리 조회·SSE 이벤트만 제공하며, 점유·훅·보기 페이지는 이후 단계에서 이 색인을 사용한다.
+에이전트 허브 M1은 공간(작업 트리 루트 하나)마다 표 하나를 만들어 경로 색인과 파일 시스템 미러를 유지한다. 공간 등록·조회·트리 조회·SSE 이벤트를 제공하고, M2 경로 점유가 이 색인 위에서 동작한다. 훅·보기 페이지는 이후 단계에서 이 색인과 점유 서비스를 사용한다.
 
 - **공간 등록과 목록**: `POST /api/hub/spaces`(`{identifier, rootPath, mode?, ignoreGlobs?}`)는 루트를 `realpath` 절대 경로로 정규화해 표·`hub_spaces` 행·경로 속성(`kind`, `size`, `mtime`, `contentHash`, `lastWriter`, `lastWriteAt`)·루트 노드(`content = ""`, `kind = "dir"`)를 하나의 트랜잭션으로 만들고 초기 스캔 요약(`scanJobId`, `scan`)을 `201`로 돌려준다. `GET /api/hub/spaces`는 등록된 공간 목록을 반환한다. `POST /api/hub/spaces`는 전역 `admin` 권한이 필요하고, 나머지 `/api/hub/*` 조회는 `space` 쿼리·본문 값을 표 범위 키로 삼아 기존 `AccessControl`의 표 범위 토큰으로 제한한다.
 - **스키마와 노드 표현**: `PathIndexService.ensureSchema()`가 `hub_spaces`와 `parentOf` 관계 타입을 멱등하게 만든다(마이그레이션 버전은 늘리지 않는다). 색인 노드는 `nodes.content`에 공간 기준 정규화 상대 경로(루트는 `""`), `nodes.title`에 마지막 이름을 저장하고, 디렉터리 포함 관계는 `parentOf` 엣지로 표현한다. 각 공간 표에는 미러 속성 6개가 있다.
@@ -159,6 +161,19 @@ pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo -
 ```bash
 node --import tsx scripts/benchmark-hub-scan.ts
 ```
+
+### 에이전트 허브 경로 점유 (M2)
+
+에이전트 허브 M2는 기존 워크스페이스 claim·행 락·점유 정책·이벤트 버스를 그대로 재사용해 경로 범위 점유를 제공한다. 별도의 claim·락 테이블을 만들지 않으며, `PathOccupancyService`와 REST `/api/hub/*` 경로가 게이트웨이 역할을 한다. 점유 판정 서비스는 `node:` 의존성 없이 포터블하게 유지되고 `src/application/hub/index.ts`에서 내보낸다.
+
+- **점유 수명주기와 TTL**: `POST /api/hub/plan`은 계획을 알리고(`phase: "planned"`, 기본 TTL 15분), `POST /api/hub/claim`은 점유를 얻으며(기본 TTL 10분, 충돌 시 모드와 무관하게 `409 WORKSPACE_CLAIM_CONFLICT`), `POST /api/hub/heartbeat`는 claim을 연장하고(기본 TTL 10분), `POST /api/hub/complete`는 인계 요약·선택적 `changedPaths`와 함께 완료하며, `POST /api/hub/abort`는 `claimIds[]` 또는 `all: true`(지정한 `space` 또는 모든 공간)로 중단한다. 모든 변경 메서드는 하나의 SQLite 트랜잭션과 `WorkspaceEventBus.atomically` 안에서 실행되어 실패 시 아무것도 저장되지 않고 이벤트도 나가지 않는다.
+- **경로 노드와 `pending`**: `plan`·`claim`은 없는 경로에 대해 `ensurePendingNode`로 `pending` 노드와 누락된 조상 `pending` 노드·`parentOf` 엣지를 만든다. `check`·`context`는 노드를 만들거나 SQLite를 쓰지 않는다. 미러 재스캔과 삭제는 `pending` 노드와 그 조상 경로를 보존한다.
+- **점유 메타데이터**: claim의 `tableId`는 공간 표, `nodeId`는 경로 노드, `properties`는 기본 `["*"]`이며 `metadata`에 `scope`(`node`|`subtree`)와 `path`를 저장한다. 디렉터리는 기본 `subtree`, 파일은 요청과 관계없이 항상 `node`이며, 아직 없는 경로에 명시적으로 `subtree`를 요청하면 `pending` 노드에 `subtree`로 저장한다. 잘못된 `scope`는 `400 VALIDATION_ERROR`다.
+- **겹침 판정**: `PathOccupancyService`는 같은 공간의 살아 있는 claim과 행 락을 `[space.tableId, space.identifier]` 표 키로 모두 읽어 중복 제거한다. 두 점유는 ① 같은 경로이고 속성 집합이 겹치거나(`*`는 모든 속성과 겹침), ② 한쪽이 `subtree`이고 다른 쪽 경로가 그 엄격한 자손이거나(디렉터리 `subtree`는 아직 색인되지 않은 새 파일 경로도 포함), ③ 활성 행 락은 항상 `subtree` + `*`로 취급될 때 겹친다. 같은 `agentId`의 점유끼리는 겹치지 않는다. 자손 판정은 경로 구분자 경계를 지키므로 `src/`와 `src2/`는 겹치지 않는다.
+- **쓰기 판정 `POST /api/hub/check`**: `{space?, absPath | path, agentId, op: "write"|"delete"|"move", mode?, properties?}`를 받아 자기 점유·조상 `subtree` 점유·대상이 디렉터리이거나 `delete`/`move`로 색인된 자손이 있는 경우의 자손 점유·행 락을 판정하고 `{space, path, op, decision, report}`를 반환한다. 판정은 `violations`가 없으면 `allow`, `advisory`에서 위반이 있으면 `warn`(`report.allowed: true`), `enforce`에서 위반이 있으면 `deny`(`report.allowed: false`)다. `report`는 `dryRun: true`이며 각 위반에 점유자 경로(`path`), 요청 경로(`requestedPath`), 점유 범위(`scope`)가 실린다. 서버 모드(`BUN_GRAPH_DB_OCCUPANCY_MODE`)와 공간 모드 중 강제가 있으면 요청 `mode: "advisory"`로 완화할 수 없다.
+- **`absPath`와 `space` 범위**: `absPath`는 등록된 공간 중 가장 긴 루트 접두사로 공간을 찾고(`SpaceMirror.resolveSpaceForValidatedPath`), 실재 경로·심볼릭 링크 검증을 거쳐 공간 밖 경로를 `400 PATH_OUTSIDE_SPACE`로 거부한다. `space`와 `path` 조합은 `resolveValidatedTreePath`로 검증한다. 없는 공간은 `404 SPACE_NOT_FOUND`, 없는 claim은 `404 WORKSPACE_CLAIM_NOT_FOUND`, 소유하지 않은 claim은 `409 WORKSPACE_CLAIM_NOT_OWNED`다.
+- **작업 문맥 `GET /api/hub/context`**: `space`(필수), `path`(선택, 기본 루트), `handoffLimit`(선택)을 받아 대상 경로·조상 `subtree`·(`path`가 루트이거나 디렉터리·`pending`이면) 자손에 해당하는 `activeClaims`, `plannedIntents`, `activeLocks`, `recentHandoffs`를 반환한다. `recentHandoffs`는 완료·중단·만료된 claim을 `claimId`로 중복 제거해 최신순으로 정렬한다.
+- **권한과 영속화**: `/api/hub/*`는 기존 `AccessControl`의 공간(`space`) 표 범위를 그대로 따르며, `POST /api/hub/check`는 상태를 바꾸지 않는 읽기 작업으로 분류되어 `reader`도 자기 공간 범위에서 호출할 수 있다. 서버는 DI 토큰 `AGENT_WORKSPACE_CRDT_SERVICE`·`PATH_OCCUPANCY_SERVICE`로 같은 워크스페이스 서비스와 점유 서비스를 공유하고, `plan`/`claim`/`heartbeat`/`complete`/`abort`와 공간 등록 POST 성공 시 자동 영속화를 위해 `markDirty()`를 호출한다.
 
 ---
 
