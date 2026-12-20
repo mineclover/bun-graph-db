@@ -15,6 +15,9 @@ source: index.ts
   - [선언적 FK · 간편 입력 · 그래프 시각화 명세](./specs/03-schema-fk-graphology-spec.md): [[SchemaFkGraphologySpec]]
   - [MCP 도구 · Stdio · HTTP 서버 권한 명세](./specs/04-mcp-and-api-spec.md): [[McpAndApiSpec]]
   - [포터블 런타임 · 백업 · 스냅샷 명세](./specs/05-persistence-and-ops-spec.md): [[PersistenceAndOpsSpec]]
+  - [에이전트 워크스페이스 CRDT v2 · 점유 · 이벤트 스트림 명세](./specs/06-workspace-crdt-spec.md): [[WorkspaceCrdtSpec]]
+  - [워크스페이스 MCP 도구 명세 (`workspace_*`)](./specs/07-workspace-mcp-tools-spec.md): [[WorkspaceMcpToolsSpec]]
+  - [워크스페이스 시각화 · 브라우저 QA · 거버넌스 정렬 명세](./specs/08-workspace-visualizer-qa-spec.md): [[WorkspaceVisualizerQaSpec]]
 - [시스템 구현 (`engineering/`)](./engineering/01-system-implementation.md): [[SystemImplementation]]
 - [레퍼런스 카탈로그 (`reference/`)](./reference/README.md): [[ReferenceCatalog]]
 
