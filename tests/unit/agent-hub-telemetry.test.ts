@@ -48,6 +48,7 @@ import {
 import {
 	type MetricsExtraGauges,
 	MetricsRegistry,
+	normalizeHubHookFailureReason,
 } from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleOpsOrStudioRoute } from "@/presentation/http/observability/OpsRoutes.js";
 import {
@@ -461,6 +462,7 @@ function makeMcpServer(env: TestEnv): McpHttpServer {
 		{
 			pathIndex: env.pathIndex,
 			occupancy: env.occupancy,
+			mirror: env.mirror,
 			metrics: env.metrics,
 		},
 	);
@@ -1097,6 +1099,159 @@ describe("PM-02/PM-03/PM-07 hub occupancy, hooks, and MCP telemetry", () => {
 		]);
 	});
 
+	it("excludes internal untracked correlation checks from check decision telemetry (F-18)", async () => {
+		const env = await makeEnv({ untrackedDelayMs: 25 });
+		const { space } = registerSpace(
+			env,
+			{ "src/a.ts": "a" },
+			{ identifier: "untracked-telemetry-space", mode: "enforce" },
+		);
+		env.occupancy.claim({
+			space,
+			paths: ["src/a.ts"],
+			agentId: "holder",
+			notice: "holding",
+		});
+		env.writeReports.onWatcherWrite(space, "src/a.ts", "untracked-hash");
+		await waitFor(
+			() => env.metrics.toJsonSnapshot().hub.untrackedTotal === 1,
+			1_500,
+		);
+		let snapshot = env.metrics.toJsonSnapshot();
+		expect(snapshot.hub.untrackedTotal).toBe(1);
+		expect(snapshot.hub.checkDecisions).toEqual({
+			allow: 0,
+			warn: 0,
+			deny: 0,
+		});
+		expect(snapshot.hub.checkBreakdowns).toEqual([]);
+
+		const quiet = env.occupancy.check({
+			space,
+			path: "src/a.ts",
+			agentId: "other-agent",
+			op: "write",
+			recordTelemetry: false,
+		});
+		expect(quiet.decision).toBe("deny");
+		expect(quiet.report.violations[0]?.holderId).toBe("holder");
+		snapshot = env.metrics.toJsonSnapshot();
+		expect(snapshot.hub.checkDecisions).toEqual({
+			allow: 0,
+			warn: 0,
+			deny: 0,
+		});
+		expect(snapshot.hub.checkBreakdowns).toEqual([]);
+
+		env.occupancy.check({
+			space,
+			path: "src/a.ts",
+			agentId: "other-agent",
+			op: "write",
+		});
+		expect(env.metrics.toJsonSnapshot().hub.checkDecisions).toEqual({
+			allow: 0,
+			warn: 0,
+			deny: 1,
+		});
+	});
+
+	it("normalizes hookFailure.reason to a bounded allowlist for telemetry ingestion (F-18)", async () => {
+		const env = await makeEnv();
+		const { url } = await startTestServer(env);
+		const knownReasons = [
+			"timeout",
+			"network",
+			"invalid_json",
+			"invalid_response",
+			"aborted",
+			"parse_error",
+			"http_error",
+			"unknown",
+		];
+		const samples: Array<Record<string, unknown>> = [
+			...knownReasons.map((reason) => ({
+				event: "PreToolUse",
+				hookFailure: { mode: "fail_open", reason },
+			})),
+			...[400, 404, 418].map((status) => ({
+				event: "PreToolUse",
+				hookFailure: { mode: "fail_closed", reason: `http_${status}` },
+			})),
+			...[500, 503].map((status) => ({
+				event: "PreToolUse",
+				hookFailure: { mode: "fail_closed", reason: `http_${status}` },
+			})),
+			...[200, 302].map((status) => ({
+				event: "PreToolUse",
+				hookFailure: { mode: "fail_open", reason: `http_${status}` },
+			})),
+			...Array.from({ length: 20 }, (_, index) => ({
+				event: "PreToolUse",
+				hookFailure: {
+					mode: "fail_open",
+					reason: `arbitrary-client-reason-${index}`,
+				},
+			})),
+		];
+		const response = await postJson(`${url}/api/hub/hook-telemetry`, {
+			samples,
+		});
+		expect(response.status).toBe(200);
+		expect((response.body.data as { recorded: number }).recorded).toBe(
+			samples.length,
+		);
+		const snapshot = env.metrics.toJsonSnapshot();
+		const allowedReasons = new Set([
+			"timeout",
+			"network",
+			"invalid_json",
+			"invalid_response",
+			"aborted",
+			"parse_error",
+			"http_4xx",
+			"http_5xx",
+			"http_other",
+			"http_error",
+			"unknown",
+			"other",
+		]);
+		const observedReasons = Object.keys(snapshot.hub.hookFailures).map(
+			(key) => key.slice(key.indexOf(":") + 1),
+		);
+		expect(
+			observedReasons.every((reason) => allowedReasons.has(reason)),
+		).toBe(true);
+		expect(
+			Object.keys(snapshot.hub.hookFailures).some((key) =>
+				key.includes("arbitrary-client-reason"),
+			),
+		).toBe(false);
+		expect(snapshot.hub.hookFailures["fail_open:timeout"]).toBe(1);
+		expect(snapshot.hub.hookFailures["fail_open:invalid_response"]).toBe(1);
+		expect(snapshot.hub.hookFailures["fail_closed:http_4xx"]).toBe(3);
+		expect(snapshot.hub.hookFailures["fail_closed:http_5xx"]).toBe(2);
+		expect(snapshot.hub.hookFailures["fail_open:http_other"]).toBe(2);
+		expect(snapshot.hub.hookFailures["fail_open:other"]).toBe(20);
+
+		expect(normalizeHubHookFailureReason("HTTP_599")).toBe("http_5xx");
+		expect(normalizeHubHookFailureReason("  Timeout ")).toBe("timeout");
+		expect(normalizeHubHookFailureReason("something-new")).toBe("other");
+		expect(normalizeHubHookFailureReason("")).toBe("unknown");
+
+		const prom = await (await fetch(`${url}/metrics`)).text();
+		expect(prom).toContain(
+			'bun_graph_db_hub_hook_failures_total{mode="fail_closed",reason="http_4xx"} 3',
+		);
+		expect(prom).toContain(
+			'bun_graph_db_hub_hook_failures_total{mode="fail_closed",reason="http_5xx"} 2',
+		);
+		expect(prom).toContain(
+			'bun_graph_db_hub_hook_failures_total{mode="fail_open",reason="other"} 20',
+		);
+		expect(prom).not.toContain("arbitrary-client-reason");
+	});
+
 	it("records hook stage latency, failure modes, and real hook subprocess telemetry", async () => {
 		const env = await makeEnv();
 		const { root, space } = registerSpace(env, {
@@ -1145,7 +1300,7 @@ describe("PM-02/PM-03/PM-07 hub occupancy, hooks, and MCP telemetry", () => {
 		);
 		expect(failClosed.status).toBe(200);
 		snapshot = env.metrics.toJsonSnapshot();
-		expect(snapshot.hub.hookFailures["fail_closed:http_500"]).toBe(1);
+		expect(snapshot.hub.hookFailures["fail_closed:http_5xx"]).toBe(1);
 
 		// Real PreToolUse hook subprocess sends hashMs=0 on /api/hub/check and
 		// reports measured post-response HTTP RTT + total time via /api/hub/hook-telemetry.
@@ -1237,7 +1392,7 @@ describe("PM-02/PM-03/PM-07 hub occupancy, hooks, and MCP telemetry", () => {
 		expect(snapshot.hub.hookSplitLatencyMs.httpRttMs.count).toBe(3);
 		expect(snapshot.hub.hookSplitLatencyMs.clientTotalMs.count).toBe(3);
 		expect(snapshot.hub.hookFailures["fail_open:timeout"]).toBe(1);
-		expect(snapshot.hub.hookFailures["fail_closed:http_500"]).toBe(1);
+		expect(snapshot.hub.hookFailures["fail_closed:http_5xx"]).toBe(1);
 		expect(node?.contentHash).toBe(sha256("after-hook-edit"));
 
 		const prom = await (await fetch(`${url}/metrics`)).text();
@@ -1245,7 +1400,7 @@ describe("PM-02/PM-03/PM-07 hub occupancy, hooks, and MCP telemetry", () => {
 			'bun_graph_db_hub_hook_failures_total{mode="fail_open",reason="timeout"} 1',
 		);
 		expect(prom).toContain(
-			'bun_graph_db_hub_hook_failures_total{mode="fail_closed",reason="http_500"} 1',
+			'bun_graph_db_hub_hook_failures_total{mode="fail_closed",reason="http_5xx"} 1',
 		);
 
 		// Real git pre-commit hook sends one batched post-response telemetry POST.

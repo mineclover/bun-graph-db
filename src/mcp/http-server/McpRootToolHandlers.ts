@@ -1,5 +1,18 @@
 import { validateOpenApiProjection } from "@oa-sdk/openapi-projection-contract";
-import type { PathIndexService } from "../../application/hub/PathIndexService.js";
+import {
+	type ExtractedAnchor,
+	normalizeAnchorName,
+} from "../../application/hub/AnchorExtractor.js";
+import {
+	HubValidationError,
+	isAbsolutePathString,
+	normalizeRelativePath,
+	PathOutsideSpaceError,
+} from "../../application/hub/PathNormalization.js";
+import type {
+	HubSpaceRecord,
+	PathIndexService,
+} from "../../application/hub/PathIndexService.js";
 import type {
 	HubCheckDecision,
 	PathOccupancyService,
@@ -118,9 +131,32 @@ export interface McpHubMetrics {
 	) => void;
 }
 
+/**
+ * Structural mirror port for hub path validation and anchor capture. Keeping
+ * this structural avoids static `SpaceMirror` (Node-only) imports in portable
+ * MCP handler modules.
+ */
+export interface McpHubMirrorPort {
+	resolveValidatedTreePath(
+		spaceKeyOrSpace: string | HubSpaceRecord,
+		rawPath: string,
+	): string | Promise<string>;
+	resolveSpaceForValidatedPath?(
+		absPath: string,
+	):
+		| { space: HubSpaceRecord; path: string }
+		| null
+		| Promise<{ space: HubSpaceRecord; path: string } | null>;
+	extractAnchors?(
+		space: HubSpaceRecord | string,
+		path: string,
+	): ExtractedAnchor[] | Promise<ExtractedAnchor[]>;
+}
+
 export interface McpHubServices {
 	pathIndex: PathIndexService;
 	occupancy: PathOccupancyService;
+	mirror?: McpHubMirrorPort;
 	metrics?: McpHubMetrics;
 }
 
@@ -530,6 +566,123 @@ function resolveHubAgentId(
 	return "mcp-agent";
 }
 
+interface ResolvedMcpHubCheckTarget {
+	space?: HubSpaceRecord;
+	path?: string;
+	absPath?: string;
+}
+
+async function resolveMcpHubCheckTarget(
+	hub: McpHubServices,
+	args: McpCustomToolArgs,
+): Promise<ResolvedMcpHubCheckTarget> {
+	const rawSpace = args.space;
+	if (rawSpace !== undefined && typeof rawSpace !== "string") {
+		throw new HubValidationError("space must be a string");
+	}
+	const rawAbsPath = args.absPath;
+	if (rawAbsPath !== undefined && typeof rawAbsPath !== "string") {
+		throw new HubValidationError("absPath must be a string");
+	}
+	const rawPath = args.path;
+	if (rawPath !== undefined && typeof rawPath !== "string") {
+		throw new HubValidationError("path must be a string");
+	}
+	const spaceKey = typeof rawSpace === "string" ? rawSpace.trim() : undefined;
+	if (rawSpace !== undefined && !spaceKey) {
+		throw new HubValidationError("space must be a non-empty string");
+	}
+	const mirror = hub.mirror;
+	let resolvedSpace: HubSpaceRecord | undefined;
+	let resolvedPath: string | undefined;
+	let passAbsPath: string | undefined;
+	if (typeof rawAbsPath === "string" && rawAbsPath.length > 0) {
+		if (spaceKey) {
+			const space = hub.pathIndex.requireSpace(spaceKey);
+			resolvedSpace = space;
+			if (isAbsolutePathString(rawAbsPath)) {
+				const relative = hub.pathIndex.resolveRelativePath(space, rawAbsPath);
+				if (relative === null) {
+					throw new PathOutsideSpaceError(
+						`Path '${rawAbsPath}' is outside space root '${space.rootPath}'`,
+					);
+				}
+				if (mirror) {
+					await mirror.resolveValidatedTreePath(space, relative);
+				}
+				resolvedPath = normalizeRelativePath(relative);
+			} else {
+				if (mirror) {
+					await mirror.resolveValidatedTreePath(space, rawAbsPath);
+				}
+				resolvedPath = normalizeRelativePath(rawAbsPath);
+			}
+		} else if (
+			mirror?.resolveSpaceForValidatedPath &&
+			isAbsolutePathString(rawAbsPath)
+		) {
+			const validated = await mirror.resolveSpaceForValidatedPath(rawAbsPath);
+			if (validated) {
+				resolvedSpace = validated.space;
+				resolvedPath = validated.path;
+			} else {
+				passAbsPath = rawAbsPath;
+			}
+		} else {
+			passAbsPath = rawAbsPath;
+		}
+	} else if (typeof rawPath === "string") {
+		if (spaceKey) {
+			const space = hub.pathIndex.requireSpace(spaceKey);
+			if (mirror) {
+				await mirror.resolveValidatedTreePath(space, rawPath);
+			}
+			resolvedSpace = space;
+			resolvedPath = normalizeRelativePath(rawPath);
+		} else {
+			resolvedPath = rawPath;
+		}
+	} else if (typeof rawAbsPath === "string") {
+		passAbsPath = rawAbsPath;
+	}
+	return {
+		...(resolvedSpace ? { space: resolvedSpace } : {}),
+		...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
+		...(passAbsPath !== undefined ? { absPath: passAbsPath } : {}),
+	};
+}
+
+async function validateMcpHubTreePath(
+	hub: McpHubServices,
+	rawSpace: unknown,
+	rawPath: unknown,
+): Promise<{ space: HubSpaceRecord; path: string }> {
+	if (typeof rawSpace !== "string" || rawSpace.trim().length === 0) {
+		throw new HubValidationError("space must be a non-empty string");
+	}
+	const space = hub.pathIndex.requireSpace(rawSpace.trim());
+	const pathInput = typeof rawPath === "string" ? rawPath : "";
+	if (hub.mirror) {
+		await hub.mirror.resolveValidatedTreePath(space, pathInput);
+	}
+	return { space, path: normalizeRelativePath(pathInput) };
+}
+
+async function validateMcpHubSpacePaths(
+	hub: McpHubServices,
+	rawSpace: unknown,
+	rawPaths: unknown,
+): Promise<void> {
+	if (!hub.mirror) return;
+	if (typeof rawSpace !== "string" || rawSpace.trim().length === 0) return;
+	if (!Array.isArray(rawPaths)) return;
+	const space = hub.pathIndex.requireSpace(rawSpace.trim());
+	for (const rawPath of rawPaths) {
+		if (typeof rawPath !== "string") continue;
+		await hub.mirror.resolveValidatedTreePath(space, rawPath);
+	}
+}
+
 async function handleHubTool(
 	host: McpRootToolHost,
 	id: string | number | undefined,
@@ -566,22 +719,28 @@ async function handleHubTool(
 			const agentId = resolveHubAgentId(args, audience);
 			switch (toolName) {
 				case "hub_tree": {
+					const target = await validateMcpHubTreePath(
+						hub,
+						args.space,
+						args.path,
+					);
 					const tree = hub.pathIndex.listTree({
-						space: args.space as string,
-						...(typeof args.path === "string" ? { path: args.path } : {}),
+						space: target.space,
+						path: target.path,
 						...(typeof args.depth === "number" ? { depth: args.depth } : {}),
 					});
 					return {
 						...tree,
 						occupancy: hub.occupancy.treeOccupancy({
-							space: args.space as string,
+							space: target.space,
 							path: tree.path,
 							nodePaths: tree.nodes.map((node) => node.path),
 							nowIso: new Date().toISOString(),
 						}),
 					};
 				}
-				case "hub_plan":
+				case "hub_plan": {
+					await validateMcpHubSpacePaths(hub, args.space, args.paths);
 					return hub.occupancy.plan({
 						space: args.space as string,
 						paths: args.paths as string[],
@@ -592,11 +751,79 @@ async function handleHubTool(
 						...(Array.isArray(args.properties)
 							? { properties: args.properties as string[] }
 							: {}),
+						...(Array.isArray(args.anchors)
+							? { anchors: args.anchors as string[] }
+							: {}),
 						...(args.scope === "node" || args.scope === "subtree"
 							? { scope: args.scope }
 							: {}),
 					});
-				case "hub_claim":
+				}
+				case "hub_claim": {
+					await validateMcpHubSpacePaths(hub, args.space, args.paths);
+					const anchorSnapshots = args.anchorSnapshots as
+						| Record<string, string>
+						| undefined;
+					let anchorSnapshotsByPath = args.anchorSnapshotsByPath as
+						| Record<string, Record<string, string>>
+						| undefined;
+					if (
+						anchorSnapshots === undefined &&
+						anchorSnapshotsByPath === undefined &&
+						Array.isArray(args.anchors) &&
+						hub.mirror?.extractAnchors &&
+						typeof args.space === "string" &&
+						args.space.trim().length > 0 &&
+						Array.isArray(args.paths)
+					) {
+						try {
+							const space = hub.pathIndex.requireSpace(args.space.trim());
+							const wanted = new Set(
+								(args.anchors as unknown[])
+									.filter(
+										(anchor): anchor is string =>
+											typeof anchor === "string",
+									)
+									.map(normalizeAnchorName)
+									.filter((anchor) => anchor.length > 0),
+							);
+							const capturedByPath: Record<
+								string,
+								Record<string, string>
+							> = {};
+							for (const rawPath of args.paths) {
+								if (typeof rawPath !== "string") continue;
+								let relPath: string;
+								try {
+									relPath = normalizeRelativePath(rawPath);
+								} catch {
+									continue;
+								}
+								const anchors = await hub.mirror.extractAnchors(
+									space,
+									relPath,
+								);
+								const captured: Record<string, string> = {};
+								for (const anchor of anchors) {
+									if (
+										wanted.size === 0 ||
+										wanted.has(anchor.name)
+									) {
+										captured[anchor.name] =
+											anchor.contentHash;
+									}
+								}
+								if (Object.keys(captured).length > 0) {
+									capturedByPath[relPath] = captured;
+								}
+							}
+							if (Object.keys(capturedByPath).length > 0) {
+								anchorSnapshotsByPath = capturedByPath;
+							}
+						} catch {
+							// Leave snapshots unset; claim validation still runs below.
+						}
+					}
 					return hub.occupancy.claim({
 						space: args.space as string,
 						paths: args.paths as string[],
@@ -607,10 +834,20 @@ async function handleHubTool(
 						...(Array.isArray(args.properties)
 							? { properties: args.properties as string[] }
 							: {}),
+						...(Array.isArray(args.anchors)
+							? { anchors: args.anchors as string[] }
+							: {}),
+						...(anchorSnapshots !== undefined
+							? { anchorSnapshots }
+							: {}),
+						...(anchorSnapshotsByPath !== undefined
+							? { anchorSnapshotsByPath }
+							: {}),
 						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
 						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
 						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
 					});
+				}
 				case "hub_heartbeat":
 					return hub.occupancy.heartbeat({
 						agentId,
@@ -637,18 +874,20 @@ async function handleHubTool(
 						...(typeof args.reason === "string" ? { reason: args.reason } : {}),
 					});
 				case "hub_check": {
+					const target = await resolveMcpHubCheckTarget(hub, args);
 					const result = hub.occupancy.check({
 						agentId,
 						op: args.op as "write" | "delete" | "move",
 						telemetrySurface: "mcp",
-						...(typeof args.space === "string" ? { space: args.space } : {}),
-						...(typeof args.absPath === "string" ? { absPath: args.absPath } : {}),
-						...(typeof args.path === "string" ? { path: args.path } : {}),
+						...target,
 						...(args.mode === "advisory" || args.mode === "enforce"
 							? { mode: args.mode }
 							: {}),
 						...(Array.isArray(args.properties)
 							? { properties: args.properties as string[] }
+							: {}),
+						...(Array.isArray(args.anchors)
+							? { anchors: args.anchors as string[] }
 							: {}),
 					});
 					if (!hub.occupancy.hasDecisionTelemetry?.()) {

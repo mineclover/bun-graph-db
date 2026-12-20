@@ -948,6 +948,17 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			if (
+				typeof body.space === "string" &&
+				body.space.trim().length > 0 &&
+				Array.isArray(body.paths)
+			) {
+				const space = pathIndex.requireSpace(body.space.trim());
+				for (const rawPath of body.paths) {
+					if (typeof rawPath !== "string") continue;
+					await mirror.resolveValidatedTreePath(space, rawPath);
+				}
+			}
 			const data = occupancy.plan({
 				space: body.space as string,
 				paths: body.paths as string[],
@@ -968,6 +979,17 @@ export async function handleHubRoute(
 			const body = await parseJsonObject(request);
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
+			}
+			if (
+				typeof body.space === "string" &&
+				body.space.trim().length > 0 &&
+				Array.isArray(body.paths)
+			) {
+				const space = pathIndex.requireSpace(body.space.trim());
+				for (const rawPath of body.paths) {
+					if (typeof rawPath !== "string") continue;
+					await mirror.resolveValidatedTreePath(space, rawPath);
+				}
 			}
 			const anchorSnapshots = body.anchorSnapshots as
 				| Record<string, string>

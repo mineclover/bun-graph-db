@@ -540,7 +540,7 @@ describe("QA-11 malformed and partial responses", () => {
 		}
 	});
 
-	it("handles partial or unexpected JSON objects without crashing", async () => {
+	it("rejects JSON bodies without a valid decision as invalid_response and honors fail-closed", async () => {
 		const filePath = join(makeTempDir(), "partial.ts");
 		let responseBody: Record<string, unknown> = {};
 		const { url, requests } = await startFaultServer((_request, url) => {
@@ -552,7 +552,7 @@ describe("QA-11 malformed and partial responses", () => {
 			}
 			return jsonResponse({ success: false, error: "Not found" }, 404);
 		});
-		for (const body of [{}, { data: null }]) {
+		for (const body of [{}, { data: null }, { decision: "unexpected" }]) {
 			responseBody = body;
 			for (const failClosed of [false, true]) {
 				const start = requests.length;
@@ -568,9 +568,24 @@ describe("QA-11 malformed and partial responses", () => {
 						...(failClosed ? { AGENT_HUB_FAIL_CLOSED: "true" } : {}),
 					},
 				);
-				expect(result.status).toBe(0);
-				expect(result.stdout.trim()).toBe("");
-				expect(result.stderr).not.toMatch(/agent-hub-hook: .*Error/);
+				expect(result.status, JSON.stringify(body)).toBe(0);
+				if (failClosed) {
+					const denied = parseHookOutput(result.stdout);
+					expect(denied?.hookSpecificOutput?.hookEventName).toBe(
+						"PreToolUse",
+					);
+					expect(denied?.hookSpecificOutput?.permissionDecision).toBe(
+						"deny",
+					);
+					expect(
+						denied?.hookSpecificOutput?.permissionDecisionReason ?? "",
+					).toMatch(/fail-closed.*Invalid Agent Hub check decision/i);
+				} else {
+					expect(result.stdout.trim()).toBe("");
+					expect(result.stderr).toMatch(
+						/Agent Hub unavailable \(fail-open\).*Invalid Agent Hub check decision/i,
+					);
+				}
 				const newRequests = requests.slice(start);
 				expect(
 					newRequests.filter((r) => r.pathname === "/api/hub/check"),
@@ -580,7 +595,10 @@ describe("QA-11 malformed and partial responses", () => {
 				);
 				expect(telemetryRequests).toHaveLength(1);
 				const telemetry = telemetryPayload(telemetryRequests[0]);
-				expect(telemetry.hookFailure).toBeUndefined();
+				expect(telemetry.hookFailure).toEqual({
+					mode: failClosed ? "fail_closed" : "fail_open",
+					reason: "invalid_response",
+				});
 			}
 		}
 	});

@@ -5,8 +5,10 @@ import {
 	mkdirSync,
 	mkdtempSync,
 	readFileSync,
+	renameSync,
 	rmSync,
 	statSync,
+	symlinkSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -1051,6 +1053,7 @@ describe("M3 MCP hub_* tools (§7.2)", () => {
 			{
 				pathIndex: env.pathIndex,
 				occupancy: env.occupancy,
+				mirror: env.mirror,
 				metrics: env.metrics,
 			},
 		);
@@ -1291,6 +1294,153 @@ describe("M3 MCP hub_* tools (§7.2)", () => {
 		);
 		expect((aborted.claims as Array<{ status: string }>)[0]?.status).toBe(
 			"aborted",
+		);
+	});
+
+	it("enforces mirror symlink and root containment checks for MCP hub tools (F-07)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-f07-");
+		const outside = makeTempDir("agent-hub-f07-outside-");
+		const outsideFile = write(outside, "secret.md", "# Secret\n\noutside body");
+		write(root, "inside.md", "# Inside\n\ninside body");
+		write(root, "dir/ok.md", "# OK\n\nok body");
+		symlinkSync(outsideFile, join(root, "escape.md"));
+		symlinkSync(outside, join(root, "escape-dir"));
+		const escapedSpace = env.mirror.registerAndScanSpace({
+			identifier: "mcp-f07-space",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+
+		const symlinkParent = makeTempDir("agent-hub-f07-root-");
+		const symlinkRoot = join(symlinkParent, "space");
+		mkdirSync(symlinkRoot, { recursive: true });
+		write(symlinkRoot, "inside.md", "# Inside\n\ninside body");
+		const symlinkSpace = env.mirror.registerAndScanSpace({
+			identifier: "mcp-f07-symlink-root",
+			rootPath: symlinkRoot,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const originalRoot = join(symlinkParent, "space-orig");
+		renameSync(symlinkSpace.rootPath, originalRoot);
+		symlinkSync(outside, symlinkSpace.rootPath);
+
+		const mcpServer = new McpHttpServer(
+			"http://127.0.0.1:1/graphql",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				mirror: env.mirror,
+				metrics: env.metrics,
+			},
+		);
+		servers.push({
+			port: 0,
+			hostname: "127.0.0.1",
+			stop: async () => {
+				await mcpServer.close();
+			},
+		});
+		const audience = {
+			id: "mcp-principal",
+			role: "writer" as const,
+			tableIds: ["*"],
+		};
+		const expectOutsideCode = async (
+			name: string,
+			args: Record<string, unknown>,
+			caseName: string,
+		): Promise<void> => {
+			const { status, body } = await mcpRequest(
+				mcpServer,
+				"tools/call",
+				{ name, arguments: args },
+				audience,
+			);
+			expect(status, caseName).toBe(200);
+			expect(body.result?.isError, caseName).toBe(true);
+			const payload = JSON.parse(
+				body.result?.content?.[0]?.text ?? "{}",
+			) as { code?: string };
+			expect(payload.code, caseName).toBe("PATH_OUTSIDE_SPACE");
+		};
+
+		await expectOutsideCode(
+			"hub_check",
+			{
+				space: escapedSpace.identifier,
+				path: "escape.md",
+				agentId: "mcp-agent",
+				op: "write",
+			},
+			"hub_check relative symlink",
+		);
+		await expectOutsideCode(
+			"hub_check",
+			{
+				space: escapedSpace.identifier,
+				absPath: join(root, "escape.md"),
+				agentId: "mcp-agent",
+				op: "write",
+			},
+			"hub_check absolute symlink",
+		);
+		await expectOutsideCode(
+			"hub_check",
+			{
+				absPath: join(root, "escape.md"),
+				agentId: "mcp-agent",
+				op: "write",
+			},
+			"hub_check absPath-only symlink",
+		);
+		await expectOutsideCode(
+			"hub_tree",
+			{ space: escapedSpace.identifier, path: "escape-dir/secret.md" },
+			"hub_tree symlink directory",
+		);
+		await expectOutsideCode(
+			"hub_plan",
+			{
+				space: escapedSpace.identifier,
+				paths: ["escape.md"],
+				agentId: "mcp-agent",
+			},
+			"hub_plan symlink",
+		);
+		await expectOutsideCode(
+			"hub_claim",
+			{
+				space: escapedSpace.identifier,
+				paths: ["escape-dir/secret.md"],
+				agentId: "mcp-agent",
+			},
+			"hub_claim symlink",
+		);
+		await expectOutsideCode(
+			"hub_check",
+			{
+				space: symlinkSpace.identifier,
+				path: "inside.md",
+				agentId: "mcp-agent",
+				op: "write",
+			},
+			"hub_check symlinked root",
+		);
+		await expectOutsideCode(
+			"hub_tree",
+			{ space: symlinkSpace.identifier },
+			"hub_tree symlinked root",
 		);
 	});
 });

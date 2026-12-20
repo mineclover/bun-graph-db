@@ -3431,6 +3431,7 @@ export class McpToolRegistry {
           notice: { type: 'string' },
           ttlMs: { type: 'integer', minimum: 1 },
           properties: { type: 'array', items: { type: 'string' } },
+          anchors: { type: 'array', items: { type: 'string' } },
           scope: { type: 'string', enum: ['node', 'subtree'] },
         },
       },
@@ -3464,6 +3465,18 @@ export class McpToolRegistry {
           planId: { type: 'string', minLength: 1 },
           scope: { type: 'string', enum: ['node', 'subtree'] },
           properties: { type: 'array', items: { type: 'string' } },
+          anchors: { type: 'array', items: { type: 'string' } },
+          anchorSnapshots: {
+            type: 'object',
+            additionalProperties: { type: 'string' },
+          },
+          anchorSnapshotsByPath: {
+            type: 'object',
+            additionalProperties: {
+              type: 'object',
+              additionalProperties: { type: 'string' },
+            },
+          },
           ttlMs: { type: 'integer', minimum: 1 },
           notice: { type: 'string' },
         },
@@ -3582,6 +3595,7 @@ export class McpToolRegistry {
           op: { type: 'string', enum: ['write', 'delete', 'move'] },
           mode: { type: 'string', enum: ['advisory', 'enforce'] },
           properties: { type: 'array', items: { type: 'string' } },
+          anchors: { type: 'array', items: { type: 'string' } },
         },
       },
       outputSchema: {

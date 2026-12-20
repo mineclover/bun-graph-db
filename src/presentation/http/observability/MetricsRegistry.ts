@@ -56,6 +56,19 @@ export interface HubHookLatencySplit {
 }
 
 export type HubHookFailureMode = "fail_open" | "fail_closed";
+export type HubHookFailureReason =
+	| "timeout"
+	| "network"
+	| "invalid_json"
+	| "invalid_response"
+	| "aborted"
+	| "parse_error"
+	| "http_4xx"
+	| "http_5xx"
+	| "http_other"
+	| "http_error"
+	| "unknown"
+	| "other";
 export type HubWatchReconcileMode = "incremental" | "full";
 export type HubWatchSkippedReason = "ignored" | "symlink" | "error";
 export type HubScanPathKind = "file" | "dir" | "skipped";
@@ -210,6 +223,49 @@ function normalizeStage(
 	if (stage === "hash" || stage === "hashMs") return "hashMs";
 	if (stage === "http_rtt" || stage === "httpRttMs") return "httpRttMs";
 	return "clientTotalMs";
+}
+
+const HUB_HOOK_FAILURE_REASONS: ReadonlySet<string> = new Set<
+	HubHookFailureReason
+>([
+	"timeout",
+	"network",
+	"invalid_json",
+	"invalid_response",
+	"aborted",
+	"parse_error",
+	"http_4xx",
+	"http_5xx",
+	"http_other",
+	"http_error",
+	"unknown",
+	"other",
+]);
+
+/**
+ * Collapses arbitrary client-supplied hook failure reasons onto a bounded
+ * allowlist so Prometheus label cardinality stays bounded. HTTP status codes
+ * become status classes (`http_4xx`, `http_5xx`, `http_other`) and anything
+ * unrecognized becomes `other`.
+ */
+export function normalizeHubHookFailureReason(
+	rawReason: unknown,
+): HubHookFailureReason {
+	if (typeof rawReason !== "string") return "unknown";
+	const trimmed = rawReason.trim();
+	if (trimmed.length === 0) return "unknown";
+	const normalized = trimmed.toLowerCase();
+	const httpStatus = /^http_(\d{3})$/.exec(normalized);
+	if (httpStatus) {
+		const status = Number(httpStatus[1]);
+		if (status >= 400 && status <= 499) return "http_4xx";
+		if (status >= 500 && status <= 599) return "http_5xx";
+		return "http_other";
+	}
+	if (HUB_HOOK_FAILURE_REASONS.has(normalized)) {
+		return normalized as HubHookFailureReason;
+	}
+	return "other";
 }
 
 function escapePrometheusLabel(value: string): string {
@@ -455,10 +511,7 @@ export class MetricsRegistry {
 			rawMode === "fail_closed" || rawMode === "closed"
 				? "fail_closed"
 				: "fail_open";
-		const normalizedReason =
-			typeof rawReason === "string" && rawReason.trim().length > 0
-				? rawReason.trim()
-				: "unknown";
+		const normalizedReason = normalizeHubHookFailureReason(rawReason);
 		const key = `${normalizedMode}:${normalizedReason}`;
 		this.hubHookFailures.set(key, (this.hubHookFailures.get(key) ?? 0) + 1);
 	}

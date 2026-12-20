@@ -42,6 +42,7 @@ import {
 	type HubRouteDependencies,
 	handleHubRoute,
 } from "@/presentation/http/routes/HubRoutes.js";
+import { McpHttpServer } from "@/mcp/http-server/McpHttpServer.js";
 import { sha256Hex } from "@/shared/utils/portableHash.js";
 
 const T0 = "2026-12-20T00:00:00.000Z";
@@ -2082,5 +2083,214 @@ describe("M5 Wave 1 regressions (F-12, F-19)", () => {
 		expect(flat.claims[0]?.metadata).toMatchObject({
 			anchorSnapshots: { "md:intro": aHash },
 		});
+	});
+
+	it("exposes and forwards MCP anchor fields, snapshots, and per-path snapshots (F-15)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const aContent = "# Intro\n\nbody A\n\n# API\n\napi A";
+		const bContent = "# Intro\n\nbody B\n\n# API\n\napi B";
+		const space = registerSpace(
+			env,
+			root,
+			{ "a.md": aContent, "b.md": bContent },
+			{ identifier: "mcp-anchor-space", mode: "enforce" },
+		);
+		const aAnchors = anchorsByName(
+			extractAnchorsFromContent("a.md", aContent),
+		);
+		const bAnchors = anchorsByName(
+			extractAnchorsFromContent("b.md", bContent),
+		);
+		const aIntro = aAnchors.get("md:intro")?.contentHash;
+		const bIntro = bAnchors.get("md:intro")?.contentHash;
+		expect(aIntro).toBeTruthy();
+		expect(bIntro).toBeTruthy();
+
+		const mcpServer = new McpHttpServer(
+			"http://127.0.0.1:1/graphql",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				mirror: env.mirror,
+			},
+		);
+		const audience = {
+			id: "mcp-anchor-agent",
+			role: "writer" as const,
+			tableIds: ["*"],
+		};
+		interface McpResponseBody {
+			result?: {
+				isError?: boolean;
+				content?: Array<{ text?: string }>;
+				structuredContent?: Record<string, unknown>;
+				tools?: Array<{
+					name: string;
+					inputSchema: { properties?: Record<string, unknown> };
+				}>;
+			};
+			error?: { code?: number; message?: string };
+		}
+		const mcpRequest = async (
+			method: string,
+			params?: Record<string, unknown>,
+		): Promise<McpResponseBody> => {
+			const response = await mcpServer.handleRequest(
+				new Request("http://localhost/mcp", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method,
+						...(params ? { params } : {}),
+					}),
+				}),
+				audience,
+			);
+			expect(response.status).toBe(200);
+			const body = (await response.json()) as McpResponseBody;
+			expect(body.error).toBeUndefined();
+			return body;
+		};
+		const callTool = async (
+			name: string,
+			args: Record<string, unknown>,
+		): Promise<Record<string, unknown>> => {
+			const body = await mcpRequest("tools/call", {
+				name,
+				arguments: args,
+			});
+			expect(body.result?.isError, name).toBe(false);
+			const structured = body.result?.structuredContent;
+			expect(structured, name).toBeDefined();
+			expect(JSON.parse(body.result?.content?.[0]?.text ?? "{}")).toEqual(
+				structured,
+			);
+			return structured ?? {};
+		};
+
+		try {
+			const listed = await mcpRequest("tools/list");
+			const tools = listed.result?.tools ?? [];
+			const propertiesFor = (name: string): Record<string, unknown> =>
+				tools.find((tool) => tool.name === name)?.inputSchema.properties ??
+				{};
+			expect(propertiesFor("hub_plan")).toHaveProperty("anchors");
+			expect(propertiesFor("hub_claim")).toMatchObject({
+				anchors: expect.anything(),
+				anchorSnapshots: expect.anything(),
+				anchorSnapshotsByPath: expect.anything(),
+			});
+			expect(propertiesFor("hub_check")).toHaveProperty("anchors");
+
+			const plan = await callTool("hub_plan", {
+				space: space.identifier,
+				paths: ["a.md"],
+				anchors: ["md:intro"],
+			});
+			const plans = plan.plans as Array<{
+				targetProperties: string[];
+			}>;
+			expect(plans[0]?.targetProperties).toEqual(["md:intro"]);
+
+			const claimed = await callTool("hub_claim", {
+				space: space.identifier,
+				paths: ["a.md", "b.md"],
+				anchors: ["md:intro"],
+				agentId: "mcp-anchor-agent",
+			});
+			const claims = claimed.claims as WorkspaceClaimRecord[];
+			expect(
+				claims.find((claim) => claim.metadata?.path === "a.md")?.metadata,
+			).toMatchObject({
+				anchorSnapshots: { "md:intro": aIntro },
+			});
+			expect(
+				claims.find((claim) => claim.metadata?.path === "b.md")?.metadata,
+			).toMatchObject({
+				anchorSnapshots: { "md:intro": bIntro },
+			});
+
+			const foreign = await callTool("hub_check", {
+				space: space.identifier,
+				path: "a.md",
+				agentId: "other-agent",
+				op: "write",
+				anchors: ["md:intro"],
+			});
+			expect(foreign.decision).toBe("deny");
+			const foreignReport = foreign.report as {
+				violations: Array<{ overlappingProperties: string[] }>;
+			};
+			expect(foreignReport.violations[0]?.overlappingProperties).toEqual([
+				"md:intro",
+			]);
+			const otherAnchor = await callTool("hub_check", {
+				space: space.identifier,
+				path: "a.md",
+				agentId: "other-agent",
+				op: "write",
+				anchors: ["md:api"],
+			});
+			expect(otherAnchor.decision).toBe("allow");
+
+			env.occupancy.abort({
+				agentId: "mcp-anchor-agent",
+				all: true,
+				space,
+			});
+			const perPath = await callTool("hub_claim", {
+				space: space.identifier,
+				paths: ["a.md", "b.md"],
+				anchors: ["md:intro"],
+				anchorSnapshotsByPath: {
+					"a.md": { "md:intro": "explicit-a" },
+					"b.md": { "md:intro": "explicit-b" },
+				},
+				agentId: "mcp-explicit-agent",
+			});
+			const perPathClaims = perPath.claims as WorkspaceClaimRecord[];
+			expect(
+				perPathClaims.find((claim) => claim.metadata?.path === "a.md")
+					?.metadata,
+			).toMatchObject({
+				anchorSnapshots: { "md:intro": "explicit-a" },
+			});
+			expect(
+				perPathClaims.find((claim) => claim.metadata?.path === "b.md")
+					?.metadata,
+			).toMatchObject({
+				anchorSnapshots: { "md:intro": "explicit-b" },
+			});
+
+			env.occupancy.abort({
+				agentId: "mcp-explicit-agent",
+				all: true,
+				space,
+			});
+			const flat = await callTool("hub_claim", {
+				space: space.identifier,
+				paths: ["a.md"],
+				anchors: ["md:api"],
+				anchorSnapshots: { "md:api": "explicit-flat" },
+				agentId: "mcp-flat-agent",
+			});
+			const flatClaims = flat.claims as WorkspaceClaimRecord[];
+			expect(flatClaims[0]?.metadata).toMatchObject({
+				anchorSnapshots: { "md:api": "explicit-flat" },
+			});
+		} finally {
+			await mcpServer.close();
+		}
 	});
 });

@@ -191,6 +191,8 @@ export interface HubCheckInput {
 	mode?: OccupancyMode;
 	properties?: readonly string[];
 	anchors?: readonly string[];
+	/** Whether to emit check decision telemetry (defaults to `true`). */
+	recordTelemetry?: boolean;
 	nowIso?: string;
 	/** Surface attribution for check telemetry; defaults to `service`. */
 	telemetrySurface?: HubCheckTelemetrySurface;
@@ -1549,6 +1551,13 @@ export class PathOccupancyService {
 		if (input.mode !== undefined && !isOccupancyMode(input.mode)) {
 			throw new HubValidationError("mode must be one of: advisory, enforce");
 		}
+		if (
+			input.recordTelemetry !== undefined &&
+			typeof input.recordTelemetry !== "boolean"
+		) {
+			throw new HubValidationError("recordTelemetry must be a boolean");
+		}
+		const recordTelemetry = input.recordTelemetry !== false;
 		const telemetrySurface = input.telemetrySurface ?? "service";
 		if (
 			telemetrySurface !== "rest" &&
@@ -1660,8 +1669,10 @@ export class PathOccupancyService {
 			reason,
 			surface: telemetrySurface,
 		};
-		this.telemetry?.onCheckDecision?.(decision, telemetryEvent);
-		this.telemetry?.onCheck?.(telemetryEvent);
+		if (recordTelemetry) {
+			this.telemetry?.onCheckDecision?.(decision, telemetryEvent);
+			this.telemetry?.onCheck?.(telemetryEvent);
+		}
 		const report = buildOccupancyReport({
 			mode: effectiveMode,
 			dryRun: true,

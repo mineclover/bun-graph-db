@@ -347,6 +347,9 @@ export async function startStandaloneServer(
 			CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
 		);
 	agentWorkspaceCrdtService.ensureSchema();
+	const spaceMirror = await container.resolve<SpaceMirror>(
+		CommonTokens.SPACE_MIRROR_SERVICE,
+	);
 
 	const httpHooks = {
 		onMutationSuccess: () => {
@@ -363,6 +366,7 @@ export async function startStandaloneServer(
 		hubServices: {
 			pathIndex: pathIndexService,
 			occupancy: pathOccupancyService,
+			mirror: spaceMirror,
 		},
 		workspaceServices: {
 			workspace: agentWorkspaceCrdtService,
@@ -389,9 +393,6 @@ export async function startStandaloneServer(
 		agentWorkspaceCrdtService,
 		rowConcurrencyService,
 		() => workspaceEvents.lastEventId(),
-	);
-	const spaceMirror = await container.resolve<SpaceMirror>(
-		CommonTokens.SPACE_MIRROR_SERVICE,
 	);
 	spaceMirror.setTelemetry({
 		onScan: (event) => {

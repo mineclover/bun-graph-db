@@ -272,7 +272,12 @@ async function handlePreToolUse(payload, config) {
 	const afterFetchAt = nowMs();
 	const httpRttMs = Math.max(0, afterFetchAt - fetchStartedAt);
 	const clientTotalMs = Math.max(0, afterFetchAt - handlerStartedAt);
-	if (!response.ok || !body || typeof body !== "object") {
+	if (
+		!response.ok ||
+		!body ||
+		typeof body !== "object" ||
+		Array.isArray(body)
+	) {
 		const detail = response.ok
 			? "Invalid Agent Hub check response"
 			: describeHttpError(response, body, "Agent Hub check failed");
@@ -289,15 +294,34 @@ async function handlePreToolUse(payload, config) {
 		handlePreToolUseFailure(config, absPath, detail);
 		return;
 	}
+	const result =
+		body.data && typeof body.data === "object" ? body.data : body;
+	const decision =
+		result && typeof result === "object" ? result.decision : undefined;
+	if (decision !== "allow" && decision !== "warn" && decision !== "deny") {
+		await sendHookTelemetry(config, {
+			event: "PreToolUse",
+			hookLatencyMs: clientTotalMs,
+			httpRttMs,
+			clientTotalMs,
+			hookFailure: {
+				mode: config.failClosed ? "fail_closed" : "fail_open",
+				reason: "invalid_response",
+			},
+		});
+		handlePreToolUseFailure(
+			config,
+			absPath,
+			"Invalid Agent Hub check decision",
+		);
+		return;
+	}
 	await sendHookTelemetry(config, {
 		event: "PreToolUse",
 		hookLatencyMs: clientTotalMs,
 		httpRttMs,
 		clientTotalMs,
 	});
-	const result =
-		body.data && typeof body.data === "object" ? body.data : body;
-	const decision = result.decision;
 	const description = formatViolations(result, absPath);
 	const targetPath =
 		typeof result.path === "string" ? result.path : absPath;

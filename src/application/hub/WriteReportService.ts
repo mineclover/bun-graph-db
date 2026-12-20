@@ -469,6 +469,7 @@ export class WriteReportService {
 				path: relPath,
 				agentId: "__watcher_untracked__",
 				op: "write",
+				recordTelemetry: false,
 			});
 			const seen = new Set<string>();
 			for (const violation of result.report.violations) {
