@@ -96,7 +96,7 @@ invariants:
 | --- | --- | --- |
 | `OFL-1..11` Gate 2/3 등록 | 완료 (`spec-management-platform` `95401ba`, `google-tools` `3ccd4702`) | 공식 21종/통합 33종 반영 및 parity 테스트 `4/4 pass` 완료 |
 | Tier 0-5 권위 슬러그 및 교차 표기 | 완료 (옵션 A `<authority>:<id>`, `ReferenceScheme` `'authority'`) | `AUTHORITY_REF_REGEX` 반영 및 `document-path` 30/30 통과 |
-| `identifier-matrix` `needs-audit` 항목 | 완료 (`0 needs-audit`, `157 verified`) — Google Sheet `MR-*`/`MC-*`/`CM-*` 실측(`140`/`77`/`217`) 및 Space `STS-005` `rev 30`(`10/25`, `b3:60c10db9...`) 재투영 완료 | 완료 |
+| `identifier-matrix` 정합화 및 잔여 항목 | 완료 (`245/245 verified`, `0 pending-decision`, `0 needs-audit`, `0 pending-gate2`) — Google Sheet `MR-*`/`MC-*`/`CM-*` 실측(`140`/`77`/`217`), Space `STS-005` `rev 30`(`10/25`, `b3:60c10db9...`) 재투영, `local-ref/v1` `[A-Za-z0-9_-]+` 및 88건 일관성 규칙 확정 완료 | 완료 |
 | `bun-graph-db/package.json` `file:` 경로 | 해소됨 (`"@oa-sdk/openapi-projection-contract": "0.2.0"`) | 완료 |
 
 ---
