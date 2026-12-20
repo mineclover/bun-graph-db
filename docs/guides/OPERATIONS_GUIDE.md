@@ -17,6 +17,12 @@ sources:
   - src/application/services/WorkspaceEvents.ts
   - src/application/services/WorkspaceBoard.ts
   - src/presentation/http/routes/WorkspaceEventStream.ts
+  - src/application/hub/PathNormalization.ts
+  - src/application/hub/IgnoreMatcher.ts
+  - src/application/hub/PathIndexService.ts
+  - src/application/hub/SpaceMirror.ts
+  - src/presentation/http/routes/HubRoutes.ts
+  - scripts/benchmark-hub-scan.ts
   - scripts/occupancy-simulator.ts
 tests:
   - tests/unit/access-control.test.ts
@@ -27,6 +33,7 @@ tests:
   - tests/unit/engine-optimizations-p0-p2.test.ts
   - tests/unit/observability-studio-and-security-ops.test.ts
   - tests/unit/workspace-event-feed.test.ts
+  - tests/unit/agent-hub-m1.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -122,7 +129,7 @@ HTTP 서버를 거치는 노드·속성 값 쓰기는 모두 같은 점유 정�
 
 페이지가 쓰는 API는 다음과 같다.
 
-- `GET /api/workspace/events?tableId=` — Server-Sent Events. 연결 직후 `ready`(`tableKeys`)를 보내고, 그 표의 이벤트를 `id`·`event`·`data` 프레임으로 보낸다. 이벤트 종류는 `plan`, `claim`(상태 변화 전체), `lock`(`held`/`released`), `change`(커밋된 버전), `write`(일반 노드 쓰기의 `ok`/`warned`/`blocked`와 점유자), `resync`(CRDT 병합으로 다시 읽어야 함)다. 이벤트는 트랜잭션이 커밋된 뒤에만 나가고, 롤백되거나 거부된 쓰기·dry run은 보내지 않는다. 15초마다 keep-alive 주석을 보내며, 따라오지 못하는 클라이언트는 연결을 끊어 다시 연결하게 한다.
+- `GET /api/workspace/events?tableId=` — Server-Sent Events. 연결 직후 `ready`(`tableKeys`)를 보내고, 그 표의 이벤트를 `id`·`event`·`data` 프레임으로 보낸다. 이벤트 종류는 `plan`, `claim`(상태 변화 전체), `lock`(`held`/`released`), `change`(커밋된 버전), `write`(일반 노드 쓰기의 `ok`/`warned`/`blocked`와 점유자, 그리고 허브 미러의 `source: "watcher"` 감지), `path`(허브 경로 색인의 `created`/`deleted`/`moved`), `resync`(CRDT 병합으로 다시 읽어야 함)다. 이벤트는 트랜잭션이 커밋된 뒤에만 나가고, 롤백되거나 거부된 쓰기·dry run은 보내지 않는다. 15초마다 keep-alive 주석을 보내며, 따라오지 못하는 클라이언트는 연결을 끊어 다시 연결하게 한다.
 - `GET /api/workspace/board?tableId=&offset=&limit=` — 행(속성 값 포함, 한 번에 최대 1000행), 열, 살아 있는 claim·plan·행 락, `eventCursor`. 클라이언트는 `eventCursor` 이하의 이벤트를 이미 반영된 것으로 보고 건너뛴다.
 - `GET /api/workspace/board/rows?tableId=&nodeIds=1,2` — 지정한 행(최대 500개)의 현재 값. 표에 없는 id는 빠진다.
 
@@ -135,6 +142,23 @@ pnpm run demo:occupancy -- --base http://127.0.0.1:4420 --table occupancy-demo -
 ```
 
 각 에이전트는 계획 → claim → `X-Agent-Id`로 속성 쓰기 → 완료(커밋)를 반복한다. `--intrusion`(기본 0.15)의 확률로 남의 claim에 쓰고 그중 `--enforce`(기본 0.5) 비율은 `enforce`로 보내 경고·차단을 만들며, `--batch 1`이면 행 락을 잡는 일괄 작업이 함께 돈다. `--spread`는 에이전트들이 함께 일하는 행 범위(시간에 따라 이동)이고 `0`이면 표 전체에 흩어진다. `--hotspot`(기본 0.3)의 확률로 에이전트는 그 범위 가운데 몇 행(`--hotspot-rows`, 기본 3)의 같은 두 열을 노리므로 계획 겹침과 claim 거부가 자주 생긴다. claim을 거부당한 에이전트는 `--pushy`(기본 0.5)의 확률로 그냥 쓰므로, 점유자 쪽에서 경고나 차단이 보인다. 옵션 전체는 `scripts/occupancy-simulator.ts` 머리말에 있다.
+
+### 에이전트 허브 경로 색인 및 미러 (M1)
+
+에이전트 허브 M1은 공간(작업 트리 루트 하나)마다 표 하나를 만들어 경로 색인과 파일 시스템 미러를 유지한다. 이 단계에서는 공간 등록·조회·트리 조회·SSE 이벤트만 제공하며, 점유·훅·보기 페이지는 이후 단계에서 이 색인을 사용한다.
+
+- **공간 등록과 목록**: `POST /api/hub/spaces`(`{identifier, rootPath, mode?, ignoreGlobs?}`)는 루트를 `realpath` 절대 경로로 정규화해 표·`hub_spaces` 행·경로 속성(`kind`, `size`, `mtime`, `contentHash`, `lastWriter`, `lastWriteAt`)·루트 노드(`content = ""`, `kind = "dir"`)를 하나의 트랜잭션으로 만들고 초기 스캔 요약(`scanJobId`, `scan`)을 `201`로 돌려준다. `GET /api/hub/spaces`는 등록된 공간 목록을 반환한다. `POST /api/hub/spaces`는 전역 `admin` 권한이 필요하고, 나머지 `/api/hub/*` 조회는 `space` 쿼리·본문 값을 표 범위 키로 삼아 기존 `AccessControl`의 표 범위 토큰으로 제한한다.
+- **스키마와 노드 표현**: `PathIndexService.ensureSchema()`가 `hub_spaces`와 `parentOf` 관계 타입을 멱등하게 만든다(마이그레이션 버전은 늘리지 않는다). 색인 노드는 `nodes.content`에 공간 기준 정규화 상대 경로(루트는 `""`), `nodes.title`에 마지막 이름을 저장하고, 디렉터리 포함 관계는 `parentOf` 엣지로 표현한다. 각 공간 표에는 미러 속성 6개가 있다.
+- **경로 정규화와 탈출 차단**: 경로는 `\`를 `/`로 바꾸고 `.`·`..`·중복 구분자를 접으며, 절대 경로·`..` 탈출·심볼릭 링크로 공간 밖을 가리키는 경로·형제 접두사(`/tmp/root2` 대 `/tmp/root`)는 `400 PATH_OUTSIDE_SPACE`로 거부한다. `GET /api/hub/tree?space=&path=&depth=`는 공간과 경로를 검증한 뒤 요청 경로를 루트로 하는 상대 깊이 노드(`id`, `path`, `name`, `parentPath`, `kind`, `size`, `mtime`, `contentHash`, `lastWriter`, `lastWriteAt`, `depth`, `childCount`)를 반환하며, 없는 공간은 `404 SPACE_NOT_FOUND`, 없는 경로는 `404 PATH_NOT_FOUND`, 잘못된 깊이는 `400 VALIDATION_ERROR`다.
+- **초기 스캔**: 공간 루트를 재귀 순회해 `.git`을 항상 제외하고 루트·중첩 `.gitignore`와 공간 `ignoreGlobs`를 적용한다. 심볼릭 링크는 따라가지 않고 색인하지 않는다. `maxHashBytes`(기본 16 MiB) 이하의 일반 파일은 SHA-256 `contentHash`를 기록하고 더 큰 파일은 `contentHash: ""`로 크기·수정 시각만 기록한다. 결과는 한 트랜잭션의 배치로 커밋되며(초기 스캔은 이벤트를 발행하지 않는다), 재스캔은 디스크에서 사라진 비-`pending` 항목을 정리하되 `pending` 노드는 보존한다.
+- **실시간 감시**: 공간 등록 후 `fs.watch(root, { recursive: true })`로 받은 이벤트 파일명을 기본 80ms 디바운스로 모아 변경된 경로만 증분 재조정한다. 이벤트 경로에 `.git` 세그먼트가 있으면 즉시 무시하고, 파일명이 없는 이벤트나 `.gitignore` 변경은 전체 스냅샷 재조정으로 폴백한다. 증분 재조정은 후보 경로와 조상 디렉터리의 `.gitignore`·공간 `ignoreGlobs`를 적용해 `lstat`·크기·내용 해시·수정 시각을 비교하고, 새 디렉터리는 하위 트리를 순회해 빠른 `mkdir`+쓰기를 반영하며 심볼릭 링크는 무시한다. 새 경로는 `path`(`created`), 파일 변경은 `write`(`source: "watcher"`, `actorId: null`)와 색인 노드의 `lastWriter: "unknown"`, 삭제는 `path`(`deleted`), 내용 해시가 같고 크기가 0보다 큰 파일의 삭제·생성 짝은 `path`(`moved`, `fromPath`, `path`)로 기록한다(빈 파일은 이름 변경으로 짝지지 않는다). 초기 스캔은 `lastWriter`를 기록하지 않으며, 무시된 경로는 색인·이벤트에서 제외된다. 서버는 기동 시 저장된 공간의 감시를 재개하며 루트 디렉터리가 없으면 경고하고 계속한다. 종료 시 컨테이너 해제가 감시자와 디바운스 타이머를 정리한다.
+- **이벤트 스트림**: `GET /api/hub/events?space=`는 `GET /api/workspace/events`와 같은 SSE 형식을 쓰며, 공간을 지정하면 그 표의 `path`·`write` 이벤트만, 생략하면 모든 워크스페이스 이벤트를 보낸다. `streamWorkspaceEvents`는 두 경로가 공유하는 스트림 헬퍼다.
+
+초기 스캔 기준선은 200개 디렉터리에 500개씩 총 100,000개 파일을 만든 뒤 `SpaceMirror.registerAndScanSpace`로 측정한다.
+
+```bash
+node --import tsx scripts/benchmark-hub-scan.ts
+```
 
 ---
 
