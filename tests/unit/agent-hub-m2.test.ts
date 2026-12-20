@@ -2149,6 +2149,12 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 		if (!overwrittenClaim || !sourcePlan || !overwrittenPlan) {
 			throw new Error("Expected seeded claims and plans");
 		}
+		const overwrittenLock = env.db
+			.query<{ owner_id: string }, [string]>(
+				`SELECT owner_id FROM node_locks WHERE node_id = ?`,
+			)
+			.get(overwrittenClaim.nodeId);
+		expect(overwrittenLock?.owner_id).toBe("agent-dst");
 
 		env.pathIndex.applyMirrorChanges(
 			space.tableId,
@@ -2215,6 +2221,13 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 			);
 		expect(Number(intentRow?.deleted)).toBe(1);
 		expect(intentRow?.phase).toBe("aborted");
+		expect(
+			env.db
+				.query<{ node_id: string }, [string]>(
+					`SELECT node_id FROM node_locks WHERE node_id = ?`,
+				)
+				.get(overwrittenClaim.nodeId),
+		).toBeNull();
 	});
 });
 

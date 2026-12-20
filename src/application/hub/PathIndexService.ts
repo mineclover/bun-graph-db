@@ -230,6 +230,22 @@ interface RawNodeRow {
 	content: string;
 }
 
+/**
+ * Exact-path lookup for subtree reads. Kept as a separate statement from the
+ * descendant range query so SQLite can use the `(table_id, content)` index
+ * range scan instead of scanning every row of the table.
+ */
+export const SUBTREE_NODE_EXACT_SQL =
+	`SELECT id, content FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`;
+
+/** Descendant range query (half-open `[lower, upper)` under `table_id`). */
+export const SUBTREE_NODE_RANGE_SQL =
+	`SELECT id, content FROM nodes
+	 WHERE table_id = ?
+	   AND content COLLATE BINARY >= ?
+	   AND content COLLATE BINARY < ?
+	 ORDER BY content ASC`;
+
 interface RawSubtreeRow {
 	id: number | bigint | string;
 	content: string;
@@ -1010,14 +1026,13 @@ export class PathIndexService {
 				.all(tableId);
 		}
 		const { lower, upper } = subtreePathRange(relPath);
-		return this.db
-			.query<RawNodeRow, [string, string, string, string]>(
-				`SELECT id, content FROM nodes
-				 WHERE table_id = ?
-				   AND (content = ? OR (content COLLATE BINARY >= ? AND content COLLATE BINARY < ?))
-				 ORDER BY content ASC`,
-			)
-			.all(tableId, relPath, lower, upper);
+		const exact = this.db
+			.query<RawNodeRow, [string, string]>(SUBTREE_NODE_EXACT_SQL)
+			.get(tableId, relPath);
+		const descendants = this.db
+			.query<RawNodeRow, [string, string, string]>(SUBTREE_NODE_RANGE_SQL)
+			.all(tableId, lower, upper);
+		return exact ? [exact, ...descendants] : descendants;
 	}
 
 	getNodeByPath(tableId: string, relPath: string): PathIndexNode | null {
@@ -1645,7 +1660,7 @@ export class PathIndexService {
 
 				const deleteStaleDescendantsPreservingPending = (
 					path: string,
-				): Array<{ path: string; kind: PathNodeKind }> => {
+				): Array<{ id: string; path: string; kind: PathNodeKind }> => {
 					const { lower, upper } = subtreePathRange(path);
 					const rows = selectSubtreeWithKindStmt
 						.all(table.numericId, path, lower, upper)
@@ -1664,13 +1679,18 @@ export class PathIndexService {
 							ancestor = parentRelativePath(ancestor);
 						}
 					}
-					const removed: Array<{ path: string; kind: PathNodeKind }> = [];
+					const removed: Array<{
+						id: string;
+						path: string;
+						kind: PathNodeKind;
+					}> = [];
 					for (const row of rows) {
 						if (pendingPaths.has(row.content)) continue;
 						if (preservedAncestors.has(row.content)) continue;
 						const kind = parseNodeKind(row.kind ?? undefined, "file");
-						deleteNodeById(toNumericId(row.id), row.content);
-						removed.push({ path: row.content, kind });
+						const id = toNumericId(row.id);
+						deleteNodeById(id, row.content);
+						removed.push({ id: String(id), path: row.content, kind });
 					}
 					return removed;
 				};
@@ -1696,6 +1716,7 @@ export class PathIndexService {
 									op: "deleted",
 									path: removedDescendant.path,
 									kind: removedDescendant.kind,
+									nodeId: removedDescendant.id,
 								});
 							}
 						}
@@ -1737,6 +1758,7 @@ export class PathIndexService {
 							op: "created",
 							path,
 							kind: info.kind,
+							nodeId: String(info.id),
 						});
 					}
 				};
@@ -1842,6 +1864,7 @@ export class PathIndexService {
 							op: "deleted",
 							path,
 							kind: existing.kind,
+							nodeId: String(existing.id),
 						};
 						pendingEvents.push(event);
 					}
@@ -1873,10 +1896,11 @@ export class PathIndexService {
 							toPath
 						);
 					});
+					const movedDestination = lookupNode(toPath);
 					if (
 						ancestorDirMove &&
 						lookupNode(fromPath) === null &&
-						lookupNode(toPath) !== null
+						movedDestination !== null
 					) {
 						result.moved += 1;
 						if (emitEvents) {
@@ -1888,6 +1912,7 @@ export class PathIndexService {
 								path: toPath,
 								fromPath,
 								kind: change.kind ?? "file",
+								nodeId: String(movedDestination.id),
 							};
 							pendingEvents.push(event);
 						}
@@ -1992,6 +2017,7 @@ export class PathIndexService {
 							path: toPath,
 							fromPath,
 							kind: movedKind,
+							nodeId: String(source.id),
 						};
 						pendingEvents.push(event);
 					}
@@ -2063,6 +2089,7 @@ export class PathIndexService {
 								op: "deleted",
 								path: row.content,
 								kind,
+								nodeId: String(row.id),
 							});
 						}
 					}
@@ -2243,6 +2270,22 @@ export class PathIndexService {
 					   AND node_id IN (${placeholders})`,
 				);
 				statement.run(nowIso, table.id, table.identifier, ...chunk);
+			}
+		}
+
+		if (this.hasTable("node_locks")) {
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const placeholders = chunk.map(() => "?").join(", ");
+				const statement = this.db.query<
+					unknown,
+					[string, string, ...string[]]
+				>(
+					`DELETE FROM node_locks
+					 WHERE table_id IN (?, ?)
+					   AND node_id IN (${placeholders})`,
+				);
+				statement.run(table.id, table.identifier, ...chunk);
 			}
 		}
 	}

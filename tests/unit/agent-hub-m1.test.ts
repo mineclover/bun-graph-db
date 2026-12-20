@@ -33,6 +33,8 @@ import {
 	PathNotFoundError,
 	SpaceAlreadyExistsError,
 	SpaceNotFoundError,
+	SUBTREE_NODE_EXACT_SQL,
+	SUBTREE_NODE_RANGE_SQL,
 } from "@/application/hub/PathIndexService.js";
 import type { PathOccupancyService } from "@/application/hub/PathOccupancyService.js";
 import {
@@ -783,6 +785,80 @@ describe("M1 scan, tree index, and SQLite shape", () => {
 		expect(afterFile).toMatchObject({ path: "new/a.txt", name: "a.txt", kind: "file" });
 		const parentOfNew = pathIndex.getAncestors(space.tableId, "new/a.txt").map((node) => node.path);
 		expect(parentOfNew).toEqual(["", "new"]);
+	});
+
+	it("splits subtree reads into exact and range queries that use the content index (N-08)", async () => {
+		const { pathIndex, db, mirror } = await makeEnv();
+		const root = makeTempDir("agent-hub-n08-");
+		write(root, "src/a.ts", "a");
+		write(root, "src/b.ts", "b");
+		write(root, "src2/c.ts", "c");
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "n08-space",
+			rootPath: root,
+			autoWatch: false,
+		});
+
+		const rangePlan = db
+			.query<{ detail: string }, [string, string, string]>(
+				`EXPLAIN QUERY PLAN ${SUBTREE_NODE_RANGE_SQL}`,
+			)
+			.all(space.tableId, "src/", "src0")
+			.map((row) => row.detail)
+			.join("\n");
+		expect(rangePlan).toMatch(
+			/SEARCH nodes USING (?:COVERING )?INDEX .*\(table_id=\? AND content>\? AND content<\?\)/,
+		);
+		expect(rangePlan).not.toMatch(/\bSCAN nodes\b/);
+
+		const exactPlan = db
+			.query<{ detail: string }, [string, string]>(
+				`EXPLAIN QUERY PLAN ${SUBTREE_NODE_EXACT_SQL}`,
+			)
+			.all(space.tableId, "src")
+			.map((row) => row.detail)
+			.join("\n");
+		expect(exactPlan).toMatch(
+			/SEARCH nodes USING (?:COVERING )?INDEX .*\(table_id=\? AND content=\?\)/,
+		);
+		expect(exactPlan).not.toMatch(/\bSCAN nodes\b/);
+
+		expect(
+			pathIndex
+				.getDescendants(space.tableId, "src")
+				.map((node) => node.path),
+		).toEqual(["src", "src/a.ts", "src/b.ts"]);
+	});
+
+	it("ignores symlinked .gitignore files during scans and reconciliation (N-09)", async () => {
+		const { pathIndex, mirror } = await makeEnv();
+		const root = makeTempDir("agent-hub-n09-");
+		const outside = makeTempDir("agent-hub-n09-outside-");
+		write(outside, ".gitignore", "secret.txt\n");
+		write(root, "keep.txt", "keep");
+		write(root, "secret.txt", "secret");
+		symlinkSync(join(outside, ".gitignore"), join(root, ".gitignore"));
+
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "n09-space",
+			rootPath: root,
+			autoWatch: false,
+		});
+		expect(pathIndex.getNodeByPath(space.tableId, "keep.txt")).not.toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "secret.txt")).not.toBeNull();
+
+		// A later edit through a symlinked nested .gitignore must also be ignored.
+		const nested = "nested";
+		write(root, `${nested}/visible.txt`, "visible");
+		write(outside, "nested-ignore", "visible.txt\n");
+		symlinkSync(
+			join(outside, "nested-ignore"),
+			join(root, nested, ".gitignore"),
+		);
+		mirror.initialScan(space.identifier);
+		expect(
+			pathIndex.getNodeByPath(space.tableId, `${nested}/visible.txt`),
+		).not.toBeNull();
 	});
 });
 

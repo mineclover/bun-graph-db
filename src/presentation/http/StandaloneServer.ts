@@ -412,10 +412,28 @@ export async function startStandaloneServer(
 		onSkipped: (reason, count) => {
 			metrics.recordHubWatchSkipped(reason, count);
 		},
+		onWatcherError: (error, info) => {
+			logger.warn(
+				`⚠️ Hub watcher error for '${info.rootRealPath}': ${
+					error instanceof Error ? error.message : String(error)
+				}`,
+			);
+		},
+		onWatcherRecovery: (event) => {
+			if (!event.success) {
+				logger.warn(
+					`⚠️ Hub watcher recovery attempt ${event.attempt} failed for '${event.rootRealPath}': ${
+						event.error instanceof Error
+							? event.error.message
+							: String(event.error)
+					}`,
+				);
+			}
+		},
 	});
 	for (const space of pathIndexService.listSpaces()) {
 		try {
-			spaceMirror.startWatching(space.identifier);
+			spaceMirror.startWatching(space.identifier, { reconcile: true });
 		} catch (error) {
 			logger.warn(
 				`⚠️ Hub space '${space.identifier}' watcher skipped: ${

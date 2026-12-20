@@ -818,6 +818,63 @@ describe("QA-10 path traversal and containment", () => {
 		expect(readFileSync(outsideFile, "utf8")).toBe("outside-secret");
 	});
 
+	it("rejects in-root symlink report-write and path queries with PATH_OUTSIDE_SPACE (N-15)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-n15-");
+		write(root, "real.md", "# Real\n\nbody");
+		mkdirSync(join(root, "real-dir"));
+		write(root, "real-dir/inside.md", "# Inside\n\nbody");
+		symlinkSync(join(root, "real.md"), join(root, "alias.md"));
+		symlinkSync(join(root, "real-dir"), join(root, "alias-dir"));
+		const space = registerSpace(env, root, "n15-space");
+		const { url } = await startHubServer({ deps: depsFor(env) });
+
+		expect(env.mirror.isSymlinkPath(space, "alias.md")).toBe(true);
+		expect(env.mirror.isSymlinkPath(space, "alias-dir/inside.md")).toBe(true);
+		expect(env.mirror.isSymlinkPath(space, "real.md")).toBe(false);
+		expect(env.mirror.isSymlinkPath(space, "real-dir/inside.md")).toBe(false);
+
+		const byPath = await apiRequest(url, "POST", "/api/hub/report-write", {
+			body: {
+				space: space.identifier,
+				path: "alias.md",
+				agentId: "writer-a",
+				contentHash: sha256Text("# Real\n\nbody"),
+			},
+		});
+		expect(byPath.status).toBe(400);
+		expect(byPath.body.code).toBe("PATH_OUTSIDE_SPACE");
+		const byAbsPath = await apiRequest(url, "POST", "/api/hub/report-write", {
+			body: {
+				absPath: join(root, "alias.md"),
+				agentId: "writer-a",
+			},
+		});
+		expect(byAbsPath.status).toBe(400);
+		expect(byAbsPath.body.code).toBe("PATH_OUTSIDE_SPACE");
+		const nested = await apiRequest(url, "POST", "/api/hub/report-write", {
+			body: {
+				space: space.identifier,
+				path: "alias-dir/inside.md",
+				agentId: "writer-a",
+			},
+		});
+		expect(nested.status).toBe(400);
+		expect(nested.body.code).toBe("PATH_OUTSIDE_SPACE");
+		expect(env.pathIndex.getNodeByPath(space.tableId, "alias.md")).toBeNull();
+		expect(
+			env.pathIndex.getNodeByPath(space.tableId, "alias-dir/inside.md"),
+		).toBeNull();
+
+		const tree = await apiRequest(
+			url,
+			"GET",
+			`/api/hub/tree?space=${encodeURIComponent(space.identifier)}&path=alias.md`,
+		);
+		expect(tree.status).toBe(400);
+		expect(tree.body.code).toBe("PATH_OUTSIDE_SPACE");
+	});
+
 	it("rejects escaping paths through the real hook while allowing fail-open and fail-closed modes", async () => {
 		const env = await makeEnv();
 		const base = makeTempDir();

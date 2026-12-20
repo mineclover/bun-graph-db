@@ -4,6 +4,7 @@ import { writeSync } from "node:fs";
 import { resolve as resolvePath } from "node:path";
 
 const DEFAULT_TIMEOUT_MS = 1500;
+const DENY_HTTP_STATUSES = new Set([400, 403]);
 
 function writeErr(text) {
 	writeSync(2, text);
@@ -101,7 +102,14 @@ async function main() {
 		runGit(["config", "user.name"], cwd)?.trim() ||
 		"git-pre-commit";
 	const stagedOutput = runGit(
-		["diff", "--cached", "--name-status", "--diff-filter=ACMRD", "-z"],
+		[
+			"diff",
+			"--cached",
+			"--name-status",
+			"--diff-filter=ACMRD",
+			"--find-copies-harder",
+			"-z",
+		],
 		repoRoot,
 	);
 	if (!stagedOutput) return 0;
@@ -145,6 +153,16 @@ async function main() {
 			httpRttMs: Math.max(0, afterFetchAt - fetchStartedAt),
 			clientTotalMs: Math.max(0, afterFetchAt - startedAt),
 		});
+		if (DENY_HTTP_STATUSES.has(response.status)) {
+			const detail = describeHttpError(
+				response,
+				payload,
+				"Agent Hub denied path check",
+			);
+			writeErr(`hub-pre-commit: DENY '${entry.path}': ${detail}\n`);
+			denied = true;
+			continue;
+		}
 		if (!response.ok || !payload || typeof payload !== "object") {
 			const detail = response.ok
 				? "Invalid Agent Hub check response"
@@ -199,7 +217,7 @@ async function main() {
 	}
 	if (denied) {
 		writeErr(
-			"hub-pre-commit: commit blocked by Agent Hub path occupancy.\n",
+			"hub-pre-commit: commit blocked by Agent Hub.\n",
 		);
 		return 1;
 	}

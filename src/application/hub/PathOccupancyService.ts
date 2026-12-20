@@ -428,23 +428,38 @@ function normalizeInputProperties(
 	if (properties === undefined && anchors === undefined) {
 		return normalizePropertyScope(undefined);
 	}
-	if (
-		properties !== undefined &&
-		(!Array.isArray(properties) ||
-			properties.some((item) => typeof item !== "string"))
-	) {
-		throw new HubValidationError("properties must be an array of strings");
-	}
-	if (
-		anchors !== undefined &&
-		(!Array.isArray(anchors) ||
-			anchors.some((item) => typeof item !== "string"))
-	) {
-		throw new HubValidationError("anchors must be an array of strings");
-	}
+	const normalizeExplicitList = (
+		value: unknown,
+		field: "properties" | "anchors",
+	): string[] => {
+		if (
+			!Array.isArray(value) ||
+			value.some((item) => typeof item !== "string")
+		) {
+			throw new HubValidationError(
+				`${field} must be an array of strings`,
+			);
+		}
+		if (value.length === 0) {
+			throw new HubValidationError(
+				`${field} must contain at least one non-empty entry`,
+			);
+		}
+		const entries = (value as string[]).map((item) => item.trim());
+		if (entries.some((entry) => entry.length === 0)) {
+			throw new HubValidationError(
+				`${field} must not contain blank entries`,
+			);
+		}
+		return entries;
+	};
 	const combined: string[] = [];
-	if (Array.isArray(properties)) combined.push(...(properties as string[]));
-	if (Array.isArray(anchors)) combined.push(...(anchors as string[]));
+	if (properties !== undefined) {
+		combined.push(...normalizeExplicitList(properties, "properties"));
+	}
+	if (anchors !== undefined) {
+		combined.push(...normalizeExplicitList(anchors, "anchors"));
+	}
 	return normalizePropertyScope(combined);
 }
 

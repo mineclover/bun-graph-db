@@ -13,7 +13,6 @@ import {
 	fstatSync,
 	lstatSync,
 	openSync,
-	readFileSync,
 	readdirSync,
 	readSync,
 	realpathSync,
@@ -56,7 +55,10 @@ export interface SpaceMirrorOptions {
 	/** Files larger than this are indexed without a SHA-256 content hash. */
 	maxHashBytes?: number;
 	/** Receives watcher-detected file writes for untracked correlation. */
-	writeReports?: Pick<WriteReportService, "onWatcherWrite" | "close">;
+	writeReports?: Pick<
+		WriteReportService,
+		"onWatcherWrite" | "clearPendingTimers"
+	>;
 	/** Optional anchor reconciliation target for changed Markdown/TS/JS files. */
 	occupancy?: SpaceMirrorAnchorOccupancy;
 	/** Optional observability callbacks for scan, watcher, and skip telemetry. */
@@ -90,6 +92,12 @@ export interface WatcherStats {
 	watchedSpaces: number;
 	activeOsWatchers: number;
 	reusedWatchers: number;
+	/** Total OS watcher `error` events observed. */
+	watcherErrors: number;
+	/** Successful OS watcher recreations after an error. */
+	watcherRecoveries: number;
+	/** Watchers currently closed while a bounded recovery timer is pending. */
+	deadOsWatchers: number;
 }
 
 export type SpaceMirrorSkippedReason = "ignored" | "symlink" | "error";
@@ -114,6 +122,13 @@ export interface SpaceMirrorTelemetry {
 	onReconcile?: (event: SpaceMirrorReconcileTelemetry) => void;
 	onPendingPaths?: (count: number) => void;
 	onSkipped?: (reason: SpaceMirrorSkippedReason, count: number) => void;
+	onWatcherError?: (error: unknown, info: { rootRealPath: string }) => void;
+	onWatcherRecovery?: (event: {
+		rootRealPath: string;
+		attempt: number;
+		success: boolean;
+		error?: unknown;
+	}) => void;
 }
 
 interface DiskEntry {
@@ -145,6 +160,9 @@ interface SharedOsWatcher {
 	rootRealPath: string;
 	watcher: FSWatcher;
 	spaces: Set<string>;
+	dead: boolean;
+	recoveryAttempt: number;
+	recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 }
 
 function comparePaths(a: string, b: string): number {
@@ -472,16 +490,39 @@ export function hashFile(
 	return hashBytes(opened.content);
 }
 
-function loadGitignore(dirAbs: string, baseRelDir: string, matcher: IgnoreMatcher): void {
+const GITIGNORE_MAX_BYTES = 1024 * 1024;
+const MAX_WATCHER_RECOVERY_ATTEMPTS = 5;
+const WATCHER_RECOVERY_BASE_MS = 50;
+const WATCHER_RECOVERY_MAX_MS = 1_000;
+
+function loadGitignore(
+	dirAbs: string,
+	baseRelDir: string,
+	matcher: IgnoreMatcher,
+): void {
 	const ignorePath = join(dirAbs, ".gitignore");
 	try {
-		const stat = lstatSync(ignorePath);
-		if (!stat.isFile() || stat.isSymbolicLink()) return;
-		const lines = readFileSync(ignorePath, "utf8").split(/\r?\n/);
+		const opened = readRegularFileNoFollow(ignorePath, GITIGNORE_MAX_BYTES);
+		if (!opened.ok || opened.content === null) return;
+		const lines = opened.content.toString("utf8").split(/\r?\n/);
 		matcher.addRules(baseRelDir, lines);
 	} catch {
-		// Missing or unreadable .gitignore is simply ignored.
+		// Missing, symlinked, or unreadable .gitignore is simply ignored.
 	}
+}
+
+function hasSymlinkComponent(canonicalRoot: string, relative: string): boolean {
+	if (relative === "") return false;
+	let current = canonicalRoot;
+	for (const segment of relative.split("/")) {
+		current = join(current, segment);
+		try {
+			if (lstatSync(current).isSymbolicLink()) return true;
+		} catch {
+			return false;
+		}
+	}
+	return false;
 }
 
 function buildTreeSnapshot(
@@ -782,13 +823,15 @@ export class SpaceMirror {
 	private readonly debounceMs: number;
 	private readonly maxHashBytes: number;
 	private readonly writeReports:
-		| Pick<WriteReportService, "onWatcherWrite" | "close">
+		| Pick<WriteReportService, "onWatcherWrite" | "clearPendingTimers">
 		| undefined;
 	private readonly occupancy: SpaceMirrorAnchorOccupancy | undefined;
 	private telemetry: SpaceMirrorTelemetry | undefined;
 	private readonly watchers = new Map<string, WatchedSpace>();
 	private readonly osWatchers = new Map<string, SharedOsWatcher>();
 	private detachAnchorReconciler: (() => void) | undefined;
+	private watcherErrorCount = 0;
+	private watcherRecoveryCount = 0;
 
 	constructor(pathIndex: PathIndexService, options: SpaceMirrorOptions = {}) {
 		this.pathIndex = pathIndex;
@@ -900,9 +943,18 @@ export class SpaceMirror {
 			ignoreGlobs: input.ignoreGlobs,
 			requireLease: input.requireLease,
 		});
-		const scan = this.runScan(space);
-		if (input.autoWatch !== false) {
+		const shouldWatch = input.autoWatch !== false;
+		// Attach the watcher before the initial scan so changes that land while
+		// the scan is running are queued and reconciled instead of missed.
+		if (shouldWatch) {
 			this.startWatching(space.identifier);
+		}
+		let scan: HubScanSummary;
+		try {
+			scan = this.runScan(space);
+		} catch (error) {
+			if (shouldWatch) this.stopWatching(space.identifier);
+			throw error;
 		}
 		return {
 			space,
@@ -925,7 +977,37 @@ export class SpaceMirror {
 				? this.pathIndex.requireSpace(spaceKeyOrSpace)
 				: spaceKeyOrSpace;
 		const canonicalRoot = assertCanonicalSpaceRoot(space.rootPath);
-		return resolveContainedPath(canonicalRoot, rawPath ?? "");
+		const resolved = resolveContainedPath(canonicalRoot, rawPath ?? "");
+		if (
+			hasSymlinkComponent(
+				canonicalRoot,
+				relativeFromRoot(canonicalRoot, resolved),
+			)
+		) {
+			throw new PathOutsideSpaceError(
+				`Symlink path is not allowed in hub spaces: '${rawPath ?? ""}'`,
+			);
+		}
+		return resolved;
+	}
+
+	/**
+	 * Whether any path component below the canonical space root is a symlink
+	 * (including links that target another location inside the same root).
+	 */
+	isSymlinkPath(
+		spaceKeyOrSpace: string | HubSpaceRecord,
+		rawPath: string,
+	): boolean {
+		const space =
+			typeof spaceKeyOrSpace === "string"
+				? this.pathIndex.requireSpace(spaceKeyOrSpace)
+				: spaceKeyOrSpace;
+		const canonicalRoot = assertCanonicalSpaceRoot(space.rootPath);
+		const relative = isAbsolutePathString(rawPath)
+			? relativeFromRoot(canonicalRoot, rawPath)
+			: normalizeRelativePath(rawPath);
+		return hasSymlinkComponent(canonicalRoot, relative);
 	}
 
 	/**
@@ -960,7 +1042,17 @@ export class SpaceMirror {
 			return null;
 		}
 		const canonicalRoot = assertCanonicalSpaceRoot(space.rootPath);
-		resolveContainedPath(canonicalRoot, relative);
+		const resolved = resolveContainedPath(canonicalRoot, relative);
+		if (
+			hasSymlinkComponent(
+				canonicalRoot,
+				relativeFromRoot(canonicalRoot, resolved),
+			)
+		) {
+			throw new PathOutsideSpaceError(
+				`Symlink path is not allowed in hub spaces: '${absPath}'`,
+			);
+		}
 		return { space, path: normalizeRelativePath(relative) };
 	}
 
@@ -1631,20 +1723,103 @@ export class SpaceMirror {
 			rootRealPath,
 			watcher: null as unknown as FSWatcher,
 			spaces: new Set<string>(),
+			dead: false,
+			recoveryAttempt: 0,
+			recoveryTimer: undefined,
 		};
+		this.attachSharedWatcher(shared);
+		this.osWatchers.set(rootRealPath, shared);
+		return shared;
+	}
+
+	private attachSharedWatcher(shared: SharedOsWatcher): void {
 		const watcher = watch(
-			rootRealPath,
+			shared.rootRealPath,
 			{ recursive: true },
 			(_eventType, filename) => {
 				this.handleSharedWatcherEvent(shared, filename);
 			},
 		);
-		watcher.on("error", () => {
-			// Keep the process alive; the next explicit startWatching replaces it.
+		watcher.on("error", (error) => {
+			this.handleSharedWatcherError(shared, error);
 		});
 		shared.watcher = watcher;
-		this.osWatchers.set(rootRealPath, shared);
-		return shared;
+		shared.dead = false;
+	}
+
+	private handleSharedWatcherError(
+		shared: SharedOsWatcher,
+		error: unknown,
+	): void {
+		if (this.osWatchers.get(shared.rootRealPath) !== shared) return;
+		this.watcherErrorCount += 1;
+		this.telemetry?.onWatcherError?.(error, {
+			rootRealPath: shared.rootRealPath,
+		});
+		if (shared.dead) return;
+		shared.dead = true;
+		try {
+			shared.watcher.close();
+		} catch {
+			// The failed watcher may already be closed.
+		}
+		this.scheduleSharedWatcherRecovery(shared);
+	}
+
+	private scheduleSharedWatcherRecovery(shared: SharedOsWatcher): void {
+		if (shared.recoveryTimer !== undefined) return;
+		if (shared.recoveryAttempt >= MAX_WATCHER_RECOVERY_ATTEMPTS) return;
+		const delayMs = Math.min(
+			WATCHER_RECOVERY_MAX_MS,
+			WATCHER_RECOVERY_BASE_MS * 2 ** shared.recoveryAttempt,
+		);
+		shared.recoveryAttempt += 1;
+		const attempt = shared.recoveryAttempt;
+		shared.recoveryTimer = setTimeout(() => {
+			shared.recoveryTimer = undefined;
+			if (this.osWatchers.get(shared.rootRealPath) !== shared) return;
+			try {
+				this.attachSharedWatcher(shared);
+				shared.recoveryAttempt = 0;
+				this.watcherRecoveryCount += 1;
+				this.telemetry?.onWatcherRecovery?.({
+					rootRealPath: shared.rootRealPath,
+					attempt,
+					success: true,
+				});
+				// Recover edits missed while the OS watcher was dead.
+				for (const spaceId of shared.spaces) {
+					const state = this.watchers.get(spaceId);
+					if (!state || state.osRoot !== shared.rootRealPath) continue;
+					state.needsFullReconcile = true;
+					this.scheduleWatchedFlush(state);
+				}
+			} catch (recoveryError) {
+				shared.dead = true;
+				this.telemetry?.onWatcherRecovery?.({
+					rootRealPath: shared.rootRealPath,
+					attempt,
+					success: false,
+					error: recoveryError,
+				});
+				if (shared.recoveryAttempt < MAX_WATCHER_RECOVERY_ATTEMPTS) {
+					this.scheduleSharedWatcherRecovery(shared);
+				}
+			}
+		}, delayMs);
+	}
+
+	private closeSharedOsWatcher(shared: SharedOsWatcher): void {
+		if (shared.recoveryTimer !== undefined) {
+			clearTimeout(shared.recoveryTimer);
+			shared.recoveryTimer = undefined;
+		}
+		shared.dead = true;
+		try {
+			shared.watcher.close();
+		} catch {
+			// Already closed.
+		}
 	}
 
 	private handleSharedWatcherEvent(
@@ -1652,6 +1827,7 @@ export class SpaceMirror {
 		filename: string | Buffer | null,
 	): void {
 		if (this.osWatchers.get(shared.rootRealPath) !== shared) return;
+		if (shared.dead) return;
 		const attachedIds = [...shared.spaces];
 		if (attachedIds.length === 0) return;
 		if (!filename) {
@@ -1728,16 +1904,15 @@ export class SpaceMirror {
 				const childState = this.watchers.get(childSpaceId);
 				if (childState) childState.osRoot = targetShared.rootRealPath;
 			}
-			try {
-				childShared.watcher.close();
-			} catch {
-				// Already closed.
-			}
+			this.closeSharedOsWatcher(childShared);
 			this.osWatchers.delete(childRoot);
 		}
 	}
 
-	startWatching(spaceKey: string): void {
+	startWatching(
+		spaceKey: string,
+		options: { reconcile?: boolean } = {},
+	): void {
 		const space = this.pathIndex.requireSpace(spaceKey);
 		const existing = this.findWatcher(space.identifier);
 		if (existing) {
@@ -1777,6 +1952,9 @@ export class SpaceMirror {
 		}
 		this.watchers.set(space.identifier, state);
 		this.emitPendingPaths();
+		if (options.reconcile === true) {
+			this.reconcileSpace(space, true);
+		}
 	}
 
 	/**
@@ -1842,11 +2020,7 @@ export class SpaceMirror {
 		const wasOwnerRoot = shared.rootRealPath === state.rootRealPath;
 		shared.spaces.delete(state.space.identifier);
 		if (!wasOwnerRoot) return;
-		try {
-			shared.watcher.close();
-		} catch {
-			// Already closed.
-		}
+		this.closeSharedOsWatcher(shared);
 		this.osWatchers.delete(shared.rootRealPath);
 		if (shared.spaces.size === 0) return;
 
@@ -1894,10 +2068,17 @@ export class SpaceMirror {
 	getWatcherStats(): WatcherStats {
 		const watchedSpaces = this.watchers.size;
 		const activeOsWatchers = this.osWatchers.size;
+		let deadOsWatchers = 0;
+		for (const shared of this.osWatchers.values()) {
+			if (shared.dead) deadOsWatchers += 1;
+		}
 		return {
 			watchedSpaces,
 			activeOsWatchers,
 			reusedWatchers: Math.max(0, watchedSpaces - activeOsWatchers),
+			watcherErrors: this.watcherErrorCount,
+			watcherRecoveries: this.watcherRecoveryCount,
+			deadOsWatchers,
 		};
 	}
 
@@ -1940,16 +2121,12 @@ export class SpaceMirror {
 		}
 		this.watchers.clear();
 		for (const shared of this.osWatchers.values()) {
-			try {
-				shared.watcher.close();
-			} catch {
-				// Already closed.
-			}
+			this.closeSharedOsWatcher(shared);
 			shared.spaces.clear();
 		}
 		this.osWatchers.clear();
 		this.telemetry?.onPendingPaths?.(0);
-		this.writeReports?.close();
+		this.writeReports?.clearPendingTimers();
 		this.detachAnchorReconciler?.();
 		this.detachAnchorReconciler = undefined;
 	}

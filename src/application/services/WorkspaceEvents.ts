@@ -152,6 +152,11 @@ export interface WorkspaceUntrackedEvent {
 export interface WorkspaceResyncEvent {
 	type: "resync";
 	reason: string;
+	/**
+	 * Tables affected by the resync when known. Omitted means the event is
+	 * broadcast to every subscriber (backwards-compatible default).
+	 */
+	tableIds?: string[];
 }
 
 export type WorkspaceEventPayload =
@@ -287,18 +292,23 @@ export function workspaceEventTableKeys(event: WorkspaceEventPayload): string[] 
 				? [event.tableId]
 				: [event.tableId, event.tableIdentifier];
 		case "resync":
-			return [];
+			return event.tableIds ?? [];
 	}
 }
 
 /**
- * Whether a subscriber filtering on `tableKeys` should get the event. Events
- * that belong to no table (`resync`) reach every subscriber.
+ * Whether a subscriber filtering on `tableKeys` should get the event. A
+ * `resync` carrying `tableIds` reaches only those tables; an unscoped `resync`
+ * still reaches every subscriber.
  */
 export function workspaceEventMatchesTable(
 	event: WorkspaceEventPayload,
 	tableKeys: ReadonlySet<string>,
 ): boolean {
+	if (event.type === "resync") {
+		if (event.tableIds === undefined) return true;
+		return event.tableIds.some((key) => tableKeys.has(key));
+	}
 	const keys = workspaceEventTableKeys(event);
 	return keys.length === 0 || keys.some((key) => tableKeys.has(key));
 }

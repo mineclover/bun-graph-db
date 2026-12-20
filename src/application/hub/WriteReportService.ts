@@ -497,10 +497,19 @@ export class WriteReportService {
 		this.notifyUntracked();
 	}
 
-	/** Clears every pending untracked timer and correlation entry. Idempotent. */
+	/** Permanently closes the service and clears pending timers. Idempotent. */
 	close(): void {
 		if (this.closed) return;
 		this.closed = true;
+		this.clearPendingTimers();
+	}
+
+	/**
+	 * Clears pending untracked timers and recent report correlation without
+	 * permanently closing the service, so a shared instance stays usable after
+	 * a mirror stops or restarts.
+	 */
+	clearPendingTimers(): void {
 		for (const pending of this.pendingTimers.values()) {
 			clearTimeout(pending.timer);
 		}

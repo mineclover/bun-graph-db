@@ -363,6 +363,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 				watchedSpaces: 5,
 				activeOsWatchers: 1,
 				reusedWatchers: 4,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 
 			const allWatched = new Set<SpaceId>(ALL_SPACE_IDS);
@@ -373,6 +376,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 					watchedSpaces: 4,
 					activeOsWatchers: 3,
 					reusedWatchers: 1,
+					watcherErrors: 0,
+					watcherRecoveries: 0,
+					deadOsWatchers: 0,
 				});
 				for (const childId of CHILD_SPACE_IDS) {
 					await waitForSpaceWatcherReady(env, specs[childId]);
@@ -391,6 +397,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 					watchedSpaces: 5,
 					activeOsWatchers: 1,
 					reusedWatchers: 4,
+					watcherErrors: 0,
+					watcherRecoveries: 0,
+					deadOsWatchers: 0,
 				});
 				for (const spaceId of ALL_SPACE_IDS) {
 					await waitForSpaceWatcherReady(env, specs[spaceId]);
@@ -411,6 +420,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 					watchedSpaces: 4,
 					activeOsWatchers: 1,
 					reusedWatchers: 3,
+					watcherErrors: 0,
+					watcherRecoveries: 0,
+					deadOsWatchers: 0,
 				});
 				const withoutChild = new Set<SpaceId>(
 					ALL_SPACE_IDS.filter((id) => id !== childId),
@@ -426,6 +438,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 					watchedSpaces: 5,
 					activeOsWatchers: 1,
 					reusedWatchers: 4,
+					watcherErrors: 0,
+					watcherRecoveries: 0,
+					deadOsWatchers: 0,
 				});
 				await waitForSpaceWatcherReady(env, specs[childId]);
 				await applyEditsAndVerify(
@@ -444,6 +459,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 				watchedSpaces: 0,
 				activeOsWatchers: 0,
 				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 			expect(pendingCounts.at(-1)).toBe(0);
 			expect(env.pathIndex.listSpaces()).toHaveLength(5);
@@ -453,6 +471,9 @@ describe("QA-09 multi-space watcher promotion, absorption, and soak", () => {
 				watchedSpaces: 0,
 				activeOsWatchers: 0,
 				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 			// Negative leak check after close: a new edit must not reach the index.
 			const closedContent = `# closed ${Date.now()}\n`;

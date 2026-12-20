@@ -293,6 +293,7 @@ export async function createGraphDbRuntimeSurface(
   })
 
   const hubServices = options.hubServices ?? options.hub
+  const explicitHubMirror = options.hub?.mirror ?? options.hubServices?.mirror
   const resolvedHubServices =
     hubServices && options.metrics
       ? { ...hubServices, metrics: options.metrics }
@@ -340,10 +341,16 @@ export async function createGraphDbRuntimeSurface(
       return table ? { id: String(table.id), identifier: table.identifier } : undefined
     },
     resolveHubPathTableId: async (absPath) => {
-      if (options.hub?.pathIndex || options.hubServices?.pathIndex || container.isRegistered(CommonTokens.PATH_INDEX_SERVICE)) {
+      const explicitPathIndex = options.hub?.pathIndex ?? options.hubServices?.pathIndex
+      const hasPathIndex =
+        explicitPathIndex !== undefined ||
+        container.isRegistered(CommonTokens.PATH_INDEX_SERVICE)
+      const hasMirror =
+        explicitHubMirror !== undefined ||
+        container.isRegistered(CommonTokens.SPACE_MIRROR_SERVICE)
+      if (hasPathIndex) {
         const pathIndex =
-          options.hub?.pathIndex ??
-          options.hubServices?.pathIndex ??
+          explicitPathIndex ??
           (await container.resolve<PathIndexService>(CommonTokens.PATH_INDEX_SERVICE))
         try {
           const lexicalSpace = pathIndex.resolveSpaceForPath(absPath)
@@ -351,18 +358,27 @@ export async function createGraphDbRuntimeSurface(
         } catch {
           // Malformed or non-absolute paths remain unresolved.
         }
-        if (container.isRegistered(CommonTokens.SPACE_MIRROR_SERVICE)) {
-          try {
-            const mirror = await container.resolve<{
+      }
+      if (hasMirror) {
+        try {
+          const mirror: {
+            resolveSpaceForValidatedPath?: (
+              target: string,
+            ) =>
+              | { space: { identifier: string } }
+              | null
+              | Promise<{ space: { identifier: string } } | null>
+          } =
+            explicitHubMirror ??
+            (await container.resolve<{
               resolveSpaceForValidatedPath?: (
                 target: string,
               ) => { space: { identifier: string } } | null
-            }>(CommonTokens.SPACE_MIRROR_SERVICE)
-            const validated = mirror.resolveSpaceForValidatedPath?.(absPath)
-            if (validated) return validated.space.identifier
-          } catch {
-            return undefined
-          }
+            }>(CommonTokens.SPACE_MIRROR_SERVICE))
+          const validated = await mirror.resolveSpaceForValidatedPath?.(absPath)
+          if (validated) return validated.space.identifier
+        } catch {
+          return undefined
         }
       }
       return undefined

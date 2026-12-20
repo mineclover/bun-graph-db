@@ -416,6 +416,9 @@ describe("QA-12 disk WAL persistence, schema upgrade, and restart recovery", () 
 				watchedSpaces: 1,
 				activeOsWatchers: 1,
 				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 			const metricsA = await (await fetch(`${serverA.url}/metrics`)).text();
 			expect(
@@ -667,6 +670,9 @@ describe("QA-12 disk WAL persistence, schema upgrade, and restart recovery", () 
 				watchedSpaces: 1,
 				activeOsWatchers: 1,
 				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 			const metricsB = await (await fetch(`${serverB.url}/metrics`)).text();
 			expect(
@@ -731,6 +737,9 @@ describe("QA-12 disk WAL persistence, schema upgrade, and restart recovery", () 
 				watchedSpaces: 0,
 				activeOsWatchers: 0,
 				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
 			});
 			expect(pendingCounts.at(-1)).toBe(0);
 			expect(() => servicesB.db.query<{ x: number }, []>("SELECT 1").get()).toThrow();

@@ -39,6 +39,7 @@ import {
 const ACTIVE_CLAIM_STATUSES = new Set(["claimed", "updating"]);
 const LOG_LIMIT = 200;
 const ACTIVITY_LIMIT = 300;
+const MAX_AGENTS = 100;
 const DEFAULT_ACTIVITY_WINDOW_MS = 4_000;
 const EVENT_TO_APPLY_RING_CAPACITY = 500;
 const EMPTY_CLAIMS: readonly HubTreeClaim[] = [];
@@ -366,6 +367,7 @@ export class HubTreeState {
 	private readonly untracked = new Map<string, HubTreeUntracked>();
 	private readonly sources = new Map<string, HubWriteSource>();
 	private readonly agents = new Map<string, AgentActivity>();
+	private nextAgentColorIndex = 0;
 	private log: HubTreeLogEntry[] = [];
 	private conflictLog: HubTreeLogEntry[] = [];
 	private readonly activity: ActivityPoint[] = [];
@@ -685,6 +687,7 @@ export class HubTreeState {
 				const agentId = raw.agentId;
 				this.seen(agentId, nowMs);
 				if (path !== null) {
+					this.syncSyntheticNodeId(path, raw.nodeId);
 					const nodeKind = this.nodesByPath.get(path)?.kind;
 					const scope = resolveScope(
 						readScopeFromObject(raw.value) ?? readScopeFromObject(raw.metadata),
@@ -731,6 +734,9 @@ export class HubTreeState {
 				const path = this.resolveClaimEventPath(raw);
 				const agentId = raw.agentId;
 				this.seen(agentId, nowMs);
+				if (path !== null) {
+					this.syncSyntheticNodeId(path, raw.nodeId);
+				}
 				const matchingPlanKey = planKey(raw.nodeId, agentId, raw.planId);
 				if (ACTIVE_CLAIM_STATUSES.has(raw.status)) {
 					const known = this.claims.has(raw.claimId);
@@ -813,6 +819,9 @@ export class HubTreeState {
 						? raw.path
 						: (this.nodeIdToPath.get(raw.nodeId) ?? null);
 				this.seen(raw.ownerId, nowMs);
+				if (path !== null) {
+					this.syncSyntheticNodeId(path, raw.nodeId);
+				}
 				if (raw.state === "held") {
 					const known = this.locks.has(raw.nodeId);
 					if (path !== null) {
@@ -988,7 +997,7 @@ export class HubTreeState {
 					);
 				} else if (raw.op === "deleted") {
 					this.ensureTreeIndex();
-					const removed = this.removePathSubtree(raw.path);
+					const removed = this.removeDeletedPathSubtree(raw.path);
 					this.invalidateTreeLayout();
 					result.refreshPaths.push(raw.path);
 					this.addLog(
@@ -1002,6 +1011,7 @@ export class HubTreeState {
 				} else {
 					this.ensureTreeIndex();
 					const moved = this.movePathSubtree(raw.fromPath ?? "", raw.path, kind);
+					this.syncSyntheticNodeId(raw.path, raw.nodeId);
 					this.invalidateTreeLayout();
 					result.refreshPaths.push(raw.path);
 					if (raw.fromPath !== undefined) result.refreshPaths.push(raw.fromPath);
@@ -1063,7 +1073,11 @@ export class HubTreeState {
 		return result;
 	}
 
-	/** Drops lapsed claims, plans, locks, and finished flashes; true if any. */
+	/**
+	 * Drops lapsed claims, plans, locks, flashes, and occupancy marks or
+	 * histories for paths no longer in the tree, and bounds the agent map by
+	 * active holders plus the most recently seen agents. True if any changed.
+	 */
 	prune(localMs: number = Date.now()): boolean {
 		const nowMs = this.now(localMs);
 		let changed = false;
@@ -1089,6 +1103,45 @@ export class HubTreeState {
 			if (nowMs - flash.startedMs >= FLASH_MS) {
 				this.flashes.delete(path);
 				changed = true;
+			}
+		}
+		for (const path of [...this.sources.keys()]) {
+			if (!this.nodesByPath.has(path)) {
+				this.sources.delete(path);
+				changed = true;
+			}
+		}
+		for (const path of [...this.untracked.keys()]) {
+			if (!this.nodesByPath.has(path)) {
+				this.untracked.delete(path);
+				changed = true;
+			}
+		}
+		if (this.agents.size > MAX_AGENTS) {
+			const activeAgentIds = new Set<string>();
+			for (const claim of this.claims.values()) {
+				activeAgentIds.add(claim.agentId);
+			}
+			for (const plan of this.plans.values()) {
+				activeAgentIds.add(plan.agentId);
+			}
+			for (const lock of this.locks.values()) {
+				activeAgentIds.add(lock.ownerId);
+			}
+			const keep = new Set(activeAgentIds);
+			const recent = [...this.agents.values()].sort(
+				(left, right) => right.lastSeenMs - left.lastSeenMs,
+			);
+			for (const activity of recent) {
+				if (keep.has(activity.agentId)) continue;
+				if (keep.size >= MAX_AGENTS) break;
+				keep.add(activity.agentId);
+			}
+			for (const agentId of [...this.agents.keys()]) {
+				if (!keep.has(agentId)) {
+					this.agents.delete(agentId);
+					changed = true;
+				}
 			}
 		}
 		if (changed) this.invalidateData();
@@ -1301,6 +1354,7 @@ export class HubTreeState {
 		const existing = this.nodesByPath.get(path);
 		if (existing) {
 			if (existing.kind !== kind) existing.kind = kind;
+			this.syncSyntheticNodeId(path, nodeId);
 			return existing;
 		}
 		if (path !== "") this.ensureAncestors(path);
@@ -1327,20 +1381,79 @@ export class HubTreeState {
 		return node;
 	}
 
+	/**
+	 * Replaces a synthetic `local:*` id with the real node id once a server
+	 * event supplies it, keeping the path lookup maps in sync.
+	 */
+	private syncSyntheticNodeId(
+		path: string,
+		rawNodeId: unknown,
+	): PathIndexNode | null {
+		const node = this.nodesByPath.get(path);
+		if (!node) return null;
+		if (typeof rawNodeId !== "string" || rawNodeId.length === 0) return node;
+		if (rawNodeId === node.id) return node;
+		if (!node.id.startsWith("local:")) return node;
+		this.nodeIdToPath.delete(node.id);
+		node.id = rawNodeId;
+		this.nodeIdToPath.set(rawNodeId, path);
+		return node;
+	}
+
 	private removePathSubtree(rootPath: string): string[] {
 		if (!this.nodesByPath.has(rootPath)) return [];
-		const removed: string[] = [];
+		const paths: string[] = [];
 		const stack = [rootPath];
 		while (stack.length > 0) {
 			const current = stack.pop();
 			if (current === undefined) break;
 			if (!this.nodesByPath.has(current)) continue;
-			removed.push(current);
+			paths.push(current);
 			const children = this.childrenByPath.get(current) ?? [];
 			for (const child of children) stack.push(child);
 		}
-		const removedSet = new Set(removed);
-		for (const path of removed) {
+		return this.removePaths(paths);
+	}
+
+	/**
+	 * Mirrors the server's failed-delete rules: pending paths and every
+	 * ancestor directory needed to keep them reachable survive a `deleted`
+	 * path event, while stale non-pending descendants are removed.
+	 */
+	private removeDeletedPathSubtree(rootPath: string): string[] {
+		const root = this.nodesByPath.get(rootPath);
+		if (!root || root.kind === "pending") return [];
+		const subtreePaths: string[] = [];
+		const stack = [rootPath];
+		while (stack.length > 0) {
+			const current = stack.pop();
+			if (current === undefined) break;
+			if (!this.nodesByPath.has(current)) continue;
+			subtreePaths.push(current);
+			const children = this.childrenByPath.get(current) ?? [];
+			for (const child of children) stack.push(child);
+		}
+		const preservedAncestors = new Set<string>();
+		for (const path of subtreePaths) {
+			if (this.nodesByPath.get(path)?.kind !== "pending") continue;
+			let ancestor = parentPathOf(path);
+			while (ancestor !== null) {
+				preservedAncestors.add(ancestor);
+				ancestor = parentPathOf(ancestor);
+			}
+		}
+		const removable = subtreePaths.filter((path) => {
+			const kind = this.nodesByPath.get(path)?.kind;
+			return kind !== "pending" && !preservedAncestors.has(path);
+		});
+		return this.removePaths(removable);
+	}
+
+	private removePaths(paths: readonly string[]): string[] {
+		if (paths.length === 0) return [];
+		const removed: string[] = [];
+		for (const path of paths) {
+			if (!this.nodesByPath.has(path)) continue;
 			const node = this.nodesByPath.get(path);
 			if (node) this.nodeIdToPath.delete(node.id);
 			this.nodesByPath.delete(path);
@@ -1351,7 +1464,9 @@ export class HubTreeState {
 			this.flashes.delete(path);
 			this.untracked.delete(path);
 			this.sources.delete(path);
+			removed.push(path);
 		}
+		const removedSet = new Set(removed);
 		for (const [claimId, claim] of [...this.claims]) {
 			if (removedSet.has(claim.path)) this.claims.delete(claimId);
 		}
@@ -1853,11 +1968,12 @@ export class HubTreeState {
 		if (!activity) {
 			activity = {
 				agentId,
-				colorIndex: this.agents.size % AGENT_COLOR_COUNT,
+				colorIndex: this.nextAgentColorIndex % AGENT_COLOR_COUNT,
 				lastSeenMs: 0,
 				writes: { ok: 0, warned: 0, blocked: 0 },
 			};
 			this.agents.set(agentId, activity);
+			this.nextAgentColorIndex += 1;
 		}
 		return activity;
 	}

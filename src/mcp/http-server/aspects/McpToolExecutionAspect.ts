@@ -43,6 +43,61 @@ function extractErrorCode(error: unknown): string | undefined {
 	return undefined;
 }
 
+const DETAILED_ERROR_CODES = new Set([
+	"WORKSPACE_CLAIM_CONFLICT",
+	"WORKSPACE_CLAIM_NOT_OWNED",
+	"WORKSPACE_CLAIM_NOT_FOUND",
+	"ROW_LOCK_CONFLICT",
+	"ROW_LOCK_NOT_OWNED",
+]);
+
+const DETAIL_FIELDS = [
+	"nodeId",
+	"holderClaimId",
+	"holderAgentId",
+	"holderPlanId",
+	"overlappingProperties",
+	"holderNotice",
+	"expiresAt",
+	"claimId",
+	"agentId",
+	"holderOwnerId",
+	"ownerId",
+] as const;
+
+/**
+ * Mirrors the structured fields REST returns for conflict/ownership errors so
+ * MCP callers can inspect the same `conflicts` and `details` payloads.
+ */
+function extractStructuredError(
+	error: unknown,
+	errorCode: string | undefined,
+): { conflicts?: unknown; details?: unknown } {
+	if (error === null || typeof error !== "object") return {};
+	const record = error as Record<string, unknown>;
+	const structured: { conflicts?: unknown; details?: unknown } = {};
+	if (Array.isArray(record.conflicts)) {
+		structured.conflicts = record.conflicts;
+	}
+	if (record.details !== undefined) {
+		structured.details = record.details;
+	} else if (structured.conflicts !== undefined) {
+		structured.details = { conflicts: structured.conflicts };
+	} else if (
+		errorCode !== undefined &&
+		DETAILED_ERROR_CODES.has(errorCode)
+	) {
+		const details: Record<string, unknown> = {};
+		for (const field of DETAIL_FIELDS) {
+			if (field in record && record[field] !== undefined) {
+				details[field] = record[field];
+			}
+		}
+		if (Object.keys(details).length > 0) structured.details = details;
+	}
+	return structured;
+}
+
 export interface ExecuteMcpServiceToolOptions<TService> {
 	id: string | number | undefined;
 	toolName: string;
@@ -137,6 +192,7 @@ export async function executeMcpServiceTool<TService>(
 		const durationMs = Math.max(0, Date.now() - startedAt);
 		const errorMessage = error instanceof Error ? error.message : String(error);
 		const errorCode = extractErrorCode(error);
+		const structured = extractStructuredError(error, errorCode);
 		onTelemetry?.({
 			toolName,
 			serviceName,
@@ -153,6 +209,12 @@ export async function executeMcpServiceTool<TService>(
 				serviceName,
 				error: errorMessage,
 				...(errorCode ? { code: errorCode } : {}),
+				...(structured.conflicts !== undefined
+					? { conflicts: structured.conflicts }
+					: {}),
+				...(structured.details !== undefined
+					? { details: structured.details }
+					: {}),
 			},
 			true,
 		);

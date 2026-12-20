@@ -1208,6 +1208,128 @@ describe("M4 HubTreeState live events", () => {
 		expect(resyncResult.changed).toBe(true);
 	});
 
+	it("syncs real WorkspaceEventBus ids and preserves pending descendants on path deletion (N-07)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir("agent-hub-n07-");
+		writeFile(root, "docs/a.md", "# A\n");
+		const { space } = env.mirror.registerAndScanSpace({
+			identifier: "n07-space",
+			rootPath: root,
+			autoWatch: false,
+		});
+		const state = new HubTreeState();
+		state.loadSnapshot(
+			{
+				space,
+				serverTime: new Date().toISOString(),
+				eventCursor: env.bus.lastEventId(),
+				nodes: env.pathIndex.listIndexedPaths(space.tableId),
+				claims: [],
+				plans: [],
+				locks: [],
+			},
+			Date.now(),
+		);
+		const unsubscribe = env.bus.subscribe((event) =>
+			state.apply(event, Date.now()),
+		);
+		try {
+			env.occupancy.plan({
+				space,
+				paths: ["docs/notes/new.md"],
+				agentId: "planner",
+				planId: "plan-n07",
+			});
+			const pendingNode = env.pathIndex.getNodeByPath(
+				space.tableId,
+				"docs/notes/new.md",
+			);
+			const pendingDir = env.pathIndex.getNodeByPath(
+				space.tableId,
+				"docs/notes",
+			);
+			expect(pendingNode?.kind).toBe("pending");
+			expect(state.nodeIdForPath("docs/notes/new.md")).toBe(pendingNode?.id);
+			expect(state.nodeIdForPath("docs/notes")).toBe(pendingDir?.id);
+			expect(state.pathForNodeId(pendingNode?.id ?? "")).toBe(
+				"docs/notes/new.md",
+			);
+			const planLog = state
+				.recentLog("all")
+				.find((entry) => entry.text.includes("계획 docs/notes/new.md"));
+			expect(planLog?.nodeId).toBe(pendingNode?.id);
+			expect(planLog?.text).not.toContain(`#${pendingNode?.id}`);
+
+			env.occupancy.claim({
+				space,
+				paths: ["docs/notes/new.md"],
+				agentId: "agent-claim",
+			});
+			expect(state.activeClaims()[0]).toMatchObject({
+				path: "docs/notes/new.md",
+				nodeId: pendingNode?.id,
+			});
+
+			// Implicit ancestor first, then the real directory event replaces its id.
+			env.pathIndex.applyMirrorChanges(
+				space.tableId,
+				[
+					{
+						op: "created",
+						path: "fresh/file.ts",
+						kind: "file",
+						size: 1,
+						mtime: 1,
+						contentHash: "fresh",
+					},
+				],
+				{ emitEvents: true },
+			);
+			const freshFile = env.pathIndex.getNodeByPath(
+				space.tableId,
+				"fresh/file.ts",
+			);
+			expect(state.nodeIdForPath("fresh/file.ts")).toBe(freshFile?.id);
+			expect(state.nodeIdForPath("fresh")).toBe("local:fresh");
+			env.pathIndex.applyMirrorChanges(
+				space.tableId,
+				[
+					{
+						op: "created",
+						path: "fresh",
+						kind: "dir",
+						size: 0,
+						mtime: 1,
+						contentHash: "",
+					},
+				],
+				{ emitEvents: true },
+			);
+			const freshDir = env.pathIndex.getNodeByPath(space.tableId, "fresh");
+			expect(state.nodeIdForPath("fresh")).toBe(freshDir?.id);
+			expect(state.pathForNodeId(freshDir?.id ?? "")).toBe("fresh");
+
+			env.pathIndex.applyMirrorChanges(
+				space.tableId,
+				[{ op: "deleted", path: "docs", kind: "dir" }],
+				{ emitEvents: true },
+			);
+			expect(state.nodeAt("docs/a.md")).toBeNull();
+			expect(state.nodeAt("docs")).not.toBeNull();
+			expect(state.nodeAt("docs/notes")).toMatchObject({
+				kind: "pending",
+				id: pendingDir?.id,
+			});
+			expect(state.nodeAt("docs/notes/new.md")).toMatchObject({
+				kind: "pending",
+				id: pendingNode?.id,
+			});
+			expect(state.activeClaims()[0]?.path).toBe("docs/notes/new.md");
+		} finally {
+			unsubscribe();
+		}
+	});
+
 	it("prunes expired claims, plans, locks, and finished flashes", () => {
 		const state = new HubTreeState();
 		const snapshot = makeSnapshot(branchNodes(), {
@@ -1261,6 +1383,76 @@ describe("M4 HubTreeState live events", () => {
 		expect(state.activeLocks()).toHaveLength(0);
 		expect(state.activeFlashes()).toHaveLength(0);
 		expect(state.rollupFor("a")?.subtreeConflictCount).toBe(0);
+		expect(state.prune(BASE_LOCAL_MS + FLASH_MS + 3_000)).toBe(false);
+	});
+
+	it("prunes stale sources/untracked entries and bounds the agent map (N-16)", () => {
+		const state = new HubTreeState();
+		state.loadSnapshot(
+			makeSnapshot([
+				makeNode("", "1", "dir"),
+				makeNode("a.ts", "2", "file"),
+			]),
+			BASE_LOCAL_MS,
+		);
+		state.apply(makeUntrackedEvent(11, "removed.ts", "agent-ghost"), BASE_LOCAL_MS);
+		state.apply(
+			makeWriteEvent(12, {
+				path: "removed.ts",
+				nodeId: "999",
+				actorId: "agent-ghost",
+				outcome: "ok",
+				source: "hook",
+			}),
+			BASE_LOCAL_MS,
+		);
+		state.apply(makeUntrackedEvent(13, "a.ts", "agent-live"), BASE_LOCAL_MS);
+		expect(state.untrackedMarks().map((mark) => mark.path)).toEqual(
+			expect.arrayContaining(["removed.ts", "a.ts"]),
+		);
+		expect(state.prune(BASE_LOCAL_MS + FLASH_MS + 1_000)).toBe(true);
+		expect(state.untrackedMarks().map((mark) => mark.path)).toEqual(["a.ts"]);
+
+		state.apply(
+			makePathEvent(14, {
+				op: "created",
+				path: "removed.ts",
+				kind: "file",
+				nodeId: "1000",
+			}),
+			BASE_LOCAL_MS,
+		);
+		expect(state.rowForPath("removed.ts")?.source).toBeNull();
+
+		state.apply(
+			makeClaimEvent(15, {
+				claimId: "claim-holder",
+				nodeId: "2",
+				path: "a.ts",
+				agentId: "active-holder",
+				planId: "plan-holder",
+				status: "claimed",
+			}),
+			BASE_LOCAL_MS,
+		);
+		for (let index = 0; index < 140; index += 1) {
+			state.apply(
+				makeWriteEvent(16 + index, {
+					path: "a.ts",
+					nodeId: "2",
+					actorId: `agent-${index}`,
+					outcome: "ok",
+					source: "hook",
+				}),
+				BASE_LOCAL_MS + index,
+			);
+		}
+		expect(state.agentList().length).toBeGreaterThan(100);
+		expect(state.prune(BASE_LOCAL_MS + FLASH_MS + 2_000)).toBe(true);
+		const agents = state.agentList();
+		expect(agents).toHaveLength(100);
+		expect(agents.some((agent) => agent.agentId === "active-holder")).toBe(true);
+		expect(agents.some((agent) => agent.agentId === "agent-0")).toBe(false);
 		expect(state.prune(BASE_LOCAL_MS + FLASH_MS + 3_000)).toBe(false);
 	});
 });

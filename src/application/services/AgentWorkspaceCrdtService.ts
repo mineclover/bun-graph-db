@@ -1881,7 +1881,7 @@ export class AgentWorkspaceCrdtService {
 		}
 		const registersRaw: unknown[] = snapshot.registers;
 
-		return this.publishing(this.db.transaction(() => {
+		const outcome = this.publishing(this.db.transaction(() => {
 			const bound = Math.min(
 				MAX_LAMPORT,
 				this.readClock() + this.maxMergeLamportSkew,
@@ -1891,19 +1891,33 @@ export class AgentWorkspaceCrdtService {
 			);
 			let applied = 0;
 			let maxLamport = 0;
+			const appliedTableIds = new Set<string>();
 			for (const incoming of registers) {
 				maxLamport = Math.max(maxLamport, incoming.lamport);
 				if (this.joinRegister(incoming)) {
 					applied += 1;
+					appliedTableIds.add(incoming.tableId);
 				}
 			}
 			return {
-				received: registers.length,
-				applied,
-				skippedOlderOrEqual: registers.length - applied,
-				lamportClock: this.advanceClockTo(maxLamport),
+				result: {
+					received: registers.length,
+					applied,
+					skippedOlderOrEqual: registers.length - applied,
+					lamportClock: this.advanceClockTo(maxLamport),
+				},
+				tableIds: [...appliedTableIds].sort(),
 			};
-		}), (result) => result.applied > 0 ? [{ type: "resync", reason: "crdt-merge" }] : []);
+		}), (merged) => merged.result.applied > 0
+			? [{
+					type: "resync",
+					reason: "crdt-merge",
+					...(merged.tableIds.length > 0
+						? { tableIds: merged.tableIds }
+						: {}),
+				}]
+			: []);
+		return outcome.result;
 	}
 }
 

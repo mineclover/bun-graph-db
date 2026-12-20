@@ -13,6 +13,7 @@ import {
 	extractAnchorsFromContent,
 	normalizeAnchorName,
 } from "@/application/hub/AnchorExtractor.js";
+import { HubValidationError } from "@/application/hub/PathNormalization.js";
 import type {
 	HubSpaceRecord,
 	PathIndexService,
@@ -1698,6 +1699,9 @@ describe("M5 multi-space watch consolidation", () => {
 			watchedSpaces: 4,
 			activeOsWatchers: 1,
 			reusedWatchers: 3,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 		await sleep(40);
 
@@ -1767,6 +1771,9 @@ describe("M5 multi-space watch consolidation", () => {
 			watchedSpaces: 3,
 			activeOsWatchers: 2,
 			reusedWatchers: 1,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 		await waitForPromotedWatcher(env, spaceA, aRoot);
 		await waitForPromotedWatcher(env, spaceB, bRoot);
@@ -1822,6 +1829,9 @@ describe("M5 multi-space watch consolidation", () => {
 			watchedSpaces: 3,
 			activeOsWatchers: 3,
 			reusedWatchers: 0,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 
 		const parentSpace = registerSpace(env, root, {}, {
@@ -1832,6 +1842,9 @@ describe("M5 multi-space watch consolidation", () => {
 			watchedSpaces: 4,
 			activeOsWatchers: 1,
 			reusedWatchers: 3,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 		await sleep(40);
 
@@ -1850,12 +1863,18 @@ describe("M5 multi-space watch consolidation", () => {
 			watchedSpaces: 0,
 			activeOsWatchers: 0,
 			reusedWatchers: 0,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 		env.mirror.dispose();
 		expect(env.mirror.getWatcherStats()).toEqual({
 			watchedSpaces: 0,
 			activeOsWatchers: 0,
 			reusedWatchers: 0,
+			watcherErrors: 0,
+			watcherRecoveries: 0,
+			deadOsWatchers: 0,
 		});
 	});
 });
@@ -2289,6 +2308,283 @@ describe("M5 Wave 1 regressions (F-12, F-19)", () => {
 			expect(flatClaims[0]?.metadata).toMatchObject({
 				anchorSnapshots: { "md:api": "explicit-flat" },
 			});
+		} finally {
+			await mcpServer.close();
+		}
+	});
+});
+
+describe("M5 watcher and input validation regressions (N-10, N-13)", () => {
+	it("reconciles offline edits when startWatching requests reconcile and tears down cleanly (N-10)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const space = registerSpace(
+			env,
+			root,
+			{ "doc.md": "v1" },
+			{ identifier: "n10-offline-space" },
+		);
+
+		writeFileSync(join(root, "doc.md"), "v2", "utf8");
+		writeFile(root, "new.md", "new");
+		const { events, unsubscribe } = collectEvents(env.bus);
+		try {
+			env.mirror.startWatching(space.identifier, { reconcile: true });
+			expect(
+				env.pathIndex.getNodeByPath(space.tableId, "doc.md")?.contentHash,
+			).toBe(sha256Hex("v2"));
+			expect(
+				env.pathIndex.getNodeByPath(space.tableId, "new.md")?.contentHash,
+			).toBe(sha256Hex("new"));
+			expect(
+				events.some(
+					(event) =>
+						event.type === "path" &&
+						event.op === "created" &&
+						event.path === "new.md",
+				),
+			).toBe(true);
+			expect(
+				events.some(
+					(event) =>
+						event.type === "write" &&
+						event.path === "doc.md" &&
+						event.source === "watcher",
+				),
+			).toBe(true);
+			env.mirror.stopWatching(space.identifier);
+			expect(env.mirror.getWatcherStats()).toEqual({
+				watchedSpaces: 0,
+				activeOsWatchers: 0,
+				reusedWatchers: 0,
+				watcherErrors: 0,
+				watcherRecoveries: 0,
+				deadOsWatchers: 0,
+			});
+			env.mirror.close();
+			env.mirror.dispose();
+		} finally {
+			unsubscribe();
+		}
+	});
+
+	it("rejects explicit empty or blank properties/anchors across service, REST, and MCP (N-13)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const space = registerSpace(
+			env,
+			root,
+			{ "doc.md": "# Intro\n\nbody" },
+			{ identifier: "n13-space", mode: "enforce" },
+		);
+		const deps = depsFor(env);
+		const invalidInputs: Array<Record<string, unknown>> = [
+			{ anchors: [] },
+			{ anchors: [" "] },
+			{ anchors: [""] },
+			{ properties: [] },
+			{ properties: ["   "] },
+		];
+
+		for (const input of invalidInputs) {
+			const label = JSON.stringify(input);
+			expect(
+				() =>
+					env.occupancy.plan({
+						space,
+						paths: ["doc.md"],
+						agentId: "service-agent",
+						...input,
+					}),
+				`plan ${label}`,
+			).toThrowError(HubValidationError);
+			expect(
+				() =>
+					env.occupancy.claim({
+						space,
+						paths: ["doc.md"],
+						agentId: "service-agent",
+						...input,
+					}),
+				`claim ${label}`,
+			).toThrowError(HubValidationError);
+			expect(
+				() =>
+					env.occupancy.check({
+						space,
+						path: "doc.md",
+						agentId: "service-agent",
+						op: "write",
+						...input,
+					}),
+				`check ${label}`,
+			).toThrowError(HubValidationError);
+		}
+
+		const restRoutes: Array<{
+			path: string;
+			body: Record<string, unknown>;
+		}> = [
+			{
+				path: "/api/hub/plan",
+				body: {
+					space: space.identifier,
+					paths: ["doc.md"],
+					agentId: "rest-agent",
+				},
+			},
+			{
+				path: "/api/hub/claim",
+				body: {
+					space: space.identifier,
+					paths: ["doc.md"],
+					agentId: "rest-agent",
+				},
+			},
+			{
+				path: "/api/hub/check",
+				body: {
+					space: space.identifier,
+					path: "doc.md",
+					agentId: "rest-agent",
+					op: "write",
+				},
+			},
+		];
+		for (const route of restRoutes) {
+			for (const input of invalidInputs) {
+				const response = await readJson(
+					await call(deps, "POST", route.path, {
+						...route.body,
+						...input,
+					}),
+				);
+				expect(
+					response.status,
+					`${route.path} ${JSON.stringify(input)}`,
+				).toBe(400);
+				expect(
+					response.body.code,
+					`${route.path} ${JSON.stringify(input)}`,
+				).toBe("VALIDATION_ERROR");
+			}
+		}
+
+		const mcpServer = new McpHttpServer(
+			"http://127.0.0.1:1/graphql",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				mirror: env.mirror,
+			},
+		);
+		interface McpBody {
+			result?: {
+				isError?: boolean;
+				content?: Array<{ text?: string }>;
+				tools?: Array<{
+					name: string;
+					inputSchema: {
+						properties?: Record<
+							string,
+							{ minItems?: number; items?: { minLength?: number } }
+						>;
+					};
+				}>;
+			};
+			error?: { code?: number; message?: string };
+		}
+		const mcpCall = async (
+			method: string,
+			params?: Record<string, unknown>,
+		): Promise<McpBody> => {
+			const response = await mcpServer.handleRequest(
+				new Request("http://localhost/mcp", {
+					method: "POST",
+					headers: { "Content-Type": "application/json" },
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method,
+						...(params ? { params } : {}),
+					}),
+				}),
+				{ id: "mcp-n13", role: "writer", tableIds: ["*"] },
+			);
+			expect(response.status).toBe(200);
+			return (await response.json()) as McpBody;
+		};
+		try {
+			const listed = await mcpCall("tools/list");
+			const tools = listed.result?.tools ?? [];
+			for (const name of ["hub_plan", "hub_claim", "hub_check"]) {
+				const tool = tools.find((candidate) => candidate.name === name);
+				const properties = tool?.inputSchema.properties ?? {};
+				expect(properties.properties?.minItems, name).toBe(1);
+				expect(properties.properties?.items?.minLength, name).toBe(1);
+				expect(properties.anchors?.minItems, name).toBe(1);
+				expect(properties.anchors?.items?.minLength, name).toBe(1);
+			}
+
+			const mcpCases: Array<{
+				name: string;
+				arguments: Record<string, unknown>;
+			}> = [
+				{
+					name: "hub_plan",
+					arguments: {
+						space: space.identifier,
+						paths: ["doc.md"],
+						agentId: "mcp-agent",
+					},
+				},
+				{
+					name: "hub_claim",
+					arguments: {
+						space: space.identifier,
+						paths: ["doc.md"],
+						agentId: "mcp-agent",
+					},
+				},
+				{
+					name: "hub_check",
+					arguments: {
+						space: space.identifier,
+						path: "doc.md",
+						agentId: "mcp-agent",
+						op: "write",
+					},
+				},
+			];
+			for (const testCase of mcpCases) {
+				for (const input of invalidInputs) {
+					const body = await mcpCall("tools/call", {
+						name: testCase.name,
+						arguments: { ...testCase.arguments, ...input },
+					});
+					const label = `${testCase.name} ${JSON.stringify(input)}`;
+					const schemaRejected = body.error?.code === -32602;
+					const executionRejected = body.result?.isError === true;
+					expect(
+						schemaRejected || executionRejected,
+						label,
+					).toBe(true);
+					if (executionRejected) {
+						const payload = JSON.parse(
+							body.result?.content?.[0]?.text ?? "{}",
+						) as { code?: string };
+						expect(payload.code, label).toBe("VALIDATION_ERROR");
+					}
+				}
+			}
 		} finally {
 			await mcpServer.close();
 		}

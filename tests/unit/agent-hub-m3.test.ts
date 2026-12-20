@@ -28,7 +28,10 @@ import {
 	AccessControl,
 	authorizeExternalRequest,
 } from "@/application/security/AccessControl.js";
-import type { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
+import {
+	CRDT_SNAPSHOT_SCHEMA_VERSION,
+	type AgentWorkspaceCrdtService,
+} from "@/application/services/AgentWorkspaceCrdtService.js";
 import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import type {
 	WorkspaceEvent,
@@ -1029,6 +1032,217 @@ describe("M3 Git pre-commit hook (§7.4)", () => {
 		expect(denied.stderr).toContain("src/renamed.ts");
 		expect(denied.stderr).toContain("src/trailing.ts");
 		expect(denied.stderr).toContain("holder-rename");
+	});
+
+	it("checks the old path on rename and blocks when it is held (N-11)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		write(root, "src/old.ts", "export const oldValue = 1;\n");
+		expect(
+			(
+				await runProcess("git", ["add", "src/old.ts"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		expect(
+			(
+				await runProcess("git", ["commit", "-m", "initial"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		expect(
+			(
+				await runProcess("git", ["mv", "src/old.ts", "src/new.ts"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+
+		const space = env.mirror.registerAndScanSpace({
+			identifier: "git-old-path-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		env.occupancy.claim({
+			space,
+			paths: ["src/old.ts"],
+			agentId: "holder-old",
+			notice: "holding old path",
+		});
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain("src/old.ts");
+		expect(denied.stderr).toContain("holder-old");
+	});
+
+	it("parses copy (C) entries as new paths without blocking unchanged sources (N-11)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		const source = Array.from(
+			{ length: 20 },
+			(_, index) => `export const line${index} = ${index};`,
+		).join("\n");
+		write(root, "src/orig.ts", source);
+		expect(
+			(
+				await runProcess("git", ["add", "src/orig.ts"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		expect(
+			(
+				await runProcess("git", ["commit", "-m", "initial"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		write(root, "src/copied.ts", source);
+		expect(
+			(
+				await runProcess("git", ["add", "src/copied.ts"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		const stagedStatus = await runProcess(
+			"git",
+			["diff", "--cached", "--name-status", "--find-copies-harder"],
+			{ cwd: root, env: cleanEnv({}) },
+		);
+		expect(stagedStatus.status).toBe(0);
+		expect(stagedStatus.stdout).toMatch(/^C\d+\tsrc\/orig\.ts\tsrc\/copied\.ts/m);
+
+		const space = env.mirror.registerAndScanSpace({
+			identifier: "git-copy-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const sourceClaim = env.occupancy.claim({
+			space,
+			paths: ["src/orig.ts"],
+			agentId: "holder-source",
+		});
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const allowed = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(allowed.status).toBe(0);
+		expect(allowed.stderr).toBe("");
+
+		env.occupancy.abort({
+			agentId: "holder-source",
+			claimIds: [sourceClaim.claims[0]?.claimId ?? ""],
+		});
+		env.occupancy.claim({
+			space,
+			paths: ["src/copied.ts"],
+			agentId: "holder-copy",
+			notice: "holding copied path",
+		});
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain("src/copied.ts");
+		expect(denied.stderr).toContain("holder-copy");
+	});
+
+	it("handles staged paths with spaces and Unicode names (N-11)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		const relPath = "dir with space/한글 파일.txt";
+		write(root, relPath, "staged unicode");
+		expect(
+			(
+				await runProcess("git", ["add", "--", relPath], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		const space = env.mirror.registerAndScanSpace({
+			identifier: "git-unicode-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		env.occupancy.claim({
+			space,
+			paths: [relPath],
+			agentId: "holder-unicode",
+			notice: "holding unicode path",
+		});
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain(relPath);
+		expect(denied.stderr).toContain("holder-unicode");
+	});
+
+	it("blocks staged symlink escapes with HTTP 400 PATH_OUTSIDE_SPACE (N-11)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		const outside = makeTempDir("agent-hub-n11-outside-");
+		const outsideFile = write(outside, "secret.txt", "secret");
+		symlinkSync(outsideFile, join(root, "escape.md"));
+		expect(
+			(
+				await runProcess("git", ["add", "escape.md"], {
+					cwd: root,
+					env: cleanEnv({}),
+				})
+			).status,
+		).toBe(0);
+		env.mirror.registerAndScanSpace({
+			identifier: "git-symlink-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		});
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain("DENY");
+		expect(denied.stderr).toContain("PATH_OUTSIDE_SPACE");
+		expect(denied.stderr).toContain("escape.md");
 	});
 });
 
@@ -2442,5 +2656,292 @@ describe("M3 access control, portability, and lifecycle", () => {
 		await sleep(300);
 		expect(events.events.some((event) => event.type === "untracked")).toBe(false);
 		events.unsubscribe();
+	});
+
+	it("keeps a shared WriteReportService usable after mirror dispose (N-17)", async () => {
+		const env = await makeEnv({ untrackedDelayMs: 60 });
+		const { space } = registerSpace(env, { "src/shared.ts": "v1" });
+		const { events, unsubscribe } = collectEvents(env.bus);
+		try {
+			env.mirror.dispose();
+			env.writeReports.reportWrite({
+				space,
+				path: "src/shared.ts",
+				agentId: "after-mirror-close",
+				contentHash: sha256("v2"),
+			});
+			expect(
+			events.some(
+				(event) =>
+					event.type === "write" &&
+					event.path === "src/shared.ts" &&
+						event.actorId === "after-mirror-close",
+				),
+			).toBe(true);
+			// Let the report correlation window lapse before simulating an
+			// unmatched watcher write on the restarted service.
+			await sleep(90);
+			expect(
+				env.writeReports.onWatcherWrite(
+					space,
+					"src/shared.ts",
+					"unmatched-hash",
+				),
+			).toBe(false);
+			const untracked = await waitFor(() =>
+				events.find((event) => event.type === "untracked"),
+			);
+			expect(untracked.type).toBe("untracked");
+			if (untracked.type === "untracked") {
+				expect(untracked.path).toBe("src/shared.ts");
+			}
+		} finally {
+			unsubscribe();
+		}
+	});
+});
+
+describe("M3 reaudit regressions (N-14, N-18, N-19)", () => {
+	it("scopes crdt-merge resync events to merged tables on space SSE streams (N-14)", async () => {
+		const env = await makeEnv();
+		const { space: spaceA } = registerSpace(
+			env,
+			{ "a.md": "# A\n\nbody A" },
+			{ identifier: "resync-space-a" },
+		);
+		const { space: spaceB } = registerSpace(
+			env,
+			{ "b.md": "# B\n\nbody B" },
+			{ identifier: "resync-space-b" },
+		);
+		const deps = depsFor(env);
+		const openStream = async (spaceKey: string) => {
+			const abort = new AbortController();
+			const url = new URL(
+				`http://localhost/api/hub/events?space=${encodeURIComponent(spaceKey)}`,
+			);
+			const response = await handleHubRoute(
+				new Request(url, { signal: abort.signal }),
+				url,
+				deps,
+			);
+			expect(response?.status).toBe(200);
+			if (!response?.body) throw new Error("Expected SSE body");
+			const reader = response.body.getReader();
+			const decoder = new TextDecoder();
+			let buffer = "";
+			const nextFrame = async (): Promise<{
+				event?: string;
+				data?: Record<string, unknown>;
+			}> => {
+				for (;;) {
+					const end = buffer.indexOf("\n\n");
+					if (end >= 0) {
+						const raw = buffer.slice(0, end);
+						buffer = buffer.slice(end + 2);
+						const frame: {
+							event?: string;
+							data?: Record<string, unknown>;
+						} = {};
+						for (const line of raw.split("\n")) {
+							if (line.startsWith("event: ")) {
+								frame.event = line.slice(7);
+							}
+							if (line.startsWith("data: ")) {
+								frame.data = JSON.parse(line.slice(6)) as Record<
+									string,
+									unknown
+								>;
+							}
+						}
+						if (frame.event) return frame;
+						continue;
+					}
+					const { value, done } = await reader.read();
+					if (done) throw new Error("SSE stream ended unexpectedly");
+					buffer += decoder.decode(value, { stream: true });
+				}
+			};
+			const ready = await nextFrame();
+			expect(ready.event).toBe("ready");
+			return {
+				nextFrame,
+				close: async () => {
+					abort.abort();
+					await reader.cancel().catch(() => {});
+				},
+			};
+		};
+
+		const streamA = await openStream(spaceA.identifier);
+		const streamB = await openStream(spaceB.identifier);
+		const resyncEvents: WorkspaceEvent[] = [];
+		const unsubscribe = env.bus.subscribe((event) => {
+			if (event.type === "resync") resyncEvents.push(event);
+		});
+		try {
+			const nodeA = env.pathIndex.getNodeByPath(spaceA.tableId, "a.md");
+			expect(nodeA).not.toBeNull();
+			const merged = env.workspace.mergeCrdtSnapshot({
+				schemaVersion: CRDT_SNAPSHOT_SCHEMA_VERSION,
+				lamportClock: 10,
+				exportedAt: "2026-12-20T00:00:00.000Z",
+				registers: [
+					{
+						tableId: spaceA.tableId,
+						nodeId: nodeA?.id ?? "",
+						agentId: "remote-agent",
+						planId: "remote-plan",
+						phase: "planned",
+						targetProperties: ["*"],
+						notice: null,
+						value: { path: "a.md", scope: "node" },
+						lamport: 10,
+						hlcTs: "2026-12-20T00:00:00.000Z",
+						expiresAt: "2099-01-01T00:00:00.000Z",
+						deleted: false,
+					},
+				],
+			});
+			expect(merged.applied).toBe(1);
+			expect(resyncEvents).toHaveLength(1);
+			expect(resyncEvents[0]).toMatchObject({
+				type: "resync",
+				reason: "crdt-merge",
+				tableIds: [spaceA.tableId],
+			});
+
+			const frameA = await streamA.nextFrame();
+			expect(frameA.event).toBe("resync");
+			expect(frameA.data).toMatchObject({
+				type: "resync",
+				reason: "crdt-merge",
+				tableIds: [spaceA.tableId],
+			});
+
+			env.bus.publish({
+				type: "path",
+				tableId: spaceB.tableId,
+				tableIdentifier: spaceB.identifier,
+				op: "created",
+				path: "marker.md",
+				kind: "file",
+			});
+			const frameB = await streamB.nextFrame();
+			expect(frameB.event).toBe("path");
+			expect(frameB.data).toMatchObject({ path: "marker.md" });
+		} finally {
+			unsubscribe();
+			await streamA.close();
+			await streamB.close();
+		}
+	});
+
+	it("prefers explicit hub.mirror over the container mirror when resolving path table ids (N-18)", async () => {
+		const containerEnv = await makeEnv();
+		const explicitEnv = await makeEnv();
+		const root = makeTempDir("agent-hub-n18-");
+		write(root, "doc.md", "# Doc\n\nbody");
+		const explicitSpace = explicitEnv.mirror.registerAndScanSpace({
+			identifier: "n18-explicit-space",
+			rootPath: root,
+			autoWatch: false,
+		}).space;
+		const surface = await createGraphDbRuntimeSurface(containerEnv.container, {
+			graphqlEndpointUrl: "http://127.0.0.1:0/graphql",
+			restApiBaseUrl: "http://127.0.0.1:0/api",
+			port: 0,
+			inProcessFetch: async () => new Response("unused"),
+			hub: {
+				pathIndex: containerEnv.pathIndex,
+				occupancy: containerEnv.occupancy,
+				mirror: explicitEnv.mirror,
+			},
+		});
+		try {
+			expect(
+				await surface.resourceAccessResolver.resolveHubPathTableId?.(
+					join(root, "doc.md"),
+				),
+			).toBe(explicitSpace.identifier);
+		} finally {
+			await surface.dispose();
+		}
+	});
+
+	it("includes structured conflicts and details in MCP PathClaimConflictError payloads (N-19)", async () => {
+		const env = await makeEnv();
+		const { space } = registerSpace(
+			env,
+			{ "src/a.ts": "a" },
+			{ identifier: "n19-mcp-space", mode: "enforce" },
+		);
+		const mcpServer = new McpHttpServer(
+			"http://127.0.0.1:1/graphql",
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			{
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				mirror: env.mirror,
+				metrics: env.metrics,
+			},
+		);
+		try {
+			const holder = await mcpRequest(
+				mcpServer,
+				"tools/call",
+				{
+					name: "hub_claim",
+					arguments: {
+						space: space.identifier,
+						paths: ["src/a.ts"],
+						agentId: "holder-agent",
+					},
+				},
+				{ id: "mcp-holder", role: "writer", tableIds: ["*"] },
+				1,
+			);
+			expect(holder.body.result?.isError).toBe(false);
+			const conflict = await mcpRequest(
+				mcpServer,
+				"tools/call",
+				{
+					name: "hub_claim",
+					arguments: {
+						space: space.identifier,
+						paths: ["src/a.ts"],
+						agentId: "other-agent",
+					},
+				},
+				{ id: "mcp-other", role: "writer", tableIds: ["*"] },
+				2,
+			);
+			expect(conflict.status).toBe(200);
+			expect(conflict.body.result?.isError).toBe(true);
+			const payload = JSON.parse(
+				conflict.body.result?.content?.[0]?.text ?? "{}",
+			) as {
+				code?: string;
+				conflicts?: Array<Record<string, unknown>>;
+				details?: { conflicts?: unknown[] };
+			};
+			expect(payload.code).toBe("WORKSPACE_CLAIM_CONFLICT");
+			expect(Array.isArray(payload.conflicts)).toBe(true);
+			expect(payload.conflicts?.length).toBeGreaterThan(0);
+			expect(payload.details?.conflicts).toEqual(payload.conflicts);
+			expect(payload.conflicts?.[0]).toMatchObject({
+				holderId: "holder-agent",
+				requestedPath: "src/a.ts",
+			});
+		} finally {
+			await mcpServer.close();
+		}
 	});
 });
