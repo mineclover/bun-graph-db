@@ -81,7 +81,7 @@ invariants:
 ```yaml meta
 id: REQ-WVIS-004
 ttscReqId: REQ-WVIS-004
-status: partial
+status: implemented
 requires: REQ-WVIS-001
 layer: governance
 responsibility: 식별자 체계 확정과 bun-graph-db 로컬 패키지 경로 정상화로 전체 게이트를 복구
@@ -96,7 +96,7 @@ invariants:
 | --- | --- | --- |
 | `OFL-1..11` Gate 2/3 등록 | 완료 (`spec-management-platform` `95401ba`, `google-tools` `3ccd4702`) | 공식 21종/통합 33종 반영 및 parity 테스트 `4/4 pass` 완료 |
 | Tier 0-5 권위 슬러그 및 교차 표기 | 완료 (옵션 A `<authority>:<id>`, `ReferenceScheme` `'authority'`) | `AUTHORITY_REF_REGEX` 반영 및 `document-path` 30/30 통과 |
-| `identifier-matrix` `needs-audit` 항목 | Google Sheet `MR-*`/`MC-*`/`CM-*` 실측 검증 완료 (`140`/`77`/`217`, 0 불일치); Space `STS-005` 1건만 잔여 (`3/25`↔`10/25`) | 원본 Space 갱신 후 `space:mirror pull agent-orchestration` 및 `verified` 전환 |
+| `identifier-matrix` `needs-audit` 항목 | 완료 (`0 needs-audit`, `157 verified`) — Google Sheet `MR-*`/`MC-*`/`CM-*` 실측(`140`/`77`/`217`) 및 Space `STS-005` `rev 30`(`10/25`, `b3:60c10db9...`) 재투영 완료 | 완료 |
 | `bun-graph-db/package.json` `file:` 경로 | 해소됨 (`"@oa-sdk/openapi-projection-contract": "0.2.0"`) | 완료 |
 
 ---
