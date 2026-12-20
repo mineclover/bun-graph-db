@@ -19,6 +19,7 @@ sources:
   - src/presentation/http/routes/WorkspaceEventStream.ts
   - src/application/hub/PathNormalization.ts
   - src/application/hub/IgnoreMatcher.ts
+  - src/application/hub/AnchorExtractor.ts
   - src/application/hub/PathIndexService.ts
   - src/application/hub/PathOccupancyService.ts
   - src/application/hub/SpaceMirror.ts
@@ -50,6 +51,7 @@ tests:
   - tests/unit/agent-hub-m2.test.ts
   - tests/unit/agent-hub-m3.test.ts
   - tests/unit/agent-hub-m4.test.ts
+  - tests/unit/agent-hub-m5.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -216,6 +218,16 @@ node --import tsx scripts/benchmark-hub-scan.ts
 ```bash
 pnpm run demo:hub -- --base http://127.0.0.1:4141 --space hub-demo --files 200 --agents 6 --mode advisory
 ```
+
+### 에이전트 허브 정밀화 (M5)
+
+에이전트 허브 M5는 파일 내부 앵커 단위 점유, 공간별 `requireLease` 강제, 공간 여러 개 동시 감시 최적화를 제공한다. 앵커 추출기는 `node:` 의존성이 없는 포터블 모듈이며 `src/application/hub/index.ts`에서 내보낸다.
+
+- **앵커 추출 `AnchorExtractor`**: `extractAnchorsFromContent(relPath, content)`는 Markdown(`.md`, `.markdown`, `.mdx`)의 ATX 제목(`#`..`######`)을 펜스 코드 블록(백틱 3개 이상 또는 `~~~`) 밖에서 추출해 `md:<슬러그>` 앵커를 만든다. 슬러그는 소문자로 바꾸며 유니코드 문자·숫자를 보존하고 공백·구두점을 `-`로 축약하며, 중복 제목은 `-2`, `-3`으로 구분한다. 섹션 본문은 같은 또는 더 높은 단계의 다음 제목 전까지이며, 공백을 축약한 본문의 SHA-256 `contentHash`를 기록한다(빈 본문은 `""`). TypeScript/JavaScript(`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`)는 주석·문자열·템플릿 리터럴·정규식 리터럴을 경량 스캐너로 가린 뒤 톱레벨/export 선언(`function`, `class`, `interface`, `type`, `enum`, `const`/`let`/`var`)과 톱레벨 클래스 메서드를 `ts:Symbol` 또는 `ts:ClassName.methodName`으로 추출한다. 지문은 선언 시작부터 대응 중괄호/세미콜론 블록까지의 공백 축약 본문에서 선언 식별자 이름을 제외해 계산하므로, 본문이 같으면 심볼 이름만 바꿔도 `contentHash`가 같다. `normalizeAnchorName`은 `md:`/`ts:`/`*` 접두사와 유니코드를 보존한 채 앞뒤 공백만 다듬는다.
+- **앵커 겹침과 `anchors` 별칭**: `POST /api/hub/plan`, `claim`, `check`는 `properties` 대신 `anchors` 배열을 받을 수 있고 둘 다 오면 합쳐 정규화한다. 앵커 점유는 기존 `findPropertyOverlap` 겹침 규칙을 그대로 따르며, 같은 파일의 서로 다른 앵커(`md:intro`와 `md:api`, `ts:alpha`와 `ts:beta`)는 여러 에이전트가 동시에 점유할 수 있고 앵커 전용 점유는 노드 전체 행 락을 잡지 않는다. 같은 앵커끼리는 `409 WORKSPACE_CLAIM_CONFLICT`, 파일 단위 `*`는 모든 앵커와 겹치고, 부모 디렉터리 `subtree` 점유는 하위 파일 앵커와 겹친다. `claim`에 `anchorSnapshots`(`앵커 이름 → contentHash`)를 주면 앵커 전용 claim의 `metadata.anchorSnapshots`에 저장되며, HTTP `claim`은 생략 시 미러(`SpaceMirror.extractAnchors`)로 현재 파일에서 스냅숏을 캡처한다. `GET /api/hub/anchors?space=&path=`는 파일의 현재 앵커를 읽기 전용으로 반환한다.
+- **앵커 이름 변경 보존 규칙**: `PathOccupancyService.reconcileAnchors(space, relPath, nextAnchors)`는 해당 파일의 살아 있는 앵커 전용 claim을 새 추출 결과와 대조한다. 이름이 남은 앵커는 그대로 유지하며 스냅숏 해시만 갱신한다. 이름이 사라진 앵커는 ① 새로 나타났고 ② 다른 활성 claim이 점유하지 않았고 ③ 비어 있지 않은 `contentHash`가 사라진 앵커의 스냅숏 해시와 같으며 ④ 유일하게 1:1로 대응하고 다른 사라진 앵커가 같은 대상을 유일하게 노리지 않을 때만 새 앵커 이름으로 이관한다. 이때 claim `properties`를 새 이름으로 바꾸고 `metadata.renamedAnchors`에 `{from, to, reason: "content-hash-match"}`를 추가하며 스냅숏을 갱신하고 갱신된 `claim` 이벤트를 발행한다. 그 밖의 경우(일치 0개 또는 2개 이상, 빈 본문 지문, 다른 에이전트가 대상 앵커를 이미 점유, 본문 변경 후 이름 변경)는 추측하지 않고 기존 앵커 이름을 점유에 유지하며 `metadata.missingAnchors`에 표시한다. 미러는 감시 중 추적 대상 Markdown/TS/JS 파일이 생성·수정되고 그 파일에 활성 앵커 claim이 있으면 `maxHashBytes` 이하의 파일을 읽어 앵커를 다시 추출하고 `reconcileAnchors`를 호출한다.
+- **`requireLease` 강제**: `hub_spaces`는 `require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1))` 컬럼을 가진다. `PathIndexService.ensureSchema()`는 새 DB에 이 컬럼을 포함해 만들고, 기존 M1~M4 DB에는 `PRAGMA table_info(hub_spaces)` 확인 후 `ALTER TABLE`로 멱등하게 추가한다. `mode: "enforce"`이고 `requireLease: true`인 공간에서 남의 점유 위반이 없지만 요청 에이전트의 덮는 활성 lease(같은 경로의 요청 속성을 덮는 claim 또는 `*` claim/행 락, 조상 `subtree` claim/행 락)가 없으면 `check`는 `decision: "deny"`, `report.allowed: false`, `reason: "LEASE_REQUIRED"`와 `holderId: "lease-required"` 위반 항목을 반환한다. `advisory` 모드이거나 `requireLease: false`이면 아무도 점유하지 않은 경로의 쓰기는 기존처럼 `allow`다. `POST /api/hub/spaces`는 `requireLease`를 받고, `PATCH /api/hub/spaces/:space`는 `mode`/`requireLease`/`ignoreGlobs`를 갱신하며 `POST /api/hub/spaces`와 같이 전역 `admin` 권한이 필요하다.
+- **다중 공간 감시 최적화**: `SpaceMirror`는 중첩된 공간들을 감시 루트별 단일 OS `FSWatcher`로 묶는다. 공간을 감시하기 시작하면 부모 루트를 감시하는 기존 watcher에 붙고, 부모가 먼저 떠 있으면 새 공간이 그 watcher를 재사용하며, 부모가 나중에 시작하면 내부 자식 watcher들을 흡수해 닫는다. OS 이벤트는 절대 경로로 바꿔 각 공간 루트 안에 들어가는 공간에만 자체 상대 경로로 라우팅하고 공간별 디바운스로 증분 재조정한다. 루트 공간 감시를 멈추면 소유 watcher를 닫고 남은 공간들을 가장 작은 포괄 루트(예: 자식 공간별 watcher)로 승격해 이벤트를 계속 받게 하며, `close()`/`dispose()`는 모든 watcher와 타이머를 정리한다. `getWatcherStats()`는 `watchedSpaces`, `activeOsWatchers`, `reusedWatchers`(`watchedSpaces - activeOsWatchers`, 최소 0)를 반환한다.
 
 ---
 
