@@ -298,6 +298,7 @@ export async function handleHubRoute(
 ): Promise<Response | null> {
 	const { pathname } = url;
 	const isHubSpaces = pathname === "/api/hub/spaces";
+	const isHubBoard = pathname === "/api/hub/board";
 	const isHubTree = pathname === "/api/hub/tree";
 	const isHubEvents = pathname === "/api/hub/events";
 	const isHubPlan = pathname === "/api/hub/plan";
@@ -319,6 +320,7 @@ export async function handleHubRoute(
 		isHubReportWrite;
 	if (
 		!isHubSpaces &&
+		!isHubBoard &&
 		!isHubTree &&
 		!isHubEvents &&
 		!isM2Route
@@ -382,6 +384,42 @@ export async function handleHubRoute(
 				return jsonResponse({ success: true, data }, 201);
 			}
 			return methodNotAllowed();
+		}
+
+		if (isHubBoard) {
+			if (method !== "GET") {
+				return methodNotAllowed();
+			}
+			const spaceKey = url.searchParams.get("space")?.trim() ?? "";
+			if (spaceKey.length === 0) {
+				throw new HubValidationError("space query parameter is required");
+			}
+			// Read before the snapshot queries; they run synchronously, so no
+			// event slips between this cursor and the data it covers.
+			const eventCursor = events.lastEventId();
+			const space = pathIndex.requireSpace(spaceKey);
+			const serverTime = new Date().toISOString();
+			const nodes = pathIndex.listIndexedPaths(space.tableId);
+			const context = occupancy
+				? occupancy.context({
+						space,
+						path: "",
+						handoffLimit: 0,
+						nowIso: serverTime,
+					})
+				: null;
+			return jsonResponse({
+				success: true,
+				data: {
+					space,
+					serverTime,
+					eventCursor,
+					nodes,
+					claims: context?.activeClaims ?? [],
+					plans: context?.plannedIntents ?? [],
+					locks: context?.activeLocks ?? [],
+				},
+			});
 		}
 
 		if (isHubTree) {

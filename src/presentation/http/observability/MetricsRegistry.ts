@@ -57,6 +57,7 @@ export function classifyHttpSurface(pathname: string): HttpSurfaceKind {
 		pathname === "/studio/dev" ||
 		pathname === "/studio.css" ||
 		pathname === "/studio.js" ||
+		pathname.startsWith("/studio/hub") ||
 		pathname === "/"
 	)
 		return "studio";

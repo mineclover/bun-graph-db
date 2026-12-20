@@ -35,6 +35,14 @@ const occupancyCssPath = resolve(
 	repoRoot,
 	"src/presentation/ui/occupancy/occupancy.css",
 );
+const hubEntryPath = resolve(
+	repoRoot,
+	"src/presentation/ui/hub/hub-entry.ts",
+);
+const hubCssPath = resolve(
+	repoRoot,
+	"src/presentation/ui/hub/hub.css",
+);
 const outputFilePath = resolve(repoRoot, "src/generated/embedded-assets.ts");
 
 function collectGraphqlFiles(dir: string): string[] {
@@ -56,6 +64,7 @@ function collectGraphqlFiles(dir: string): string[] {
 interface BundledClients {
 	studio: string;
 	occupancy: string;
+	hub: string;
 }
 
 async function bundleClientJs(): Promise<BundledClients> {
@@ -66,6 +75,7 @@ async function bundleClientJs(): Promise<BundledClients> {
 			entry: {
 				"studio-entry": studioEntryPath,
 				"occupancy-entry": occupancyEntryPath,
+				"hub-entry": hubEntryPath,
 			},
 			outDir,
 			format: ["esm"],
@@ -82,6 +92,7 @@ async function bundleClientJs(): Promise<BundledClients> {
 		return {
 			studio: readFileSync(resolve(outDir, "studio-entry.js"), "utf-8"),
 			occupancy: readFileSync(resolve(outDir, "occupancy-entry.js"), "utf-8"),
+			hub: readFileSync(resolve(outDir, "hub-entry.js"), "utf-8"),
 		};
 	} finally {
 		rmSync(outDir, { recursive: true, force: true });
@@ -97,6 +108,8 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 	const studioJs = clients.studio;
 	const occupancyJs = clients.occupancy;
 	const occupancyCss = readFileSync(occupancyCssPath, "utf-8");
+	const hubJs = clients.hub;
+	const hubCss = readFileSync(hubCssPath, "utf-8");
 	const schemaFiles = collectGraphqlFiles(graphqlSchemaRoot);
 	const documents: EmbeddedDocument[] = schemaFiles.map((filePath) => ({
 		path: relative(repoRoot, filePath).replace(/\\/g, "/"),
@@ -113,6 +126,10 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 	hasher.update(occupancyCss);
 	hasher.update("\n---OCCUPANCY_JS---\n");
 	hasher.update(occupancyJs);
+	hasher.update("\n---HUB_CSS---\n");
+	hasher.update(hubCss);
+	hasher.update("\n---HUB_JS---\n");
+	hasher.update(hubJs);
 	for (const doc of documents) {
 		hasher.update("\n---GRAPHQL---\n");
 		hasher.update(doc.path);
@@ -149,6 +166,11 @@ async function generateEmbeddedAssetsSource(): Promise<string> {
 		"",
 		"// biome-ignore lint/suspicious/noTemplateCurlyInString: Auto-generated bundled occupancy viewer JS string",
 		`export const EMBEDDED_OCCUPANCY_JS = ${JSON.stringify(occupancyJs)}`,
+		"",
+		`export const EMBEDDED_HUB_CSS = ${JSON.stringify(hubCss)}`,
+		"",
+		"// biome-ignore lint/suspicious/noTemplateCurlyInString: Auto-generated bundled hub tree viewer JS string",
+		`export const EMBEDDED_HUB_JS = ${JSON.stringify(hubJs)}`,
 		"",
 		"export const EMBEDDED_GRAPHQL_SDL_DOCUMENTS: readonly EmbeddedGraphqlSdlDocument[] = [",
 		docsLiteral,

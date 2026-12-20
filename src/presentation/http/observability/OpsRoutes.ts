@@ -16,6 +16,14 @@ import {
 	renderOccupancyViewerJs,
 } from "@/presentation/studio/OccupancyViewerHtml.js";
 import {
+	HUB_VIEWER_CSS_PATH,
+	HUB_VIEWER_JS_PATH,
+	HUB_VIEWER_PATH,
+	renderHubViewerCss,
+	renderHubViewerHtml,
+	renderHubViewerJs,
+} from "@/presentation/studio/HubViewerHtml.js";
+import {
 	classifyHttpSurface,
 	type MetricsRegistry,
 } from "./MetricsRegistry.js";
@@ -136,6 +144,13 @@ export function handleOpsOrStudioRoute(
 		);
 	}
 
+	if (url.pathname === HUB_VIEWER_PATH) {
+		return new Response(
+			renderHubViewerHtml({ version: BUN_GRAPH_DB_API_VERSION }),
+			{ headers: studioHeaders },
+		);
+	}
+
 	const assetEtag = `"${EMBEDDED_ASSETS_VERSION_HASH}"`;
 
 	if (url.pathname === OCCUPANCY_VIEWER_CSS_PATH) {
@@ -152,6 +167,24 @@ export function handleOpsOrStudioRoute(
 			request,
 			assetEtag,
 			renderOccupancyViewerJs(),
+			"text/javascript; charset=utf-8",
+		);
+	}
+
+	if (url.pathname === HUB_VIEWER_CSS_PATH) {
+		return embeddedAsset(
+			request,
+			assetEtag,
+			renderHubViewerCss(),
+			"text/css; charset=utf-8",
+		);
+	}
+
+	if (url.pathname === HUB_VIEWER_JS_PATH) {
+		return embeddedAsset(
+			request,
+			assetEtag,
+			renderHubViewerJs(),
 			"text/javascript; charset=utf-8",
 		);
 	}

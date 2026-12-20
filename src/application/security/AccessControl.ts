@@ -668,7 +668,10 @@ export async function authorizeExternalRequest(
 				pathname === "/studio.js" ||
 				pathname === "/studio/occupancy" ||
 				pathname === "/studio/occupancy.css" ||
-				pathname === "/studio/occupancy.js")) ||
+				pathname === "/studio/occupancy.js" ||
+				pathname === "/studio/hub" ||
+				pathname === "/studio/hub.css" ||
+				pathname === "/studio/hub.js")) ||
 		pathname === "/health" ||
 		pathname === "/api/health"
 	) {
