@@ -32,6 +32,11 @@ sources:
   - scripts/hub-pre-commit
   - scripts/benchmark-hub-scan.ts
   - scripts/occupancy-simulator.ts
+  - scripts/hub-simulator.ts
+  - src/presentation/ui/hub/HubTreeState.ts
+  - src/presentation/ui/hub/hub-entry.ts
+  - src/presentation/ui/hub/hub.css
+  - src/presentation/studio/HubViewerHtml.ts
 tests:
   - tests/unit/access-control.test.ts
   - tests/unit/database-migration-runner.test.ts
@@ -44,6 +49,7 @@ tests:
   - tests/unit/agent-hub-m1.test.ts
   - tests/unit/agent-hub-m2.test.ts
   - tests/unit/agent-hub-m3.test.ts
+  - tests/unit/agent-hub-m4.test.ts
 ---
 
 # Bun Graph DB 운영 및 관리 가이드
@@ -195,11 +201,27 @@ node --import tsx scripts/benchmark-hub-scan.ts
 - **관측성**: `MetricsRegistry`가 판정 결과(`bun_graph_db_hub_check_decisions_total{decision="allow|warn|deny"}`), 훅 지연 히스토그램(`bun_graph_db_hub_hook_latency_ms_{bucket,sum,count}`), 미보고 변경 카운터(`bun_graph_db_hub_untracked_total`)를 Prometheus 텍스트와 `/metrics?format=json`의 `hub` 스냅숏(`checkDecisions`, `hookLatencyMs`, `untrackedTotal`)에 노출한다. `PathOccupancyService`는 `check` 결정마다 선택적 텔레메트리 콜백을 호출한다.
 - **권한과 수명주기**: `POST /api/hub/report-write`는 `space`가 있으면 그 공간 표 범위의 쓰기 작업으로 분류되고, `space` 없이 `absPath`만 있으면 전역 범위 쓰기 작업이다. `POST /api/hub/check`는 계속 읽기 작업이다. 성공한 `report-write`는 자동 영속화를 위해 `markDirty()`를 호출한다. `WriteReportService.close()`/`dispose()`, `SpaceMirror.close()`/`dispose()`, 컨테이너 해제는 모두 대기 중인 `untracked` 타이머를 정리한다.
 
+### 에이전트 허브 트리 보기 (M4)
+
+에이전트 허브 M4는 공간의 경로 트리를 실시간으로 보여 주는 `/studio/hub` 페이지와 한 번에 읽는 스냅숏 API, 시뮬레이터를 제공한다. DOM 없는 `HubTreeState`가 경로 트리·점유·계획·락·충돌·미추적 상태와 디렉터리 롤업을 계산하고, 브라우저 클라이언트는 가상화 고정 행 그리드로 보이는 행만 그린다.
+
+- **일관된 스냅숏 `GET /api/hub/board?space=`**: 공간의 인덱스 노드 전체(`id`, `path`, `name`, `parentPath`, `kind`, `size`, `mtime`, `contentHash`, `lastWriter`, `lastWriteAt`, `depth`, `childCount`)와 살아 있는 `claims`, `plans`, `locks`, `serverTime`, `eventCursor`를 한 응답으로 돌려준다. `eventCursor = events.lastEventId()`를 SQLite를 읽기 전에 동기적으로 캡처하므로, 클라이언트는 이 값 이하의 SSE 이벤트를 이미 반영된 것으로 보고 건너뛴 뒤 이후 이벤트만 적용한다. `GET /api/hub/tree`는 그대로 유지되며, 이 엔드포인트는 `space`가 없으면 `400 VALIDATION_ERROR`, 없는 공간은 `404 SPACE_NOT_FOUND`, GET 외 메서드는 `405`를 돌려준다. 권한은 `GET /api/hub/tree?space=`와 같이 공간 표 범위로 제한된다.
+- **실시간 트리 보기 `/studio/hub?space=`**: 공간을 고르면 `GET /api/hub/board?space=` 스냅숏을 먼저 읽고 `GET /api/hub/events?space=` SSE(`path`, `write`, `claim`, `plan`, `lock`, `change`, `untracked`, `resync`)를 이어서 적용한다. 행 높이 28px 가상 그리드는 화면에 보이는 행과 오버스캔만 DOM으로 유지하고, `requestAnimationFrame`으로 렌더를 합친다. 각 행은 들여쓰기·펼침 표시(`▾`/`▸`)·종류 배지(`dir`/`file`/`pending`)·점유 칩(에이전트 색·머리글자·`node`/`subtree` 범위)·계획·락·쓰기 결과(`ok`/`warned`/`blocked`)·미추적 표시·마지막 쓰기 주체와 출처 배지(`hook`/`hub`/`watcher`/`unknown`)를 보여 준다.
+- **접기/펼치기와 디렉터리 롤업**: 기본으로 루트와 최상위 디렉터리가 펼쳐지며 `모두 펼치기`·`모두 접기`·행 클릭으로 바꾼다. 모든 디렉터리(접힌 디렉터리 포함)는 하위 트리의 `directClaimCount`·`subtreeClaimCount`, `directPlanCount`·`subtreePlanCount`, `subtreeConflictCount`(경고/차단 쓰기 플래시 + `untracked` + 서로 다른 에이전트의 겹치는 점유/계획), `subtreeUntrackedCount`, `subtreeLockCount`, `hasSubtreeActivity`를 계산해 롤업 칩(`점유 N`, `계획 N`, `충돌 N`, `미추적 N`)으로 표시한다. 그래서 접힌 디렉터리에도 하위 충돌이 보인다. 롤업은 상태가 바뀐 뒤에만 다시 계산하고 캐시한다.
+- **경로 검색**: 검색 입력은 대소문자를 구분하지 않는 경로 부분 문자열 매칭을 디바운스해 적용하고, 일치 경로와 그 조상 디렉터리를 함께 펼쳐 보여 준다. 조상은 문맥 행으로 표시하며 원래 접힘 상태는 검색을 지우면 그대로 복원된다.
+- **활동 따라가기·충돌만 거르기·에이전트**: `/studio/occupancy`의 동작을 재사용한다. 최근 4초 활동의 보이는 행 중앙값으로 따라가며 직접 스크롤·클릭하면 멈추고 `활동 따라가기` 버튼으로 다시 켠다. 이벤트 기록은 `전체`/`충돌만`(`warn`·`block`·`untracked`)과 충돌 수, `일시정지`, 일시정지·호버 중 대기 개수를 표시한다. 에이전트 목록은 점유·계획 수, 쓰기 정상/경고/차단 횟수, 마지막 활동 시각을 보여 주며 클릭하면 그 에이전트를 강조하고 따라가기 대상을 좁힌다. 상태 표시줄은 전체 경로 수, 보이는 행 수, 점유, 계획, 락, 충돌, 미추적, 이벤트 수와 연결 상태를 보여 준다.
+- **정적 셸과 권한**: `/studio/hub`, `/studio/hub.css`, `/studio/hub.js`는 `/studio`·`/studio/occupancy*`와 같은 CSP(`script-src 'self'`)와 버전 ETag `304` 캐시를 쓰는 내장 자산이며, 익명 GET으로 열 수 있다. 공간 목록·보드·SSE·이벤트 데이터 호출은 기존 `AccessControl`의 Bearer 토큰과 공간 표 범위 검사를 그대로 받는다. 401/403이면 같은 화면에서 Bearer 토큰을 입력할 수 있고, 토큰은 Studio와 같은 `sessionStorage` 키(`bun_graph_db_token`)를 쓴다.
+- **시뮬레이터 `pnpm run demo:hub`**: 서버에 공간이 없으면 실제 임시 디렉터리 트리를 만들어 공간으로 등록하고(종료 시 임시 루트 삭제, 기존 공간은 그 루트 재사용), 가상 에이전트가 `plan` → `claim` → `check` → 실제 파일 쓰기 + `report-write` → `heartbeat` → `complete`를 반복한다. 같은 인기 경로를 함께 노려 `409` claim 충돌과 `check` 경고·차단을 만들고, 남의 점유에 보호된 노드 속성 쓰기를 시도해 `warned`/`blocked` `write` 이벤트를 발생시키며, 일부 파일은 보고 없이 직접 고쳐 미러의 `untracked` 이벤트를 유도한다. 옵션은 `--base`(기본 `http://127.0.0.1:4141`), `--space`(기본 `hub-demo`), `--root`, `--files`(기본 `200`, `--files 10000`으로 규모 테스트), `--agents`(기본 `6`), `--mode`(`advisory`|`enforce`, 기본 `advisory`), `--duration`(초, 기본 `0`=Ctrl-C까지), `--interval`(ms, 기본 `400`), `--token`이다.
+
+```bash
+pnpm run demo:hub -- --base http://127.0.0.1:4141 --space hub-demo --files 200 --agents 6 --mode advisory
+```
+
 ---
 
 ## 2. 인증, 역할 및 테이블 범위 접근 제어
 
-`AccessControl`은 외부 엔드포인트(`/graphql`, `/mcp`, `/sub/:tableId/mcp`, `/api/*`, `/schema*`)에 대해 **기본 닫힘(closed-by-default)** 정책을 적용한다. 익명 접근은 `OPTIONS`(허용된 CORS `Origin` preflight `204` / 비허용 `Origin` `403`), `/`, `/health`, `/api/health`, 그리고 `/studio` 정적 UI 셸(`/studio`, `/studio.css`, `/studio.js` — 실제 데이터 호출 시 Bearer 토큰 필요)에만 허용된다.
+`AccessControl`은 외부 엔드포인트(`/graphql`, `/mcp`, `/sub/:tableId/mcp`, `/api/*`, `/schema*`)에 대해 **기본 닫힘(closed-by-default)** 정책을 적용한다. 익명 접근은 `OPTIONS`(허용된 CORS `Origin` preflight `204` / 비허용 `Origin` `403`), `/`, `/health`, `/api/health`, 그리고 Studio 정적 UI 셸(`/studio`, `/studio.css`, `/studio.js`, `/studio/occupancy*`, `/studio/hub*` — 실제 데이터 호출 시 Bearer 토큰 필요)에만 허용된다.
 
 ### 역할(`AccessRole`)과 테이블 범위(`tableIds`)
 
