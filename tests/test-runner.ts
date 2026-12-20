@@ -5,6 +5,9 @@
  *
  * Provides structured test execution with isolation strategies,
  * parallel execution, and comprehensive reporting.
+ *
+ * Legacy subset runner: `pnpm run test` runs all Vitest 5 lanes through
+ * scripts/test-lanes.ts, while this runner executes the legacy suites below.
  */
 
 import { spawn } from 'node:child_process'
@@ -299,7 +302,13 @@ async function main() {
 📚 Enhanced Test Runner with Isolation Support
 
 Usage:
-  bun run test:runner [category] [options]
+  node --import tsx tests/test-runner.ts [category] [options]
+  pnpm run test:unit
+  pnpm run test:integration
+
+Notes:
+  pnpm run test runs all Vitest 5 lanes (scripts/test-lanes.ts).
+  tests/test-runner.ts is the legacy subset runner for the suites below.
 
 Categories:
   unit              🚀 Fast unit tests with in-memory databases
@@ -325,9 +334,9 @@ Performance Targets:
   🌐 E2E Tests:         < 5s per test, < 2min per suite
 
 Examples:
-  bun run test:runner unit --parallel          # Fast parallel unit tests
-  bun run test:runner integration              # Isolated integration tests
-  bun run test:runner --cleanup                # Clean up test environments
+  node --import tsx tests/test-runner.ts unit --parallel   # Fast parallel unit tests
+  node --import tsx tests/test-runner.ts integration       # Isolated integration tests
+  node --import tsx tests/test-runner.ts --cleanup         # Clean up test environments
 
 Current Test Suites:
   ✅ GraphQL Parsing (Unit, no isolation)

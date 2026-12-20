@@ -6,12 +6,15 @@
  */
 
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createSQLCoverageFramework } from './sql-coverage-test-framework.js'
 
 describe('SQL Coverage Integration Test', () => {
+  const tempDir = mkdtempSync(join(tmpdir(), 'bgdb-sql-cov-'))
   const framework = createSQLCoverageFramework({
-    testDatabase: join(process.cwd(), 'data/test-coverage.sqlite'),
+    testDatabase: join(tempDir, 'test-coverage.sqlite'),
     coverageThreshold: 80,
     repositoryPaths: ['src/infrastructure/database/sqlite/**/*.ts'],
   })
@@ -21,7 +24,11 @@ describe('SQL Coverage Integration Test', () => {
   })
 
   afterAll(async () => {
-    await framework.cleanup()
+    try {
+      await framework.cleanup()
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true })
+    }
   })
 
   it('should analyze SQL operations and generate coverage report (framework validation)', async () => {

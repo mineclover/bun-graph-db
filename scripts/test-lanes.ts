@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { spawn } from "node:child_process";
-import { readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 
 export const TEST_LANES = [
@@ -160,6 +160,17 @@ export function serializeTestLaneAudit(audit: TestLaneAudit): string {
 	)}\n`;
 }
 
+export function buildVitestCommand(
+	args: readonly string[],
+	root: string,
+): string[] {
+	const vitestEntry = resolve(root, "node_modules/vitest/vitest.mjs");
+	if (existsSync(vitestEntry)) {
+		return [process.execPath, vitestEntry, ...args];
+	}
+	return ["pnpm", "exec", "vitest", ...args];
+}
+
 async function runCommand(
 	args: string[],
 	label: string,
@@ -206,7 +217,7 @@ async function runLane(
 
 	if (lane === "parallel-safe") {
 		return [
-			await runCommand(["pnpm", "exec", "vitest", "run", ...files], lane, root),
+			await runCommand(buildVitestCommand(["run", ...files], root), lane, root),
 		];
 	}
 
@@ -220,7 +231,10 @@ async function runLane(
 		console.log(` - ${path}`);
 		results.push(
 			await runCommand(
-				["pnpm", "exec", "vitest", "run", "--fileParallelism=false", path],
+				buildVitestCommand(
+					["run", "--fileParallelism=false", path],
+					root,
+				),
 				path,
 				root,
 			),

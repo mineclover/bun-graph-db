@@ -25,19 +25,29 @@ pnpm run test:lanes:audit
 # Fast unit lane (parallel-safe)
 pnpm run test:parallel-safe
 
-# Direct Vitest run
-pnpm run test:direct
+# Stateful unit, integration, contract, and system-query lane
+pnpm run test:serial-only
 
-# Integration tests with isolated GraphQL servers
+# Legacy isolated integration subset runner (`tests/test-runner.ts integration`)
 pnpm run test:integration
 
 # Full end-to-end lane
 pnpm run test:e2e
+
+# Long-running stress/comprehensive lane
+pnpm run test:stress
+
+# Lane classification audit
+pnpm run test:lanes:audit
+
+# Single file or subset directly with Vitest
+pnpm exec vitest run tests/unit/backup-service.test.ts
 ```
 
 ### Cleanup Test Environment
 ```bash
-# Clean leftover temporary test SQLite files
+# Suites using mkdtempSync clean their own temp dirs in afterEach/afterAll.
+# Remove leftovers from the legacy isolated runner fixture:
 rm -rf /tmp/bun-graph-db-tests
 ```
 
@@ -51,8 +61,8 @@ rm -rf /tmp/bun-graph-db-tests
 - **Migration Status**: ✅ All critical tests migrated to file-based isolation
 
 ```bash
-npm run test:unit
-npm run test:unit:parallel  # Explicit parallel execution
+pnpm run test:unit
+pnpm run test:unit:parallel  # Explicit parallel execution
 ```
 
 **Example test structure**:
@@ -91,7 +101,7 @@ describe('Component Unit Tests', () => {
 - **Server Management**: Automatic isolated server creation with TestDatabaseFactory schema
 
 ```bash
-npm run test:integration
+pnpm run test:integration
 ```
 
 **Example test structure**:
@@ -129,7 +139,7 @@ describe('API Integration Tests', () => {
 - **Performance**: < 5s per test, < 2min per suite
 
 ```bash
-npm run test:e2e
+pnpm run test:e2e
 ```
 
 **Example test structure**:
@@ -229,13 +239,13 @@ All test runs automatically track:
 
 ```bash
 # View performance stats
-npm run test:unit -- --verbose
+pnpm run test:unit -- --verbose
 
 # Generate performance report
-npm run test:all:isolated -- --report
+pnpm run test:all:isolated -- --report
 
 # Benchmark specific category
-time npm run test:integration
+time pnpm run test:integration
 ```
 
 ## 🐛 Debugging
@@ -244,13 +254,13 @@ time npm run test:integration
 
 ```bash
 # Enable debug logging
-DEBUG=test:* npm run test:unit
+DEBUG=test:* pnpm run test:unit
 
 # Verbose test runner output
-npm run test:integration -- --verbose
+pnpm run test:integration -- --verbose
 
-# Dry run to see what would happen
-npm run test:cleanup:dry
+# List leftover temp test directories
+ls -la /tmp/bun-graph-db-tests 2>/dev/null || true
 ```
 
 ### Common Issues
@@ -260,8 +270,8 @@ npm run test:cleanup:dry
 # Check for busy test ports
 lsof -i :14000-14100
 
-# Force cleanup
-npm run test:cleanup:force
+# Remove leftover temp test databases
+rm -rf /tmp/bun-graph-db-tests
 ```
 
 #### Database Locks
@@ -269,24 +279,24 @@ npm run test:cleanup:force
 # Clean up leftover files
 rm -f /tmp/bun-graph-db-tests/*.sqlite*
 
-# Force cleanup with process termination
-npm run test:cleanup:force
+# Remove the whole leftover temp directory
+rm -rf /tmp/bun-graph-db-tests
 ```
 
 #### Memory Issues
 ```bash
 # Run with increased memory
-NODE_OPTIONS="--max-old-space-size=4096" npm run test:e2e
+NODE_OPTIONS="--max-old-space-size=4096" pnpm run test:e2e
 
 # Monitor memory usage
-NODE_OPTIONS="--expose-gc" npm run test:unit
+NODE_OPTIONS="--expose-gc" pnpm run test:unit
 ```
 
 ### Debugging Test Failures
 
 1. **Check isolation environment**:
    ```bash
-   npm run test:cleanup:dry  # See current state
+   ls -la /tmp/bun-graph-db-tests 2>/dev/null || true
    ```
 
 2. **Run single test with debug**:
@@ -345,16 +355,14 @@ Our `.github/workflows/test-isolation.yml` provides:
 
 ```bash
 # Simulate unit test matrix
-npm run test:unit:parallel
+pnpm run test:unit:parallel
 
 # Simulate integration test matrix
-npm run test:integration
+pnpm run test:integration
 
 # Simulate full CI pipeline
-npm run test:cleanup && \
-npm run test:unit && \
-npm run test:integration && \
-npm run test:e2e
+rm -rf /tmp/bun-graph-db-tests && \
+pnpm run test
 ```
 
 ## 📝 Writing Tests

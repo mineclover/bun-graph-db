@@ -4,7 +4,11 @@
  */
 
 import { spawn } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import type { GraphQLExecutionResult, GraphQLVariables } from '../../src/core/types/GraphQLTypes.js'
 import { createTestEnvironment, type TestEnvironment } from './test-database-factory'
 
@@ -45,13 +49,22 @@ export async function startServerForSuite(suiteName: string): Promise<TestGraphQ
   const port = await allocatePort()
   const url = `http://localhost:${port}/graphql`
 
-  // Start server with custom database path
-  const serverProcess = spawn(process.execPath, ['--import', 'tsx', 'index.ts'], {
+  // Start the server from an isolated working directory so relative backup
+  // paths (./backups/jsonl, ./backups/database) never land in the repo root.
+  const repoRoot = resolve(import.meta.dirname, '../..')
+  const serverRuntimeDir = mkdtempSync(join(tmpdir(), 'bgdb-graphql-server-'))
+  const tsxLoaderUrl = pathToFileURL(resolve(repoRoot, 'node_modules/tsx/dist/loader.mjs')).href
+  const serverProcess = spawn(process.execPath, ['--import', tsxLoaderUrl, resolve(repoRoot, 'index.ts')], {
+    cwd: serverRuntimeDir,
     env: {
       ...process.env,
       GRAPHQL_PORT: port.toString(),
       DATABASE_PATH: database.databasePath,
       NODE_ENV: 'test',
+      TSX_TSCONFIG_PATH: resolve(repoRoot, 'tsconfig.json'),
+      JSONL_BACKUP_DIR: join(serverRuntimeDir, 'backups', 'jsonl'),
+      JSONL_AUTO_RESTORE: 'false',
+      JSONL_AUTO_BACKUP_ON_SHUTDOWN: 'false',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   })
@@ -82,6 +95,7 @@ export async function startServerForSuite(suiteName: string): Promise<TestGraphQ
     // Kill server process
     serverProcess.kill()
     await exitedPromise
+    rmSync(serverRuntimeDir, { recursive: true, force: true })
 
     throw error
   }
@@ -97,6 +111,7 @@ export async function startServerForSuite(suiteName: string): Promise<TestGraphQ
 
       // Cleanup database
       await database.cleanup()
+      rmSync(serverRuntimeDir, { recursive: true, force: true })
 
       // Remove from registry
       servers.delete(suiteName)

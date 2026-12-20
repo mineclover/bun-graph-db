@@ -1,7 +1,11 @@
 import { describe, expect, test } from "vitest";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 import {
 	auditRepositoryTests,
 	auditTestFiles,
+	buildVitestCommand,
 	matchingTestLanes,
 	serializeTestLaneAudit,
 	TEST_LANES,
@@ -70,5 +74,43 @@ describe("test lane audit", () => {
 				errors: [],
 			}),
 		);
+	});
+
+	test("uses the local vitest entrypoint directly when it exists", () => {
+		const root = mkdtempSync(join(tmpdir(), "bgdb-test-lanes-"));
+		try {
+			mkdirSync(join(root, "node_modules", "vitest"), { recursive: true });
+			writeFileSync(
+				join(root, "node_modules", "vitest", "vitest.mjs"),
+				"// test entrypoint\n",
+			);
+
+			expect(buildVitestCommand(["run", "tests/a.test.ts"], root)).toEqual([
+				process.execPath,
+				resolve(root, "node_modules", "vitest", "vitest.mjs"),
+				"run",
+				"tests/a.test.ts",
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
+	});
+
+	test("falls back to pnpm exec vitest when the local entrypoint is missing", () => {
+		const root = mkdtempSync(join(tmpdir(), "bgdb-test-lanes-"));
+		try {
+			expect(
+				buildVitestCommand(["run", "--fileParallelism=false", "tests/b.test.ts"], root),
+			).toEqual([
+				"pnpm",
+				"exec",
+				"vitest",
+				"run",
+				"--fileParallelism=false",
+				"tests/b.test.ts",
+			]);
+		} finally {
+			rmSync(root, { recursive: true, force: true });
+		}
 	});
 });

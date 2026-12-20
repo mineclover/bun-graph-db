@@ -5,7 +5,8 @@
  */
 
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ILogger } from '@/application/ports/ILogger.js'
 import { setDatabasePath } from '@/config/database.js'
@@ -39,23 +40,26 @@ const mockDb: IDatabaseConnection = {
   }),
 }
 
-const testBackupDir = './backups/database'
-const testDbPath = './data/test-backup.sqlite'
+const originalCwd = process.cwd()
+let tempRoot: string
+let testBackupDir: string
+let testDbPath: string
 
 describe('SQLiteBackupService', () => {
   let backupService: SQLiteBackupService
 
   beforeEach(() => {
-    // Clean up test directories
-    if (existsSync(testBackupDir)) {
-      rmSync(testBackupDir, { recursive: true, force: true })
-    }
+    // Run each test from an isolated working directory so SQLiteBackupService's
+    // relative default backup directory (./backups/database) stays in tmpdir.
+    tempRoot = mkdtempSync(join(tmpdir(), 'bgdb-backup-test-'))
+    process.chdir(tempRoot)
+    testBackupDir = join(tempRoot, 'backups', 'database')
+    testDbPath = join(tempRoot, 'data', 'test-backup.sqlite')
+
     mkdirSync(testBackupDir, { recursive: true })
 
     // Create a test database file
-    if (!existsSync('./data')) {
-      mkdirSync('./data', { recursive: true })
-    }
+    mkdirSync(join(tempRoot, 'data'), { recursive: true })
     writeFileSync(testDbPath, 'test database content')
     // Point the service at the fixture database instead of the default runtime path.
     setDatabasePath(testDbPath)
@@ -65,13 +69,8 @@ describe('SQLiteBackupService', () => {
 
   afterEach(() => {
     setDatabasePath(undefined)
-    // Clean up after tests
-    if (existsSync(testBackupDir)) {
-      rmSync(testBackupDir, { recursive: true, force: true })
-    }
-    if (existsSync(testDbPath)) {
-      rmSync(testDbPath, { force: true })
-    }
+    process.chdir(originalCwd)
+    rmSync(tempRoot, { recursive: true, force: true })
   })
 
   describe('createBackup', () => {
@@ -147,8 +146,8 @@ describe('SQLiteBackupService', () => {
 
     test('should return empty list when no backups exist', async () => {
       // Clean up any existing backups
-      if (existsSync('./backups/database')) {
-        rmSync('./backups/database', { recursive: true, force: true })
+      if (existsSync(testBackupDir)) {
+        rmSync(testBackupDir, { recursive: true, force: true })
       }
 
       const result = await backupService.listBackups()

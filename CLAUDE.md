@@ -65,7 +65,7 @@ pnpm run dev
 pnpm run dev                   # 개발 서버 실행 (포트 4141)
 pnpm run check:static          # check:embedded + check:docs + ci:versions + check:biome + typecheck + check:codegen + build
 pnpm run test:golden           # 핵심 기능 골든 데이터셋 3-런타임 검증
-pnpm run test                  # Vitest 5 전체 4개 레인 테스트 (134개 테스트 파일)
+pnpm run test                  # Vitest 5 전체 4개 레인 테스트 (174개 테스트 파일)
 pnpm run test:lanes:audit      # 테스트 레인 분류 정합성 감사
 pnpm run projection:check      # oa-sdk OpenAPI 3.2 투영 계약 검증
 pnpm run benchmark:hotpaths:ci # 핫패스 성능 회귀 게이트

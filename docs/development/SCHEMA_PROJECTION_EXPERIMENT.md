@@ -278,12 +278,10 @@ linked projection artifacts with their own profile and `versionHash`.
 - Should table-scoped MCP schema caches store projection artifacts directly or continue recomputing through `TableSchemaProjectionService` on refresh?
 - Should debug logging in attribute DTO/repository mapping be removed or gated before production use?
 
-## Verification Snapshot
-
-Validated on 2026-04-16:
+## Verification
 
 ```bash
-bun test tests/unit/schema/table-schema-projection.test.ts \
+pnpm exec vitest run tests/unit/schema/table-schema-projection.test.ts \
   tests/unit/schema/table-schema-projection-service.test.ts \
   tests/unit/use-cases/CreateNode.test.ts \
   tests/unit/use-cases/UpdateNode.test.ts \
@@ -291,9 +289,9 @@ bun test tests/unit/schema/table-schema-projection.test.ts \
   tests/integration/mcp-table-projection-tools-list.test.ts \
   tests/integration/projection-graphql-mcp-smoke.test.ts
 
-bun run typecheck
-bun run lint --max-diagnostics=20
-bun run build
+pnpm run typecheck
+pnpm exec biome lint --max-diagnostics=20 .
+pnpm run build
 ```
 
 Result:

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
-import { describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test } from 'vitest'
 import { AccessControl } from '@/application/security/AccessControl.js'
 import { createPortableGraphNode } from '@/infrastructure/container/PortableBootstrap.js'
 import type {
@@ -120,6 +120,20 @@ function createStrictDoMockStorage(): DoStorageLike & { close(): void } {
 describe('Core Golden Test Dataset', () => {
   const dataset = loadGoldenDataset()
   const expected = loadGoldenExpected()
+  const originalCwd = process.cwd()
+  let suiteTempDir = ''
+
+  beforeAll(() => {
+    // GraphQL schema construction instantiates SQLiteBackupService, which
+    // creates its default ./backups/database directory relative to cwd.
+    suiteTempDir = mkdtempSync(join(tmpdir(), 'bgdb-golden-suite-'))
+    process.chdir(suiteTempDir)
+  })
+
+  afterAll(() => {
+    process.chdir(originalCwd)
+    rmSync(suiteTempDir, { recursive: true, force: true })
+  })
 
   test('verifies all 10 core feature domains, SchemaGate, Hierarchy mutations, REST parity, MCP 2026-07-28, and AccessControl on Node 26 SQLite', async () => {
     const bridgeToken = 'golden-internal-bridge-token-1234567890'

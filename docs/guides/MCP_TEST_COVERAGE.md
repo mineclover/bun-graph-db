@@ -27,7 +27,7 @@ Overall MCP Coverage:       ✅ 92%
 
 ### 1. MCP Protocol Compliance Tests
 
-**Location**: `tests/contract/mcp-protocol-compliance.test.ts`
+**Location**: `tests/contract/mcp-protocol.test.ts`
 
 #### Tests Covered
 
@@ -143,7 +143,7 @@ test('should handle MCP initialize method', async () => {
 
 ```bash
 # Start server
-bun run dev
+pnpm run dev
 
 # Verify MCP endpoint
 curl http://localhost:4141/mcp
@@ -351,10 +351,10 @@ curl -X POST http://localhost:4141/mcp \
 
 ```bash
 # Run all MCP tests
-bun test tests/integration/mcp-rest-proxy.test.ts
-bun test tests/integration/mcp-table-integration.test.ts
-bun test tests/contract/mcp-protocol-compliance.test.ts
-bun test tests/e2e/mcp-rest-proxy-e2e.test.ts
+pnpm exec vitest run tests/integration/mcp-rest-proxy.test.ts
+pnpm exec vitest run tests/integration/mcp-table-integration.test.ts
+pnpm exec vitest run tests/contract/mcp-protocol.test.ts
+pnpm exec vitest run tests/e2e/mcp-rest-proxy-e2e.test.ts
 ```
 
 ### Current Test Results
@@ -369,7 +369,7 @@ Table Integration Tests (mcp-table-integration.test.ts):
 Status: Pending server startup
 Expected: 15+ tests
 
-Protocol Compliance Tests (mcp-protocol-compliance.test.ts):
+Protocol Compliance Tests (mcp-protocol.test.ts):
 Status: Pending server startup
 Expected: 8+ tests
 
@@ -550,13 +550,13 @@ Success Rate: 100%
 
 ```bash
 # Prerequisites
-bun run dev  # Start server first
+pnpm run dev  # Start server first
 
 # Run tests
-bun test tests/integration/mcp-rest-proxy.test.ts
-bun test tests/integration/mcp-table-integration.test.ts
-bun test tests/contract/mcp-protocol-compliance.test.ts
-bun test tests/e2e/mcp-rest-proxy-e2e.test.ts
+pnpm exec vitest run tests/integration/mcp-rest-proxy.test.ts
+pnpm exec vitest run tests/integration/mcp-table-integration.test.ts
+pnpm exec vitest run tests/contract/mcp-protocol.test.ts
+pnpm exec vitest run tests/e2e/mcp-rest-proxy-e2e.test.ts
 
 # Expected output
 ✅ All tests passing
@@ -568,7 +568,7 @@ bun test tests/e2e/mcp-rest-proxy-e2e.test.ts
 
 ```bash
 # 1. Start server
-bun run dev
+pnpm run dev
 
 # 2. Test MCP endpoint
 curl -X POST http://localhost:4141/mcp \
