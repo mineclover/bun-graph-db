@@ -193,8 +193,8 @@ export function mergeWithEnvironment(options: CliOptions): CliOptions {
  */
 export function validateOptions(options: CliOptions): void {
   if (options.port !== undefined) {
-    if (options.port < 1 || options.port > 65535) {
-      throw new Error(`Port must be between 1 and 65535, got: ${options.port}`)
+    if (options.port < 0 || options.port > 65535) {
+      throw new Error(`Port must be between 0 and 65535, got: ${options.port}`)
     }
   }
 

@@ -143,13 +143,20 @@ async function markDirtyIfMcpSucceeded(
 	return response;
 }
 
+export interface StandaloneServerHandle {
+	readonly port: number;
+	readonly hostname: string;
+	readonly url: string;
+	stop(): Promise<void>;
+}
+
 /**
  * @doc [[McpAndApiSpec#REQ-HTTP-001]]
  * @responsibility Node 26 기반 통합 GraphQL, REST, MCP 및 Web Studio HTTP 서버 기동
  */
 export async function startStandaloneServer(
 	argv: string[] = process.argv.slice(2),
-): Promise<void> {
+): Promise<StandaloneServerHandle> {
 	const { options, unknown } = parseCliArgs(argv);
 	const finalOptions = mergeWithEnvironment(options);
 
@@ -877,74 +884,116 @@ export async function startStandaloneServer(
 		port: graphqlConfig.port,
 		hostname: finalOptions.host || "0.0.0.0",
 	});
+	const actualPort = server.port;
+	const hostname = finalOptions.host || "0.0.0.0";
+	const displayHost = hostname === "0.0.0.0" ? "localhost" : hostname;
+	const serverUrl = `http://${displayHost}:${actualPort}`;
 
 	logger.info(
-		`🚀 Bun Graph DB Server ready at http://localhost:${graphqlConfig.port}${yoga.graphqlEndpoint}`,
+		`🚀 Bun Graph DB Server ready at http://localhost:${actualPort}${yoga.graphqlEndpoint}`,
 	);
 	logger.info(
-		`📊 GraphiQL available at http://localhost:${graphqlConfig.port}${yoga.graphqlEndpoint}`,
+		`📊 GraphiQL available at http://localhost:${actualPort}${yoga.graphqlEndpoint}`,
 	);
 	logger.info(
-		`🧭 Web Studio available at http://localhost:${graphqlConfig.port}/studio`,
+		`🧭 Web Studio available at http://localhost:${actualPort}/studio`,
 	);
 	logger.info(
-		`🔌 MCP Protocol available at http://localhost:${graphqlConfig.port}/mcp`,
+		`🔌 MCP Protocol available at http://localhost:${actualPort}/mcp`,
 	);
 	logger.info(`📋 Schema endpoints available:`);
-	logger.info(`   • SDL: http://localhost:${graphqlConfig.port}/schema`);
-	logger.info(`   • JSON: http://localhost:${graphqlConfig.port}/schema.json`);
+	logger.info(`   • SDL: http://localhost:${actualPort}/schema`);
+	logger.info(`   • JSON: http://localhost:${actualPort}/schema.json`);
 	logger.info(
-		`   • Introspection: http://localhost:${graphqlConfig.port}/introspection.json`,
+		`   • Introspection: http://localhost:${actualPort}/introspection.json`,
 	);
 	logger.info(
-		`   • TypeScript: http://localhost:${graphqlConfig.port}/schema/typescript`,
+		`   • TypeScript: http://localhost:${actualPort}/schema/typescript`,
 	);
+
+	const cleanup = async (): Promise<void> => {
+		const backupResult = await autoPersistence.shutdown();
+		if (backupResult.backed) {
+			logger.info(`✅ Auto-backup completed: ${backupResult.backupPath}`);
+		} else if (backupResult.error) {
+			logger.warn(`⚠️ Auto-backup failed: ${backupResult.error}`);
+		}
+
+		await server.stop();
+		const mcpShutdown = await Promise.allSettled([
+			mcpServer.close(),
+			tableMcpMiddleware.close(),
+		]);
+		const mcpShutdownFailures = mcpShutdown.filter(
+			(result) => result.status === "rejected",
+		);
+		if (mcpShutdownFailures.length > 0) {
+			throw new Error(
+				`Failed to stop ${mcpShutdownFailures.length} MCP server lifecycle(s).`,
+			);
+		}
+
+		await disposeContainer();
+	};
+
+	const onSigint = () => {
+		void shutdown();
+	};
+	const onSigterm = () => {
+		void shutdown();
+	};
+	const onUncaughtException = (error: unknown) => {
+		logger.error("💥 Uncaught Exception", { error });
+		process.exit(1);
+	};
+	const onUnhandledRejection = (reason: unknown) => {
+		logger.error("💥 Unhandled Rejection", { reason });
+		process.exit(1);
+	};
+	const removeProcessListeners = (): void => {
+		process.off("SIGINT", onSigint);
+		process.off("SIGTERM", onSigterm);
+		process.off("uncaughtException", onUncaughtException);
+		process.off("unhandledRejection", onUnhandledRejection);
+	};
+
+	let stopPromise: Promise<void> | undefined;
+	const stop = (): Promise<void> => {
+		if (!stopPromise) {
+			stopPromise = (async () => {
+				removeProcessListeners();
+				try {
+					await cleanup();
+				} catch (error) {
+					logger.error("❌ Error during shutdown", toErrorMeta(error));
+					throw error;
+				}
+			})();
+		}
+		return stopPromise;
+	};
 
 	const shutdown = async () => {
 		logger.info("🛑 Server shutting down...");
-
 		try {
-			const backupResult = await autoPersistence.shutdown();
-			if (backupResult.backed) {
-				logger.info(`✅ Auto-backup completed: ${backupResult.backupPath}`);
-			} else if (backupResult.error) {
-				logger.warn(`⚠️ Auto-backup failed: ${backupResult.error}`);
-			}
-
-			await server.stop();
-			const mcpShutdown = await Promise.allSettled([
-				mcpServer.close(),
-				tableMcpMiddleware.close(),
-			]);
-			const mcpShutdownFailures = mcpShutdown.filter(
-				(result) => result.status === "rejected",
-			);
-			if (mcpShutdownFailures.length > 0) {
-				throw new Error(
-					`Failed to stop ${mcpShutdownFailures.length} MCP server lifecycle(s).`,
-				);
-			}
-
-			await disposeContainer();
+			await stop();
 			logger.info("✅ Graceful shutdown completed");
-		} catch (error) {
-			logger.error("❌ Error during shutdown", toErrorMeta(error));
+		} catch {
 			process.exit(1);
 		}
 
 		process.exit(0);
 	};
 
-	process.on("SIGINT", shutdown);
-	process.on("SIGTERM", shutdown);
+	process.on("SIGINT", onSigint);
+	process.on("SIGTERM", onSigterm);
+	process.on("uncaughtException", onUncaughtException);
+	process.on("unhandledRejection", onUnhandledRejection);
 
-	process.on("uncaughtException", (error) => {
-		logger.error("💥 Uncaught Exception", { error });
-		process.exit(1);
-	});
-
-	process.on("unhandledRejection", (reason) => {
-		logger.error("💥 Unhandled Rejection", { reason });
-		process.exit(1);
-	});
+	return {
+		port: actualPort,
+		hostname,
+		url: serverUrl,
+		stop,
+	};
 }

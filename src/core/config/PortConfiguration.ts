@@ -62,6 +62,7 @@ export function generatePortConfig(
  * Validate port is within allowed range for environment
  */
 function validatePort(port: number, environment: keyof typeof PORT_RANGES): number {
+  if (port === 0) return 0
   const range = PORT_RANGES[environment]
 
   if (port < range.min || port > range.max) {
@@ -99,7 +100,9 @@ export function getPortConfiguration(cliPort?: string | number, envPort?: string
 
   // Priority: CLI > GRAPHQL_PORT/envPort > PORT > Default
   const basePort = parsePort(
-    cliPort || envPort || process.env.GRAPHQL_PORT || process.env.PORT,
+    cliPort !== undefined && cliPort !== ''
+      ? cliPort
+      : envPort || process.env.GRAPHQL_PORT || process.env.PORT,
     DEFAULT_PORTS[environment],
   )
 
