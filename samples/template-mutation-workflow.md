@@ -1,5 +1,7 @@
 # 템플릿 기반 데이터 뮤테이션 워크플로우
 
+> **참고 (개념 예시)**: 아래 JSON 구조와 `npm run template:*`·`npm run dataset:*` 명령은 초기 워크플로우 개념 예시이며 현재 `package.json` 스크립트와 1:1로 대응하지 않습니다. 실제 서버 실행은 `pnpm run dev`(기본 포트 `4141`), 테스트 실행은 `pnpm exec vitest run <test-file>`을 사용하세요.
+
 ## 🎯 전체 프로세스 개요
 
 **목표**: JSON으로 정의한 템플릿을 사용해서 대용량 데이터를 체계적으로 생성/수정하는 시스템
@@ -35,7 +37,7 @@ JSON 파일로 재사용 가능한 뮤테이션 템플릿 정의:
 
 ```bash
 # 1. 서버 시작
-bun run dev
+pnpm run dev
 
 # 2. 템플릿을 서버 데이터베이스에 저장
 npm run template:import
@@ -82,7 +84,7 @@ mutation ExecuteTemplate($input: ExecuteTemplateInput!) {
 #### 방법 2: 프로그래밍 방식 (테스트에서 활용)
 ```typescript
 // 테스트 코드에서
-const executeResponse = await fetch('http://localhost:4000/graphql', {
+const executeResponse = await fetch('http://localhost:4141/graphql', {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({
@@ -135,8 +137,8 @@ npm run template:import
 # 3. 제품 데이터셋 준비 (1만개 제품)
 npm run dataset:generate
 
-# 4. 템플릿으로 제품 일괄 등록
-bun test test/template-based-node-mutations.test.ts
+# 4. 템플릿으로 제품 일괄 등록 (예시: Vitest 테스트 실행)
+pnpm exec vitest run tests/unified-template-execution/subscription-template.test.ts
 ```
 
 ### **시나리오 2: 사용자 관계 네트워크 구축**
@@ -218,7 +220,7 @@ npm run dataset:list          # 사용 가능한 데이터셋
 
 # 전체 워크플로우
 npm run template:import       # 템플릿 → 서버 import
-bun test test/template-based-node-mutations.test.ts  # 템플릿 실행 테스트
+pnpm exec vitest run tests/unified-template-execution/subscription-template.test.ts  # 템플릿 실행 테스트 예시
 ```
 
 이 프로세스를 통해 **JSON 템플릿 정의 → 서버 Import → 대용량 데이터 뮤테이션**의 완전 자동화된 워크플로우가 구현됩니다! 🚀

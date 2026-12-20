@@ -185,42 +185,25 @@ describe('End-to-End Tests', () => {
 ### 로컬 개발
 
 ```bash
-# 단위 테스트 (빠른 피드백)
-bun test tests/unit/
+# 전체 4개 레인 (parallel-safe / serial-only / e2e / stress)
+pnpm run test
 
-# 통합 테스트 (API 검증)
-bun test tests/integration/
+# 레인 분류 정합성 감사
+pnpm run test:lanes:audit
 
-# 전체 테스트
-bun test
+# 레인별 실행
+pnpm run test:parallel-safe
+pnpm run test:serial-only
+pnpm run test:e2e
+pnpm run test:stress
 
-# 특정 스위트
-bun test tests/integration/doc-system-isolated.test.ts
+# 특정 스위트 직접 실행
+pnpm exec vitest run tests/integration/doc-system-isolated.test.ts
 ```
 
 ### CI/CD 파이프라인
 
-```yaml
-# .github/workflows/test.yml
-jobs:
-  unit-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - run: bun test tests/unit/ --parallel
-
-  integration-tests:
-    runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        suite: [doc-system, system-queries, template-indexing]
-    steps:
-      - run: bun test tests/integration/${{ matrix.suite }}-isolated.test.ts
-
-  e2e-tests:
-    runs-on: ubuntu-latest
-    steps:
-      - run: bun test tests/e2e/ --sequential
-```
+실제 워크플로우 정본은 [`.github/workflows/test-isolation.yml`](../../.github/workflows/test-isolation.yml)이며 `Node 26 LTS` + `pnpm` + `Vitest 5` 레인(`check:static`, `test:lanes:audit`, `test:parallel-safe`, `test:serial-only`, `projection:check`, `test:e2e`, `test:stress`)으로 실행됩니다.
 
 ## 📊 성능 목표
 
@@ -244,7 +227,7 @@ jobs:
 
 ```typescript
 // 환경변수로 디버그 레벨 조정
-// DEBUG=test:* bun test
+// DEBUG=test:* pnpm exec vitest run <test-file>
 
 import { TestLogger } from '../fixtures/test-logger'
 
@@ -262,25 +245,23 @@ logger.error('Test failed', { error, context })
 lsof -i :5500-5999
 
 # 프로세스 정리
-pkill -f "bun run index.ts"
+pkill -f "node --import tsx index.ts"
 ```
 
 #### 2. 데이터베이스 락
 ```bash
-# WAL 파일 정리
-rm -f /tmp/bun-graph-db-tests/*.sqlite-*
-
-# 강제 정리 스크립트 실행
-bun run scripts/cleanup-test-dbs.ts
+# 레거시 임시 DB/WAL 파일 정리
+rm -f /tmp/bun-graph-db-tests/*.sqlite*
+rm -rf /tmp/bun-graph-db-tests
 ```
 
 #### 3. 메모리 누수
 ```bash
 # 메모리 사용량 모니터링
-NODE_OPTIONS="--max-old-space-size=4096" bun test
+NODE_OPTIONS="--max-old-space-size=4096" pnpm run test
 
 # 가비지 컬렉션 강제 실행
-NODE_OPTIONS="--expose-gc" bun test
+NODE_OPTIONS="--expose-gc" pnpm exec vitest run <test-file>
 ```
 
 ## 📋 마이그레이션 가이드
@@ -345,7 +326,7 @@ NODE_OPTIONS="--expose-gc" bun test
 
 3. **성능 벤치마크** (월간)
    ```bash
-   bun run scripts/test-performance-benchmark.ts
+   pnpm run benchmark:hotpaths:ci
    ```
 
 ### 업그레이드 전략
@@ -358,13 +339,14 @@ NODE_OPTIONS="--expose-gc" bun test
    - 서버 시작 시 스키마 검증 추가
    - 호환성 테스트 작성
 
-3. **Bun 버전 업그레이드**
-   - 테스트 격리 동작 검증
-   - 성능 벤치마크 재실행
+3. **Node.js 26 / Vitest 5 업그레이드**
+   - 테스트 격리 동작 검증 (`pnpm run test:lanes:audit && pnpm run test`)
+   - 성능 벤치마크 재실행 (`pnpm run benchmark:hotpaths:ci`)
 
 ## 📚 참고 자료
 
-- [Bun Test Documentation](https://bun.sh/docs/cli/test)
+- [테스트 가이드](../development/TESTING.md)
+- [Vitest Documentation](https://vitest.dev/guide/)
 - [SQLite WAL Mode](https://www.sqlite.org/wal.html)
 - [GraphQL Testing Best Practices](https://graphql.org/learn/testing/)
 - [Test Isolation Patterns](https://martinfowler.com/articles/practical-test-pyramid.html)
