@@ -115,6 +115,7 @@
 		"benchmark:hub:scan": "node --import tsx scripts/benchmark-hub-scan.ts",
 		"benchmark:hub:watch": "node --import tsx scripts/benchmark-hub-watch.ts",
 		"benchmark:hub:board": "node --import tsx scripts/benchmark-hub-board.ts",
+		"qa:hub:browser": "node --import tsx scripts/qa-hub-browser.ts",
 		"benchmark:vector-storage": "node --import tsx scripts/benchmark-vector-storage.ts",
 		"typecheck:benchmark": "tsc --project scripts/tsconfig.benchmark.json --noEmit",
 		"generate:embedded": "node --import tsx scripts/generate-embedded-assets.ts",
