@@ -67,7 +67,7 @@ pnpm run demo:all   # 6개 역할 데모 일괄 검증
 2026-12-09 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
 
 - `pnpm run check:static` (`check:embedded` + `check:docs` + `ci:versions` + `check:biome` + `typecheck` + `typecheck:contract` + `typecheck:benchmark` + `check:codegen` + `build` + `.d.ts` 생성) 통과
-- `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js` 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개, 전체 exports/bin/`.d.ts` 계약) 통과
+- `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js`·`dist/feedback/index.js` 도달 번들 그래프 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개와 `@oa-sdk/openapi-projection-contract` 번들 포함, `dist/index.js` 투영 계약 번들, 전체 exports/bin/`.d.ts` 계약) 통과
 - `pnpm run check:mcp-spec` (`@modelcontextprotocol/server` 공식 스키마 기반 LTS `2025-11-25` & Modern `2026-07-28`, `memory-stats`, `/sub/:tableId/mcp` 적합성 검증) 통과
 - `pnpm run test:golden` (핵심 10대 기능군 골든 데이터셋 3-런타임 교차 검증) 통과 ([GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md))
 - `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 154개 테스트 파일 감사) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과

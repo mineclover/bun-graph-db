@@ -129,7 +129,7 @@ CREATE TABLE hub_spaces (
 
 DB 속성 식별자는 `snake_case`(`content_hash`, `last_writer`, `last_write_at`, `kind`, `mtime`, `size`)로 저장하고, REST/MCP JSON 필드는 `camelCase`(`contentHash`, `lastWriter`, `lastWriteAt`)로 노출한다. `ensureSchema()`는 기존 camelCase 속성 식별자를 멱등하게 마이그레이션한다.
 
-조상·자손 조회는 자주 일어나므로 경로 문자열 접두사로도 바로 찾을 수 있게 인덱스를 둔다 (`nodes(table_id, content)`는 이미 유일 인덱스). 자손 = `content = P OR (content COLLATE BINARY >= P || '/' AND content COLLATE BINARY < P || '0')` (대소문자 구분, 와일드카드 불필요, 인덱스 범위 스캔).
+조상·자손 조회는 자주 일어나므로 경로 문자열 접두사로도 바로 찾을 수 있게 인덱스를 둔다 (`nodes(table_id, content)`는 이미 유일 인덱스). `querySubtreeRows`는 대상 경로 정확 조회(`content = ?`)와 자손 범위 조회(`content COLLATE BINARY >= P || '/' AND content COLLATE BINARY < P || '0'`)를 분리해 실행한다(`UNION ALL` 또는 개별 조회). 그래서 `OR`로 인해 `(table_id=?)` 표 전체 스캔으로 떨어지지 않고, `EXPLAIN QUERY PLAN`이 `(table_id=? AND content>? AND content<?)` 형태의 인덱스 범위 조건을 사용한다.
 
 ### 5.3 경로 범위 점유
 
@@ -199,14 +199,14 @@ stateDiagram-v2
 
 | 메서드 · 경로 | 용도 | 요청 | 응답 요지 |
 |---|---|---|---|
-| `POST /api/hub/spaces` | 공간 등록 | `{identifier, rootPath, mode?, ignoreGlobs?}` | 공간 + 초기 스캔 작업 id |
+| `POST /api/hub/spaces` | 공간 등록 | `{identifier, rootPath, mode?, ignoreGlobs?, requireLease?, autoWatch?}` | 공간 + 초기 스캔 작업 id |
 | `GET /api/hub/spaces` | 공간 목록 | | |
 | `GET /api/hub/tree?space=&path=&depth=` | 하위 트리 (보기·에이전트 공용) | | 노드 + 추가(additive) `occupancy` 롤업 |
 | `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?, properties?, anchors?, scope?}` | 계획 + 이미 겹치는 점유 목록 |
 | `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?, properties?, anchors?, anchorSnapshots?, anchorSnapshotsByPath?, planId?}` | 점유 목록 또는 `409` + 충돌 상대 |
 | `POST /api/hub/heartbeat` | 연장 | `{agentId, claimIds[]}` | |
 | `POST /api/hub/complete` | 완료 + 인계 | `{agentId, claimIds[], handoffSummary, changedPaths?}` | |
-| `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, reason?}` | |
+| `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, space?, reason?}` | |
 | `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?, properties?, anchors?}` | `{decision: "allow"\|"warn"\|"deny", report, reason?}` |
 | `POST /api/hub/report-write` | 쓰기 후 보고 (훅용) | `{absPath \| path, agentId, contentHash?}` | 쓰기 이벤트 발행 |
 | `GET /api/hub/context?space=&path=` | 인계 문맥 | | 최근 인계·현재 점유 |
@@ -217,10 +217,14 @@ stateDiagram-v2
 - `GET /api/hub/tree`와 MCP `hub_tree`는 노드 트리에 더해 `occupancy` 롤업을 additive 필드로 싣는다: 살아 있는 `claims`, `plans`, `locks`, `claimCount`/`planCount`/`lockCount`와 경로별 `direct*`/`subtree*` 카운트.
 - `POST /api/hub/plan`·`claim`·`check`와 MCP `hub_plan`·`hub_claim`·`hub_check`는 `properties` 대신 또는 함께 `anchors`를 받아 앵커 겹침 규칙을 적용한다. `claim`은 `anchorSnapshots`(단일/평면) 또는 다중 경로별 `anchorSnapshotsByPath`를 받으며, 스냅숏을 생략하면 REST·MCP 모두 `SpaceMirror.extractAnchors`로 현재 파일 앵커 해시를 캡처한다.
 - `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`(REST·MCP 공통)는 미러의 `resolveValidatedTreePath`/`resolveSpaceForValidatedPath`로 공간 루트와 경로의 실재 경로·심볼릭 링크 포함 여부를 검증하고, 탈출·심볼릭 링크 루트는 `PATH_OUTSIDE_SPACE`로 거부한다.
+- 허브 라우트와 MCP 경로 검증은 미러 포트를 필수로 요구한다. REST 처리기는 미러 없이 구성할 수 없고, MCP `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`·`hub_context`는 `McpHubServices.mirror`가 없으면 fail-closed로 `PATH_VALIDATION_UNAVAILABLE`을 반환한다.
+- `properties`·`anchors`를 생략하면 기본 `["*"]`로 간주하지만, 명시적으로 빈 배열(`[]`)을 보내거나 공백만 있는 항목을 포함하면 `400 VALIDATION_ERROR`로 거부한다.
 
 ### 7.2 MCP 도구
 
 MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도구가 함께 등록되어 있다. 허브 도구 입력 스키마는 위 REST 요청과 같은 경로·점유 의미를 따르고, 쓰기 주체는 MCP 세션의 인증 주체 또는 `agentId` 인자다. `hub_plan`·`hub_check`는 `anchors`를, `hub_claim`은 `anchors`·`anchorSnapshots`·`anchorSnapshotsByPath`를 입력 스키마에 포함한다.
+
+경로를 검증하는 `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`·`hub_context`는 `McpHubServices.mirror`가 없으면 `PATH_VALIDATION_UNAVAILABLE`로 실패한다. `properties`와 `anchors` 입력 스키마는 `minItems: 1`과 항목별 `minLength: 1`을 요구한다.
 
 | 도구 | 동작 |
 |---|---|
@@ -242,13 +246,13 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 
 - 쓰기 주체 id는 훅 입력의 `session_id`를 쓰고, 표시 이름은 환경 변수(`AGENT_HUB_NAME`)로 덮어쓸 수 있게 한다.
 - 허브에 연결할 수 없거나 응답이 유효하지 않으면 기본은 **허용**하고 경고만 남긴다 (fail-open). `AGENT_HUB_FAIL_CLOSED=true` 환경 변수로 fail-closed를 켜면 `PreToolUse`가 `permissionDecision: "deny"`로 차단한다.
-- `PreToolUse`는 HTTP 200 JSON의 `decision`이 `"allow"` \| `"warn"` \| `"deny"`가 아니면 응답을 무효로 보고 `hookFailure.reason: "invalid_response"`로 처리한다.
+- `PreToolUse`는 HTTP 200 응답 본문이 JSON 객체가 아니거나(배열·원시값·파싱 실패) 하면 `hookFailure.reason: "invalid_json"`으로, JSON 객체이지만 `decision`이 없거나 `"allow"` \| `"warn"` \| `"deny"`가 아니면 `"invalid_response"`로 보고한다.
 - `AGENT_HUB_FAIL_CLOSED`, `AGENT_HUB_INJECT_CONTEXT`, 선택적 `AGENT_HUB_SPACE`는 모두 환경 변수이며 `hub_spaces` 컬럼이 아니다.
 - 훅 입·출력 JSON 형식과 차단 방식은 현재 Claude Code 훅 문서를 따른다.
 
 ### 7.4 Git 훅
 
-`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
+`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. `git diff --cached --name-status --find-copies-harder -z`로 이름 변경(R)·복사(C) 항목을 파싱해 이전 경로(삭제)는 `op: "delete"`, 나머지 대상 경로는 `op: "write"`로 검사한다. `check`가 HTTP 400/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증/권한 거부 등)으로 응답하면 `DENY` 메시지를 출력하고 종료 코드 1로 커밋을 막으며, 네트워크 오류·시간 초과·5xx·읽을 수 없는 200 응답은 경고 후 fail-open으로 통과시킨다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
 
 ### 7.5 이벤트
 
@@ -256,9 +260,10 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 
 | 이벤트 | 발생 | 주요 필드 |
 |---|---|---|
-| `path` | 미러가 생성·삭제·이동을 감지 | `op: created\|deleted\|moved`, `path`, `fromPath?`, `kind` |
+| `path` | 미러가 생성·삭제·이동을 감지 | `op: created\|deleted\|moved`, `path`, `fromPath?`, `kind`, `nodeId?` |
 | `write` (확장) | 훅·허브 쓰기 보고, 미러 변경 감지 | `source: hook\|hub\|watcher`, `path`; 감지만 된 쓰기는 `actorId: null` |
 | `untracked` | 미러가 감지한 변경에 대응하는 보고가 일정 시간(기본 5초) 안에 없음 | `path`, 그 경로의 현재 점유자 |
+| `resync` (확장) | CRDT 병합 등으로 클라이언트가 스냅숏을 다시 읽어야 함 | `reason`, `tableIds?`(병합으로 바뀐 표만 지정, 생략 시 모든 구독자) |
 
 ## 8. 단계별 구현 계획
 
