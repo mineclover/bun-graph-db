@@ -343,7 +343,9 @@ export class OccupancyBoardState {
 				const flash: BoardFlash = {
 					outcome: event.outcome,
 					actorId: event.actorId,
-					holders: event.holders.map((holder) => holder.holderId),
+					holders: [
+						...new Set(event.holders.map((holder) => holder.holderId)),
+					],
 					startedMs: nowMs,
 				};
 				const cells = event.properties.includes(WHOLE_ROW)

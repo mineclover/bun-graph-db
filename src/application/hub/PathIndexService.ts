@@ -240,9 +240,9 @@ interface SpaceAttributeIds {
 	kind: number;
 	size: number;
 	mtime: number;
-	contentHash: number;
-	lastWriter: number;
-	lastWriteAt: number;
+	content_hash: number;
+	last_writer: number;
+	last_write_at: number;
 }
 
 interface NodeInfo {
@@ -269,19 +269,32 @@ const ATTRIBUTE_DEFINITIONS: readonly {
 	{ identifier: "kind", typeIdentifier: "string" },
 	{ identifier: "size", typeIdentifier: "integer" },
 	{ identifier: "mtime", typeIdentifier: "integer" },
-	{ identifier: "contentHash", typeIdentifier: "string" },
-	{ identifier: "lastWriter", typeIdentifier: "string" },
-	{ identifier: "lastWriteAt", typeIdentifier: "string" },
+	{ identifier: "content_hash", typeIdentifier: "string" },
+	{ identifier: "last_writer", typeIdentifier: "string" },
+	{ identifier: "last_write_at", typeIdentifier: "string" },
 ];
 
 const ATTRIBUTE_IDENTIFIERS = [
 	"kind",
 	"size",
 	"mtime",
-	"contentHash",
-	"lastWriter",
-	"lastWriteAt",
+	"content_hash",
+	"last_writer",
+	"last_write_at",
 ] as const;
+
+/**
+ * Legacy hub attribute identifiers created before identifiers were migrated to
+ * snake_case for `Attribute.validateIdentifier()` compatibility.
+ */
+const LEGACY_ATTRIBUTE_IDENTIFIER_MIGRATIONS: readonly (readonly [
+	legacy: string,
+	canonical: string,
+])[] = [
+	["contentHash", "content_hash"],
+	["lastWriter", "last_writer"],
+	["lastWriteAt", "last_write_at"],
+];
 
 const HUB_SPACE_DDL = `CREATE TABLE IF NOT EXISTS hub_spaces (
   table_id     INTEGER PRIMARY KEY REFERENCES tables(id) ON DELETE CASCADE,
@@ -398,12 +411,47 @@ export class PathIndexService {
 					`ALTER TABLE hub_spaces ADD COLUMN require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1))`,
 				);
 			}
+			this.migrateLegacyAttributeIdentifiers();
 			this.db.run(
 				`INSERT OR IGNORE INTO relation_types (identifier, description, category)
 				 VALUES ('parentOf', 'Parent-child relationship', 'hierarchy')`,
 			);
 		})();
 		this.schemaReady = true;
+	}
+
+	/**
+	 * Idempotently renames pre-M6 camelCase hub attributes to snake_case for
+	 * every registered hub space, but only when the canonical attribute does
+	 * not already exist in that table.
+	 */
+	private migrateLegacyAttributeIdentifiers(): void {
+		const spaces = this.db
+			.query<{ table_id: number | bigint | string }, []>(
+				`SELECT table_id FROM hub_spaces`,
+			)
+			.all();
+		if (spaces.length === 0) return;
+		const selectAttribute = this.db.query<
+			{ id: number | bigint | string },
+			[string, string]
+		>(
+			`SELECT id FROM attributes
+			 WHERE table_id = ? AND identifier = ?
+			 LIMIT 1`,
+		);
+		const renameAttribute = this.db.query<unknown, [string, string, string]>(
+			`UPDATE attributes SET identifier = ?
+			 WHERE table_id = ? AND identifier = ?`,
+		);
+		for (const space of spaces) {
+			const tableId = String(space.table_id);
+			for (const [legacy, canonical] of LEGACY_ATTRIBUTE_IDENTIFIER_MIGRATIONS) {
+				if (selectAttribute.get(tableId, canonical)) continue;
+				if (!selectAttribute.get(tableId, legacy)) continue;
+				renameAttribute.run(canonical, tableId, legacy);
+			}
+		}
 	}
 
 	private rowToSpace(row: SpaceRow): HubSpaceRecord {
@@ -693,7 +741,7 @@ export class PathIndexService {
 			const kindId = attributeIds.get("kind");
 			const sizeId = attributeIds.get("size");
 			const mtimeId = attributeIds.get("mtime");
-			const hashId = attributeIds.get("contentHash");
+			const hashId = attributeIds.get("content_hash");
 			if (
 				kindId === undefined ||
 				sizeId === undefined ||
@@ -827,9 +875,9 @@ export class PathIndexService {
 			kind: get("kind"),
 			size: get("size"),
 			mtime: get("mtime"),
-			contentHash: get("contentHash"),
-			lastWriter: get("lastWriter"),
-			lastWriteAt: get("lastWriteAt"),
+			content_hash: get("content_hash"),
+			last_writer: get("last_writer"),
+			last_write_at: get("last_write_at"),
 		};
 	}
 
@@ -854,15 +902,27 @@ export class PathIndexService {
 			for (const row of rows) {
 				const nodeId = toNumericId(row.node_id);
 				const attrs = result.get(nodeId) ?? {};
-				if (
-					row.identifier === "kind" ||
-					row.identifier === "size" ||
-					row.identifier === "mtime" ||
-					row.identifier === "contentHash" ||
-					row.identifier === "lastWriter" ||
-					row.identifier === "lastWriteAt"
-				) {
-					attrs[row.identifier] = row.value;
+				switch (row.identifier) {
+					case "kind":
+						attrs.kind = row.value;
+						break;
+					case "size":
+						attrs.size = row.value;
+						break;
+					case "mtime":
+						attrs.mtime = row.value;
+						break;
+					case "content_hash":
+						attrs.contentHash = row.value;
+						break;
+					case "last_writer":
+						attrs.lastWriter = row.value;
+						break;
+					case "last_write_at":
+						attrs.lastWriteAt = row.value;
+						break;
+					default:
+						break;
 				}
 				result.set(nodeId, attrs);
 			}
@@ -1049,7 +1109,7 @@ export class PathIndexService {
 						attributeIds.mtime,
 						"0",
 						nodeId,
-						attributeIds.contentHash,
+						attributeIds.content_hash,
 						"",
 					],
 				);
@@ -1381,13 +1441,27 @@ export class PathIndexService {
 					const attrRows = selectAttrsStmt.all(id);
 					const attrs: NodeAttrs = {};
 					for (const attr of attrRows) {
-						if (
-							attr.identifier === "kind" ||
-							attr.identifier === "size" ||
-							attr.identifier === "mtime" ||
-							attr.identifier === "contentHash"
-						) {
-							attrs[attr.identifier] = attr.value;
+						switch (attr.identifier) {
+							case "kind":
+								attrs.kind = attr.value;
+								break;
+							case "size":
+								attrs.size = attr.value;
+								break;
+							case "mtime":
+								attrs.mtime = attr.value;
+								break;
+							case "content_hash":
+								attrs.contentHash = attr.value;
+								break;
+							case "last_writer":
+								attrs.lastWriter = attr.value;
+								break;
+							case "last_write_at":
+								attrs.lastWriteAt = attr.value;
+								break;
+							default:
+								break;
 						}
 					}
 					const info: NodeInfo = {
@@ -1408,21 +1482,21 @@ export class PathIndexService {
 					setAttr(nodeId, attributeIds.kind, props.kind);
 					setAttr(nodeId, attributeIds.size, String(props.size));
 					setAttr(nodeId, attributeIds.mtime, String(props.mtime));
-					setAttr(nodeId, attributeIds.contentHash, props.contentHash);
+					setAttr(nodeId, attributeIds.content_hash, props.contentHash);
 				};
 
 				const writeOptionalAttrs = (nodeId: number, change: MirrorChange): void => {
 					const lastWriter = validateOptionalString(change.lastWriter, "lastWriter");
 					if (lastWriter === null) {
-						deleteAttrStmt.run(nodeId, attributeIds.lastWriter);
+						deleteAttrStmt.run(nodeId, attributeIds.last_writer);
 					} else if (lastWriter !== undefined) {
-						setAttr(nodeId, attributeIds.lastWriter, lastWriter);
+						setAttr(nodeId, attributeIds.last_writer, lastWriter);
 					}
 					const lastWriteAt = validateOptionalString(change.lastWriteAt, "lastWriteAt");
 					if (lastWriteAt === null) {
-						deleteAttrStmt.run(nodeId, attributeIds.lastWriteAt);
+						deleteAttrStmt.run(nodeId, attributeIds.last_write_at);
 					} else if (lastWriteAt !== undefined) {
-						setAttr(nodeId, attributeIds.lastWriteAt, lastWriteAt);
+						setAttr(nodeId, attributeIds.last_write_at, lastWriteAt);
 					}
 				};
 
@@ -1448,7 +1522,7 @@ export class PathIndexService {
 						attributeIds.mtime,
 						String(props.mtime),
 						id,
-						attributeIds.contentHash,
+						attributeIds.content_hash,
 						props.contentHash,
 					);
 					const info: NodeInfo = {

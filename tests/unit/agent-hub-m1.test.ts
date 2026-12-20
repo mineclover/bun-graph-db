@@ -401,10 +401,10 @@ describe("M1 scan, tree index, and SQLite shape", () => {
 			)
 			.all(space.tableId);
 		expect(attributes.map((row) => row.identifier)).toEqual([
-			"contentHash",
+			"content_hash",
 			"kind",
-			"lastWriteAt",
-			"lastWriter",
+			"last_write_at",
+			"last_writer",
 			"mtime",
 			"size",
 		]);
@@ -422,9 +422,9 @@ describe("M1 scan, tree index, and SQLite shape", () => {
 		expect(valueMap.kind).toBe("file");
 		expect(Number(valueMap.size)).toBe(Buffer.byteLength("export const app = 1;\n"));
 		expect(Number(valueMap.mtime)).toBeGreaterThan(0);
-		expect(valueMap.contentHash).toBe(sha256("export const app = 1;\n"));
-		expect(valueMap.lastWriter).toBeUndefined();
-		expect(valueMap.lastWriteAt).toBeUndefined();
+		expect(valueMap.content_hash).toBe(sha256("export const app = 1;\n"));
+		expect(valueMap.last_writer).toBeUndefined();
+		expect(valueMap.last_write_at).toBeUndefined();
 
 		const relations = db
 			.query<{ parent_content: string; child_content: string; rt: string }, [string]>(

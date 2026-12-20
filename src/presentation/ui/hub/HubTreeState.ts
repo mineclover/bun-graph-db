@@ -40,6 +40,7 @@ const ACTIVE_CLAIM_STATUSES = new Set(["claimed", "updating"]);
 const LOG_LIMIT = 200;
 const ACTIVITY_LIMIT = 300;
 const DEFAULT_ACTIVITY_WINDOW_MS = 4_000;
+const EVENT_TO_APPLY_RING_CAPACITY = 500;
 const EMPTY_CLAIMS: readonly HubTreeClaim[] = [];
 const EMPTY_PLANS: readonly HubTreePlan[] = [];
 
@@ -112,6 +113,13 @@ export interface HubTreeLogEntry extends Omit<BoardLogEntry, "tone" | "nodeId"> 
 	tone: HubLogTone;
 	nodeId: string | null;
 	path: string | null;
+}
+
+export interface EventToApplyStats {
+	count: number;
+	p50Ms: number;
+	p95Ms: number;
+	maxMs: number;
 }
 
 export interface HubTreeAgentActivity extends AgentActivity {
@@ -361,6 +369,8 @@ export class HubTreeState {
 	private log: HubTreeLogEntry[] = [];
 	private conflictLog: HubTreeLogEntry[] = [];
 	private readonly activity: ActivityPoint[] = [];
+	private readonly eventToApplyLatencies: number[] = [];
+	private eventToApplyWriteIndex = 0;
 	private nextLogId = 1;
 	private logHoldMarkId = 0;
 	private logHeld = false;
@@ -663,6 +673,11 @@ export class HubTreeState {
 		this.eventCount += 1;
 		this.eventCursor = event.id;
 		const nowMs = this.now(localMs);
+		const eventAtMs =
+			typeof event.at === "string" ? Date.parse(event.at) : Number.NaN;
+		if (Number.isFinite(eventAtMs)) {
+			this.recordEventToApplyLatency(Math.max(0, nowMs - eventAtMs));
+		}
 		switch (event.type) {
 			case "plan": {
 				const raw = event as PlanEventExtras;
@@ -884,7 +899,9 @@ export class HubTreeState {
 				const flash: HubTreeFlash = {
 					outcome,
 					actorId: raw.actorId,
-					holders: (raw.holders ?? []).map((holder) => holder.holderId),
+					holders: [
+						...new Set((raw.holders ?? []).map((holder) => holder.holderId)),
+					],
 					source,
 					path: path ?? "",
 					properties: raw.properties ?? ["*"],
@@ -1005,7 +1022,9 @@ export class HubTreeState {
 				const raw = event as WorkspaceUntrackedEvent & { path: string };
 				const path = raw.path;
 				const existing = this.untracked.get(path);
-				const holders = (raw.holders ?? []).map((holder) => holder.holderId);
+				const holders = [
+					...new Set((raw.holders ?? []).map((holder) => holder.holderId)),
+				];
 				this.untracked.set(path, {
 					path,
 					holders,
@@ -1074,6 +1093,44 @@ export class HubTreeState {
 		}
 		if (changed) this.invalidateData();
 		return changed;
+	}
+
+	private recordEventToApplyLatency(latencyMs: number): void {
+		if (!Number.isFinite(latencyMs)) return;
+		const value = Math.max(0, latencyMs);
+		if (this.eventToApplyLatencies.length < EVENT_TO_APPLY_RING_CAPACITY) {
+			this.eventToApplyLatencies.push(value);
+			return;
+		}
+		this.eventToApplyLatencies[this.eventToApplyWriteIndex] = value;
+		this.eventToApplyWriteIndex =
+			(this.eventToApplyWriteIndex + 1) % EVENT_TO_APPLY_RING_CAPACITY;
+	}
+
+	/**
+	 * Recent event-to-apply latency statistics in milliseconds, computed from
+	 * the bounded ring buffer of the last {@link EVENT_TO_APPLY_RING_CAPACITY}
+	 * accepted events whose `at` timestamp parsed cleanly.
+	 */
+	eventToApplyStats(): EventToApplyStats {
+		const count = this.eventToApplyLatencies.length;
+		if (count === 0) {
+			return { count: 0, p50Ms: 0, p95Ms: 0, maxMs: 0 };
+		}
+		const sorted = [...this.eventToApplyLatencies].sort((a, b) => a - b);
+		const percentile = (p: number): number => {
+			const rank = Math.min(
+				count,
+				Math.max(1, Math.ceil(p * count)),
+			);
+			return sorted[rank - 1] ?? 0;
+		};
+		return {
+			count,
+			p50Ms: percentile(0.5),
+			p95Ms: percentile(0.95),
+			maxMs: sorted[count - 1] ?? 0,
+		};
 	}
 
 	activeClaims(): HubTreeClaim[] {
