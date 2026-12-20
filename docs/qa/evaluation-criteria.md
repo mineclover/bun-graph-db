@@ -78,7 +78,7 @@ tests:
 
 | 게이트 | 이름 | 검증 명령 / 기준 | 통과 조건 |
 | --- | --- | --- | --- |
-| `G1` | 정적 · 문서 · 빌드 · 이식성 | `pnpm run check:static` · `pnpm run release:check` · `biome lint --error-on-warnings <변경 파일>` | 오류·경고 0건, `dist/core`·`dist/embedded`·`dist/ui`의 `node:*` import 0개, 정본 문서 깨진 링크 0개 |
+| `G1` | 정적 · 문서 · 빌드 · 이식성 | `pnpm run check:static` · `pnpm run release:check` · `biome lint --error-on-warnings <변경 파일>` | 오류·경고 0건, 정본 문서 깨진 링크 0개, `pnpm run release:check`가 진입점 `dist/core/index.js`·`dist/embedded/index.js`·`dist/ui/index.js`·`dist/feedback/index.js`에서 도달 가능한 번들 그래프를 따라가 각 번들 그래프의 `nodeImports: []`를 확인(비도달 파일이나 `dist` 전체 스캔이 아님) |
 | `G2` | 테스트 레인 무결성 | `pnpm run test:lanes:audit` · `test:parallel-safe` · `test:serial-only` · `test:e2e` | 미분류/중복 파일 0개, 모든 레인 100% PASS |
 | `G3` | 보안 · 경계 · 권한 | M1~M5 경로 탈출·심볼릭 링크·`AccessControl` 테스트 (+ `QA-10`) | `..`·절대경로·형제 접두사·심볼릭 링크 탈출 100% `400 PATH_OUTSIDE_SPACE`, 교차 공간 비인가 접근 0건 |
 | `G4` | 원자성 · 수명주기 · 복구 | 다중 경로 claim 롤백, TTL 만료, `SessionEnd` 일괄 abort, `close`/`dispose`, `require_lease` 업그레이드 | 부분 claim·롤백 이벤트 유출 0건, 잔류 타이머/감시자 0건 |

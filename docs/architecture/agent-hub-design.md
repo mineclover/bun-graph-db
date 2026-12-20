@@ -109,9 +109,12 @@ CREATE TABLE hub_spaces (
   root_path    TEXT NOT NULL UNIQUE,   -- 절대 경로, 실재 경로(realpath)로 정규화
   mode         TEXT NOT NULL DEFAULT 'advisory' CHECK (mode IN ('advisory','enforce')),
   ignore_globs TEXT NOT NULL DEFAULT '[]',  -- JSON 배열, .gitignore에 더해 적용
+  require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1)),
   created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ```
+
+`AGENT_HUB_FAIL_CLOSED`, `AGENT_HUB_INJECT_CONTEXT`, `AGENT_HUB_SPACE` 같은 훅 동작 설정은 `hub_spaces` 컬럼이 아니라 환경 변수다. 공간별 설정은 위 `mode`, `ignore_globs`, `require_lease` 컬럼이 담당한다.
 
 ### 5.2 경로 노드
 
@@ -124,7 +127,9 @@ CREATE TABLE hub_spaces (
 | `size`, `mtime`, `contentHash` | 속성 | 미러가 갱신. `contentHash`는 이름 변경 추적과 쓰기 보고 대조에 쓴다 |
 | `lastWriter`, `lastWriteAt` | 속성 | 마지막으로 보고된 쓰기 주체·시각 (훅·허브 쓰기만, 미러 감지는 `unknown`) |
 
-조상·자손 조회는 자주 일어나므로 경로 문자열 접두사로도 바로 찾을 수 있게 인덱스를 둔다 (`nodes(table_id, content)`는 이미 유일 인덱스). 자손 = `content = P OR content LIKE P || '/%'` (`%`·`_`는 이스케이프).
+DB 속성 식별자는 `snake_case`(`content_hash`, `last_writer`, `last_write_at`, `kind`, `mtime`, `size`)로 저장하고, REST/MCP JSON 필드는 `camelCase`(`contentHash`, `lastWriter`, `lastWriteAt`)로 노출한다. `ensureSchema()`는 기존 camelCase 속성 식별자를 멱등하게 마이그레이션한다.
+
+조상·자손 조회는 자주 일어나므로 경로 문자열 접두사로도 바로 찾을 수 있게 인덱스를 둔다 (`nodes(table_id, content)`는 이미 유일 인덱스). 자손 = `content = P OR (content COLLATE BINARY >= P || '/' AND content COLLATE BINARY < P || '0')` (대소문자 구분, 와일드카드 불필요, 인덱스 범위 스캔).
 
 ### 5.3 경로 범위 점유
 
@@ -134,9 +139,11 @@ CREATE TABLE hub_spaces (
 |---|---|
 | `tableId` | 공간 표 |
 | `nodeId` | 경로 노드 (없으면 `pending` 노드를 만든다) |
-| `properties` | 파일 단위면 `["*"]`, 앵커 단위면 앵커 이름 목록 (2차) |
+| `properties` | 파일 단위면 `["*"]`, 앵커 단위면 앵커 이름 목록 |
 | `metadata.scope` | `"node"` \| `"subtree"`. 디렉터리 기본 `subtree`, 파일은 항상 `node` |
 | `metadata.path` | 경로 문자열 (이벤트·보기에서 다시 조회하지 않도록) |
+| `metadata.anchorSnapshots` | 앵커 전용 claim의 앵커 이름 → 당시 `contentHash` 스냅숏 |
+| `metadata.renamedAnchors` / `metadata.missingAnchors` | `content-hash-match` 앵커 이름 이관 기록과 사라진 앵커 표시 |
 
 ## 6. 점유 규칙
 
@@ -181,7 +188,7 @@ stateDiagram-v2
 | 상황 | 권고 (기본) | 강제 |
 |---|---|---|
 | 자기 점유 안의 쓰기 | 허용 | 허용 |
-| 아무도 점유하지 않은 경로에 점유 없이 쓰기 | 허용, `ok` | 허용, `ok` (공간 설정 `requireLease: true`면 거부 — 2차) |
+| 아무도 점유하지 않은 경로에 점유 없이 쓰기 | 허용, `ok` | 허용, `ok` (공간 설정 `requireLease: true`면 `LEASE_REQUIRED`로 거부) |
 | 남의 점유와 겹치는 쓰기 | 허용, `warned` + 경고 문구 | 거부, `blocked` |
 
 ## 7. 계약
@@ -194,29 +201,32 @@ stateDiagram-v2
 |---|---|---|---|
 | `POST /api/hub/spaces` | 공간 등록 | `{identifier, rootPath, mode?, ignoreGlobs?}` | 공간 + 초기 스캔 작업 id |
 | `GET /api/hub/spaces` | 공간 목록 | | |
-| `GET /api/hub/tree?space=&path=&depth=` | 하위 트리 (보기·에이전트 공용) | | 노드 + 점유·계획 롤업 |
-| `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?}` | 계획 + 이미 겹치는 점유 목록 |
-| `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?}` | 점유 목록 또는 `409` + 충돌 상대 |
+| `GET /api/hub/tree?space=&path=&depth=` | 하위 트리 (보기·에이전트 공용) | | 노드 + 추가(additive) `occupancy` 롤업 |
+| `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?, properties?, anchors?, scope?}` | 계획 + 이미 겹치는 점유 목록 |
+| `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?, properties?, anchors?, anchorSnapshots?, anchorSnapshotsByPath?, planId?}` | 점유 목록 또는 `409` + 충돌 상대 |
 | `POST /api/hub/heartbeat` | 연장 | `{agentId, claimIds[]}` | |
 | `POST /api/hub/complete` | 완료 + 인계 | `{agentId, claimIds[], handoffSummary, changedPaths?}` | |
 | `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, reason?}` | |
-| `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?}` | `{decision: "allow"\|"warn"\|"deny", report}` |
+| `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?, properties?, anchors?}` | `{decision: "allow"\|"warn"\|"deny", report, reason?}` |
 | `POST /api/hub/report-write` | 쓰기 후 보고 (훅용) | `{absPath \| path, agentId, contentHash?}` | 쓰기 이벤트 발행 |
 | `GET /api/hub/context?space=&path=` | 인계 문맥 | | 최근 인계·현재 점유 |
-| `GET /api/hub/events?space=` | SSE | | 기존 이벤트 + 아래 경로 이벤트 |
+| `GET /api/hub/events?space=` | SSE | | 지정 공간 표의 모든 공간 이벤트(`path`, `write`, `plan`, `claim`, `lock`, `change`, `untracked`, `resync`) |
 
 - `absPath`를 받으면 등록된 공간 중 가장 긴 루트 접두사로 공간을 찾는다 (훅은 공간 이름을 모른다).
 - `paths[]`는 한 트랜잭션으로 처리한다. 하나라도 충돌하면 아무것도 잡지 않는다.
+- `GET /api/hub/tree`와 MCP `hub_tree`는 노드 트리에 더해 `occupancy` 롤업을 additive 필드로 싣는다: 살아 있는 `claims`, `plans`, `locks`, `claimCount`/`planCount`/`lockCount`와 경로별 `direct*`/`subtree*` 카운트.
+- `POST /api/hub/plan`·`claim`·`check`와 MCP `hub_plan`·`hub_claim`·`hub_check`는 `properties` 대신 또는 함께 `anchors`를 받아 앵커 겹침 규칙을 적용한다. `claim`은 `anchorSnapshots`(단일/평면) 또는 다중 경로별 `anchorSnapshotsByPath`를 받으며, 스냅숏을 생략하면 REST·MCP 모두 `SpaceMirror.extractAnchors`로 현재 파일 앵커 해시를 캡처한다.
+- `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`(REST·MCP 공통)는 미러의 `resolveValidatedTreePath`/`resolveSpaceForValidatedPath`로 공간 루트와 경로의 실재 경로·심볼릭 링크 포함 여부를 검증하고, 탈출·심볼릭 링크 루트는 `PATH_OUTSIDE_SPACE`로 거부한다.
 
 ### 7.2 MCP 도구
 
-현재 MCP에는 워크스페이스·점유 도구가 없다. 허브는 아래 도구를 추가한다. 입력 스키마는 위 REST 요청과 같고, 쓰기 주체는 MCP 세션의 인증 주체 또는 `agentId` 인자다.
+MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도구가 함께 등록되어 있다. 허브 도구 입력 스키마는 위 REST 요청과 같은 경로·점유 의미를 따르고, 쓰기 주체는 MCP 세션의 인증 주체 또는 `agentId` 인자다. `hub_plan`·`hub_check`는 `anchors`를, `hub_claim`은 `anchors`·`anchorSnapshots`·`anchorSnapshotsByPath`를 입력 스키마에 포함한다.
 
 | 도구 | 동작 |
 |---|---|
-| `hub_tree` | 하위 트리와 점유 상황 |
+| `hub_tree` | 하위 트리와 추가(additive) `occupancy` 점유 롤업 |
 | `hub_plan` / `hub_claim` / `hub_heartbeat` / `hub_complete` / `hub_abort` | 수명주기 |
-| `hub_check` | 쓰기 전 판정 |
+| `hub_check` | 쓰기 전 판정 (`anchors` 지원) |
 | `hub_context` | 작업 전 인계 문맥 읽기 |
 
 ### 7.3 Claude Code 훅
@@ -227,12 +237,14 @@ stateDiagram-v2
 |---|---|---|
 | `PreToolUse` | `Edit`, `Write`, `MultiEdit`, `NotebookEdit` | `tool_input`의 파일 경로로 `POST /api/hub/check`. `deny`면 차단하고 이유(점유자·인계 문구)를 돌려준다. `warn`이면 허용하되 경고를 모델에 전달한다. |
 | `PostToolUse` | 같은 도구 | `POST /api/hub/report-write` |
-| `SessionStart` | — | 에이전트 등록, 진행 중인 인계 요약을 문맥으로 주입 (선택) |
-| `SessionEnd` | — | 그 에이전트의 점유 전부 `abort` |
+| `SessionStart` | — | `AGENT_HUB_INJECT_CONTEXT=true`일 때 진행 중인 점유·인계 요약을 문맥으로 주입 (기본 끔) |
+| `SessionEnd` | — | 그 에이전트의 점유 전부 `abort` (`AGENT_HUB_SPACE`가 있으면 해당 공간만) |
 
 - 쓰기 주체 id는 훅 입력의 `session_id`를 쓰고, 표시 이름은 환경 변수(`AGENT_HUB_NAME`)로 덮어쓸 수 있게 한다.
-- 허브에 연결할 수 없으면 **허용**하고 경고만 남긴다 (fail-open). 강제 공간에서 fail-closed가 필요하면 공간 설정으로 고른다.
-- 훅 입·출력 JSON 형식과 차단 방식은 구현 시점의 Claude Code 훅 문서로 확인한다.
+- 허브에 연결할 수 없거나 응답이 유효하지 않으면 기본은 **허용**하고 경고만 남긴다 (fail-open). `AGENT_HUB_FAIL_CLOSED=true` 환경 변수로 fail-closed를 켜면 `PreToolUse`가 `permissionDecision: "deny"`로 차단한다.
+- `PreToolUse`는 HTTP 200 JSON의 `decision`이 `"allow"` \| `"warn"` \| `"deny"`가 아니면 응답을 무효로 보고 `hookFailure.reason: "invalid_response"`로 처리한다.
+- `AGENT_HUB_FAIL_CLOSED`, `AGENT_HUB_INJECT_CONTEXT`, 선택적 `AGENT_HUB_SPACE`는 모두 환경 변수이며 `hub_spaces` 컬럼이 아니다.
+- 훅 입·출력 JSON 형식과 차단 방식은 현재 Claude Code 훅 문서를 따른다.
 
 ### 7.4 Git 훅
 
@@ -254,10 +266,10 @@ stateDiagram-v2
 
 | 단계 | 내용 | 완료 조건 |
 |---|---|---|
-| **M1 경로 색인 + 미러** | `hub_spaces`, 경로 정규화, 노드·`parentOf` 생성, 초기 스캔(`.gitignore` 반영), 감시(디바운스, 해시 비교로 이름 변경 추적), `path` 이벤트, `GET /api/hub/tree` ([PathNormalization.ts](../../src/application/hub/PathNormalization.ts), [IgnoreMatcher.ts](../../src/application/hub/IgnoreMatcher.ts), [PathIndexService.ts](../../src/application/hub/PathIndexService.ts), [SpaceMirror.ts](../../src/application/hub/SpaceMirror.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts)) | **구현됨** — 임시 디렉터리에서 생성·수정·삭제·이름 변경이 색인과 이벤트에 반영되고, 공간 밖 경로·심볼릭 링크 탈출이 거부되는 것이 [agent-hub-m1.test.ts](../../tests/unit/agent-hub-m1.test.ts)로 검증된다. 10만 경로(200개 디렉터리 × 500개 파일) 초기 스캔 기준선: [benchmark-hub-scan.ts](../../scripts/benchmark-hub-scan.ts) (`createTestContainer()` 인메모리 `node:sqlite`, `PRAGMA foreign_keys=ON`, 마이그레이션 v1..v14, WAL 미적용 인메모리, 감시 비활성) 실행 결과 `{"paths":100201,"dirs":200,"files":100000,"skipped":0,"scanMs":12303,"totalMs":21774,"rssMb":371.3}`. |
+| **M1 경로 색인 + 미러** | `hub_spaces`, 경로 정규화, 노드·`parentOf` 생성, 초기 스캔(`.gitignore` 반영), 감시(디바운스, 해시 비교로 이름 변경 추적), `path` 이벤트, `GET /api/hub/tree` ([PathNormalization.ts](../../src/application/hub/PathNormalization.ts), [IgnoreMatcher.ts](../../src/application/hub/IgnoreMatcher.ts), [PathIndexService.ts](../../src/application/hub/PathIndexService.ts), [SpaceMirror.ts](../../src/application/hub/SpaceMirror.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts)) | **구현됨** — 임시 디렉터리에서 생성·수정·삭제·이름 변경이 색인과 이벤트에 반영되고, 공간 밖 경로·심볼릭 링크 탈출이 거부되는 것이 [agent-hub-m1.test.ts](../../tests/unit/agent-hub-m1.test.ts)로 검증된다. 10만 경로(200개 디렉터리 × 500개 파일) 초기 스캔 기준선은 [benchmark-hub-scan.ts](../../scripts/benchmark-hub-scan.ts)가 측정해 [hub-scan.baseline.json](../qa/baselines/hub-scan.baseline.json)에 버전 관리하며, 현재 측정값·판정 기준은 [evaluation-criteria.md](../qa/evaluation-criteria.md)를 따른다. |
 | **M2 경로 점유** | `PathOccupancyService`(겹침 판정 6.1), `plan/claim/heartbeat/complete/abort/check/context` REST, `pending` 노드 ([PathOccupancyService.ts](../../src/application/hub/PathOccupancyService.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts)) | **구현됨** — 6.1의 각 규칙과 같은 주체 예외, 다중 경로 원자성, 만료, 모드 표, `pending` 노드·재스캔 보존, 판정 전용 `check`의 읽기 전용성이 [agent-hub-m2.test.ts](../../tests/unit/agent-hub-m2.test.ts)로 검증된다. |
 | **M3 강제 지점** | `bin/agent-hub-hook`(Pre/PostToolUse, SessionStart/End), `report-write`, `untracked` 감지, Git `pre-commit` 스크립트, MCP `hub_*` 도구 ([WriteReportService.ts](../../src/application/hub/WriteReportService.ts), [agent-hub-hook](../../bin/agent-hub-hook), [hub-pre-commit](../../scripts/hub-pre-commit), [McpToolRegistry.ts](../../src/application/services/McpToolRegistry.ts), [McpRootToolHandlers.ts](../../src/mcp/http-server/McpRootToolHandlers.ts), [MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts)) | **구현됨** — 두 Claude Code 세션이 같은 파일을 고칠 때 강제 공간에서 두 번째가 차단되고 이유에 점유자가 나오며, 허브가 꺼져 있으면 허용되는 동작과 `report-write`·`untracked` 상관관계, Git `pre-commit`, MCP `hub_*` 수명주기, 관측성 지표가 [agent-hub-m3.test.ts](../../tests/unit/agent-hub-m3.test.ts)로 검증된다. |
-| **M4 트리 보기** | `/studio/hub`: 기존 보기의 가상 그리드로 평탄화한 트리 + 접기/펼치기, 디렉터리 롤업(하위 점유·충돌 수), 활동 따라가기·충돌만 거르기 재사용, 경로 검색, `GET /api/hub/board?space=` 스냅숏 ([HubTreeState.ts](../../src/presentation/ui/hub/HubTreeState.ts), [hub-entry.ts](../../src/presentation/ui/hub/hub-entry.ts), [hub.css](../../src/presentation/ui/hub/hub.css), [HubViewerHtml.ts](../../src/presentation/studio/HubViewerHtml.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts), [hub-simulator.ts](../../scripts/hub-simulator.ts)) | **구현됨** — 접기/펼치기·접힌 디렉터리 하위 롤업(`점유`/`계획`/`충돌`/`미추적`/`락`)·대소문자 무시 경로 검색·`path`/`write`/`claim`/`plan`/`lock`/`untracked`/`resync` 실시간 반영·활동 따라가기·충돌만 거르기·정적 셸 익명 GET/표 범위 권한이 [agent-hub-m4.test.ts](../../tests/unit/agent-hub-m4.test.ts)로 검증된다. 10,000경로 `HubTreeState` 기준선(`createTestContainer()` 인메모리 `node:sqlite`, `expandAll` 후 `visibleRows()` 10,000행, 200회 실시간 갱신마다 `visibleRows()`와 보이는 16행 롤업 필드 읽기): `{"nodes":10000,"loadSnapshotMs":7.788,"expandAllVisibleRowsMs":60.33,"collapseAllMs":0.037,"searchMs":2.515,"liveUpdatesMs":1011.011,"liveUpdatesCount":200,"avgUpdateCycleMs":5.055,"medianUpdateCycleMs":1.871,"p95UpdateCycleMs":13.406,"visibleRowsAfterExpand":10000,"searchMatchedRows":99,"finalNodeCount":10132,"finalActiveClaims":67}`. 실제 브라우저 프레임 드롭 텔레메트리는 감독관 라이브 검증에서 기록한다. |
+| **M4 트리 보기** | `/studio/hub`: 기존 보기의 가상 그리드로 평탄화한 트리 + 접기/펼치기, 디렉터리 롤업(하위 점유·충돌 수), 활동 따라가기·충돌만 거르기 재사용, 경로 검색, `GET /api/hub/board?space=` 스냅숏 ([HubTreeState.ts](../../src/presentation/ui/hub/HubTreeState.ts), [hub-entry.ts](../../src/presentation/ui/hub/hub-entry.ts), [hub.css](../../src/presentation/ui/hub/hub.css), [HubViewerHtml.ts](../../src/presentation/studio/HubViewerHtml.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts), [hub-simulator.ts](../../scripts/hub-simulator.ts)) | **구현됨** — 접기/펼치기·접힌 디렉터리 하위 롤업(`점유`/`계획`/`충돌`/`미추적`/`락`)·대소문자 무시 경로 검색·`path`/`write`/`claim`/`plan`/`lock`/`untracked`/`resync` 실시간 반영·활동 따라가기·충돌만 거르기·정적 셸 익명 GET/표 범위 권한이 [agent-hub-m4.test.ts](../../tests/unit/agent-hub-m4.test.ts)로 검증된다. 1만 경로 `HubTreeState` 기준선은 [benchmark-hub-board.ts](../../scripts/benchmark-hub-board.ts)가 측정해 [hub-tree-10k.baseline.json](../qa/baselines/hub-tree-10k.baseline.json)에 버전 관리하며, 현재 측정값·판정 기준은 [evaluation-criteria.md](../qa/evaluation-criteria.md)를 따른다. 실제 브라우저 프레임 드롭 텔레메트리는 `QA-08` 브라우저 자동화 범위다. |
 | **M5 정밀화** | 앵커 단위 점유(Markdown 제목, TS 심볼), `requireLease` 강제, 공간 여러 개 동시 감시 최적화 ([AnchorExtractor.ts](../../src/application/hub/AnchorExtractor.ts), [PathIndexService.ts](../../src/application/hub/PathIndexService.ts), [PathOccupancyService.ts](../../src/application/hub/PathOccupancyService.ts), [SpaceMirror.ts](../../src/application/hub/SpaceMirror.ts), [HubRoutes.ts](../../src/presentation/http/routes/HubRoutes.ts)) | **구현됨** — Markdown/TS/JS 앵커 추출과 이름 변경 지문, 앵커 겹침(`*`, 같은 앵커, `subtree`, 서로 다른 앵커 동시 점유)과 노드 전체 행 락 없이 동시 점유하는 앵커 전용 claim, `requireLease` 스키마 업그레이드·판정, 다중 공간 공유 watcher 감시·승격이 [agent-hub-m5.test.ts](../../tests/unit/agent-hub-m5.test.ts)로 검증된다. 앵커 이름 변경 규칙 결정: 본문 `contentHash`가 비어 있지 않고 새 앵커와 유일하게 1:1 일치하며 다른 활성 claim이 대상 앵커를 점유하지 않을 때만 점유 속성을 새 앵커 이름으로 이관하고 `metadata.renamedAnchors`에 `{from, to, reason: "content-hash-match"}`를 기록·갱신 `claim` 이벤트를 발행한다. 모호한 경우(일치 0개·2개 이상, 빈 지문, 다른 에이전트 점유, 본문과 이름 동시 변경)는 기존 앵커를 유지하고 `metadata.missingAnchors`에 표시한다. |
 
 권장 배치: M1 → M2 → M3 순서는 고정이다. M4는 M2가 끝나면 M3과 병행할 수 있다.
@@ -272,13 +284,14 @@ stateDiagram-v2
 
 ## 10. 열린 질문
 
-구현 착수 전에 정해야 한다. 정하지 않으면 괄호 안의 기본값으로 진행한다.
+현재 구현된 기본값과 남은 정책 고려 사항:
 
-1. 허브가 강제 공간에서 연결 실패 시 막을지 (기본: 허용).
+1. 허브가 연결 실패·무효 응답 시 막을지 (기본: 허용, `AGENT_HUB_FAIL_CLOSED=true`로 차단).
 2. 디렉터리 점유가 자손의 **새 파일 생성**까지 막는지 (기본: 막는다 — `subtree`는 아직 없는 경로도 포함).
 3. 셸로 고친 파일을 사후 감지(`untracked`)만 할지, 해당 세션의 다음 `PreToolUse`에서 경고로 알려 줄지 (기본: 사후 감지 + 보기 표시).
 4. 한 에이전트가 동시에 가질 수 있는 점유 수 상한 (기본: 없음, 메트릭으로만 관찰).
-5. 인계 문맥을 `SessionStart`에 자동 주입할지 (기본: 끔, 공간 설정으로 켬).
+5. 인계 문맥을 `SessionStart`에 자동 주입할지 (기본: 끔, `AGENT_HUB_INJECT_CONTEXT=true`로 켬).
+6. `agentId` 주체 바인딩 (F-16): 하나의 `AGENT_HUB_TOKEN`을 여러 Claude Code 세션(`session_id`별 `agentId`)이 공유하는 현재 모델을 유지할지, 인증 주체와 `agentId`를 엄격히 1:1로 묶을지. 현재는 공유 토큰을 허용하기 위해 훅의 `session_id`와 `agentId` 인자를 우선하고 인증 주체 id는 대체값으로만 쓴다.
 
 ## 11. 재사용하는 기존 구성 요소
 
