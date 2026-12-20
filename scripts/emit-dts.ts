@@ -35,6 +35,10 @@ const FACADES: readonly FacadeEntry[] = [
 		targetFromOutDir: "../types/src/presentation/ui/index.js",
 	},
 	{
+		outFile: "dist/feedback/index.d.ts",
+		targetFromOutDir: "../types/src/core/feedback/index.js",
+	},
+	{
 		outFile: "dist/mcp-stdio/index.d.ts",
 		targetFromOutDir: "../types/src/mcp/stdio/McpStdioServer.js",
 	},

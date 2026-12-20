@@ -13,8 +13,9 @@ Every product role in **Bun Graph DB** has a self-contained runnable demo under 
 | **3** | **Browser Offline-First Embedded Workspace (`./core` + `./ui`)**<br>([web-embedded-ia-memory](./web-embedded-ia-memory/README.md)) | `pnpm run demo:web -- --serve --port 8413` | Browser UI `:8413/` (`sql.js` + `<graph-memory-workspace>` + IndexedDB) | [`demo.ts`](./web-embedded-ia-memory/demo.ts), [`index.html`](./web-embedded-ia-memory/index.html), [`styles.css`](./web-embedded-ia-memory/styles.css), [`app.ts`](./web-embedded-ia-memory/app.ts) | [플랫폼 UI 가이드](../docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [Web Embedded 가이드](../docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md) |
 | **4** | **Cloudflare Durable Objects Single-Node Edge Hub**<br>([cloudflare-do-worker](./cloudflare-do-worker/README.md)) | `pnpm run demo:cf -- --serve --port 8414` | Simulator `:8414` (`x-graph-node-id` tenant isolation) | [`demo.ts`](./cloudflare-do-worker/demo.ts), [`wrangler.jsonc`](../deploy/cloudflare/wrangler.jsonc), [`worker.ts`](../deploy/cloudflare/worker.ts) | [Cloudflare 단일 노드 아키텍처](../docs/architecture/cloudflare-single-node.md), [운영 가이드](../docs/guides/OPERATIONS_GUIDE.md) |
 | **5** | **Graph & Schema ERD Diagramming (Graphology + GraphiForge Bridge)**<br>([graphiforge-styled-diagrams](./graphiforge-styled-diagrams/README.md)) | `pnpm run demo:diagram` | Studio `:8411/studio` Graph View (`Graph` & `Schema ERD`), `/api/diagrams/*`, `graph-memory diagram`, MCP `diagram-export-dot` · `diagram-export-graphology` | [`demo.ts`](./graphiforge-styled-diagrams/demo.ts) | [플랫폼 UI 가이드](../docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [시각화 계약 명세](../docs/architecture/visualization-contract.md), [MCP 참조](../docs/mcp/README.md) |
+| **6** | **쉬운 사내 문서 & 팀/개인 노트 데모**<br>([company-docs-and-notes](./company-docs-and-notes/README.md)) | `pnpm run demo:docs-notes -- --serve --port 8415` | User Studio `:8415/studio/user`, `/api/keys/*` 자동 채번 | [`demo.ts`](./company-docs-and-notes/demo.ts), [`schema.tsp`](./company-docs-and-notes/schema.tsp), [`sheet-contract.ts`](./company-docs-and-notes/sheet-contract.ts), [`gateway-sync.ts`](./company-docs-and-notes/gateway-sync.ts) | [쉬운 실전 사례집](../docs/guides/EASY_USE_CASES_DOCS_AND_NOTES.md), [스프레드시트 게이트웨이 가이드](../docs/guides/SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md), [키 설계·발급 가이드](../docs/guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md) |
 
-## Verify All 5 Demos
+## Verify All 6 Demos
 
 ```bash
 pnpm run demo:all
@@ -31,3 +32,4 @@ pnpm run demo:all
 | `8412` | `pnpm run demo:spec -- --serve --port 8412` | [Role 2 (`spec-lineage-openapi`)](./spec-lineage-openapi/README.md) |
 | `8413` | `pnpm run demo:web -- --serve --port 8413` | [Role 3 (`web-embedded-ia-memory`)](./web-embedded-ia-memory/README.md) |
 | `8414` | `pnpm run demo:cf -- --serve --port 8414` | [Role 4 (`cloudflare-do-worker`)](./cloudflare-do-worker/README.md) |
+| `8415` | `pnpm run demo:docs-notes -- --serve --port 8415` | [Role 6 (`company-docs-and-notes`)](./company-docs-and-notes/README.md) |

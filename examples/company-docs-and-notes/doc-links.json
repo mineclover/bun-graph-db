@@ -1,0 +1,80 @@
+{
+  "driveFolderId": "15-6yK63pOJcE_gaBiRKUJxtwTQdlLp_j",
+  "driveFolderUrl": "https://drive.google.com/drive/folders/15-6yK63pOJcE_gaBiRKUJxtwTQdlLp_j",
+  "docsFolderId": "17jBllUD60wGmUF-f59nMBVRYXeiTNcxP",
+  "docsFolderUrl": "https://drive.google.com/drive/folders/17jBllUD60wGmUF-f59nMBVRYXeiTNcxP",
+  "notesFolderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN",
+  "notesFolderUrl": "https://drive.google.com/drive/folders/1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN",
+  "items": {
+    "DOC-2026-0001": {
+      "docId": "1ddxAZLtK1svJ3pcxDN8punjW7uw8opJpJKUUG8tVZWU",
+      "url": "https://docs.google.com/document/d/1ddxAZLtK1svJ3pcxDN8punjW7uw8opJpJKUUG8tVZWU/edit",
+      "title": "DOC-2026-0001 · 재택근무 보안 수칙 (r2)",
+      "localPath": "examples/company-docs-and-notes/docs/DOC-2026-0001-remote-security-policy.md",
+      "folderId": "17jBllUD60wGmUF-f59nMBVRYXeiTNcxP"
+    },
+    "DOC-2026-0002": {
+      "docId": "1b14Kjt9S4kLVKVLLnLnfSRAVoY2nwIJ2h0J00pt7QTw",
+      "url": "https://docs.google.com/document/d/1b14Kjt9S4kLVKVLLnLnfSRAVoY2nwIJ2h0J00pt7QTw/edit",
+      "title": "DOC-2026-0002 · 법인카드 사용 가이드 (r2)",
+      "localPath": "examples/company-docs-and-notes/docs/DOC-2026-0002-corporate-card-guide.md",
+      "folderId": "17jBllUD60wGmUF-f59nMBVRYXeiTNcxP"
+    },
+    "DOC-2026-0003": {
+      "docId": "1xYJL3rjGgrSE6FmmFMHCPTFEzYpBwnP0wqMzEinyNIY",
+      "url": "https://docs.google.com/document/d/1xYJL3rjGgrSE6FmmFMHCPTFEzYpBwnP0wqMzEinyNIY/edit",
+      "title": "DOC-2026-0003 · 내부 API 연동 표준 (r1)",
+      "localPath": "examples/company-docs-and-notes/docs/DOC-2026-0003-internal-api-standard.md",
+      "folderId": "17jBllUD60wGmUF-f59nMBVRYXeiTNcxP"
+    },
+    "NOTE-0001": {
+      "docId": "15CeCyJipcg--VIcHQrjoM-nHpNOFR5y5jKQzy01ehJQ",
+      "url": "https://docs.google.com/document/d/15CeCyJipcg--VIcHQrjoM-nHpNOFR5y5jKQzy01ehJQ/edit",
+      "title": "NOTE-0001 · SQLite WAL 체크포인트 지연 원인",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0001-sqlite-wal-checkpoint.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0002": {
+      "docId": "19h6Kll75WBCUeK-8yR91BN8O_jXq1lmD2N4fH0jXDaY",
+      "url": "https://docs.google.com/document/d/19h6Kll75WBCUeK-8yR91BN8O_jXq1lmD2N4fH0jXDaY/edit",
+      "title": "NOTE-0002 · 자동 채번 도입 아이디어",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0002-auto-key-issuance-idea.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0003": {
+      "docId": "1HwhthVQW8Drr8g_cTlougGK-tqAV926qrI_KUOqB63s",
+      "url": "https://docs.google.com/document/d/1HwhthVQW8Drr8g_cTlougGK-tqAV926qrI_KUOqB63s/edit",
+      "title": "NOTE-0003 · 12월 1주차 회고 메모",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0003-dec-week1-retro.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0004": {
+      "docId": "1PcgzpjyYh38FATi8ZypUt0UT3IxBoBbZClveQoEilqU",
+      "url": "https://docs.google.com/document/d/1PcgzpjyYh38FATi8ZypUt0UT3IxBoBbZClveQoEilqU/edit",
+      "title": "NOTE-0004 · Google Sheets Open-Ended 범위 팁",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0004-sheets-open-ended-range.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0005": {
+      "docId": "1tf0GFuzqHB5D5LBXUMmKpKuvhYGLPLdQgNR9V3QqSJA",
+      "url": "https://docs.google.com/document/d/1tf0GFuzqHB5D5LBXUMmKpKuvhYGLPLdQgNR9V3QqSJA/edit",
+      "title": "NOTE-0005 · 조건부 서식 기반 무스타일 증분 동기화",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0005-conditional-format-live-sync.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0006": {
+      "docId": "18K1QGi35CgVv_20kuGDCP5Jsg7GslCiPg87XdcAWsk4",
+      "url": "https://docs.google.com/document/d/18K1QGi35CgVv_20kuGDCP5Jsg7GslCiPg87XdcAWsk4/edit",
+      "title": "NOTE-0006 · Google Sheets 2계층 운영 노트",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0006-google-sheets-2layer-pattern.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    },
+    "NOTE-0007": {
+      "docId": "1KG6JGYyo10G9GDnm6MhDmYoJIzmtfRbGgoStO4-LBdU",
+      "url": "https://docs.google.com/document/d/1KG6JGYyo10G9GDnm6MhDmYoJIzmtfRbGgoStO4-LBdU/edit",
+      "title": "NOTE-0007 · 시트 양방향 게이트웨이 실전 검증",
+      "localPath": "examples/company-docs-and-notes/notes/NOTE-0007-시트-양방향-게이트웨이-실전-검증.md",
+      "folderId": "1Mi_u-9_jy-yKKY6Z9naM_28OSaiqx_fN"
+    }
+  }
+}

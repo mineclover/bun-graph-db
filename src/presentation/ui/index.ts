@@ -31,6 +31,7 @@ export {
 	type FormFieldValidationOutcome,
 	type FormSubmitAroundOptions,
 	type FormValidationAspect,
+	type FormValidationAspectOptions,
 	type ServerErrorFieldRule,
 } from "@/presentation/ui/aspects/FormValidationAspect.js";
 export {
@@ -146,3 +147,11 @@ export { createOutlineViewPlugin } from "@/presentation/ui/views/OutlineViewPlug
 export { createTableViewPlugin } from "@/presentation/ui/views/TableViewPlugin.js";
 export { createTimelineViewPlugin } from "@/presentation/ui/views/TimelineViewPlugin.js";
 export { createDefaultViewRegistry } from "@/presentation/ui/views/ViewRegistry.js";
+export * from "@/core/feedback/index.js";
+export {
+	bindFeedbackToDom,
+	type DomFeedbackBinderOptions,
+	type DomFeedbackBindingHandle,
+	type DomFeedbackFieldBinding,
+	renderFeedbackReportToDom,
+} from "@/presentation/ui/feedback/DomFeedbackBinder.js";

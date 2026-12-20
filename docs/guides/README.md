@@ -66,6 +66,10 @@ Welcome to Bun Graph Database user documentation!
    - Tier 0–3 시퀀스 원장(ASCII `LexoRank`), 5대 논리 원형 · 4단계 워크플로우, `.tsp` 양방향 스키마 빌드/역출력
 12. **[키 설계 가이드 & 키 발급 시스템 구성 가이드](./KEY_DESIGN_AND_ISSUANCE_GUIDE.md)**
    - 4대 키 축 분리, 5대 원형별 채번 매트릭스, 단조 카운터·예약/확정/폐기·멱등성·`@keyRule`·Studio 자동 채번
+13. **[쉬운 실전 사례집: 사내 문서 관리 & 팀/개인 노트](./EASY_USE_CASES_DOCS_AND_NOTES.md)**
+   - 어려운 용어 없이 사내 문서(부서/규정/핸드북/배포대장)와 원자 메모 카드로 바로 시작하는 입문 사례집 (`pnpm run demo:docs-notes`)
+14. **[가독성 스프레드시트 설계 & 양방향 문서 게이트웨이 가이드](./SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md)**
+   - 2계층(사람용 전면·시스템용 후면) 시트 설계 원칙, `.xlsx`/Google Sheets ↔ DB ↔ `.md`/Google Docs 양방향 게이트웨이, 9단계 Verify 게이트, 실전 함정 및 스킬화 아젠다
 
 ### Additional Operations, Usage & Reference Notes
 - **[Usage Guide (English)](./USAGE_GUIDE.md)** & **[Backup & Restore Guide](./BACKUP_RESTORE_GUIDE.md)**

@@ -1,4 +1,15 @@
 import {
+	KO_DEFAULT_FEEDBACK_CATALOG,
+	normalizeErrorFeedback,
+	resolveRemediationLabel,
+	type FeedbackErrorMapper,
+	type FeedbackFieldRule,
+	type FeedbackMessageCatalog,
+	type FeedbackRemediation,
+	type FeedbackReport,
+	type FeedbackResourceMode,
+} from "@/core/feedback/index.js";
+import {
 	applyFieldValidationState,
 	focusFirstInvalidControl,
 	localizeDomainErrorMessage,
@@ -8,11 +19,13 @@ export interface FormFieldValidationOutcome {
 	valid: boolean;
 	message?: string;
 	suggestion?: string;
+	remediation?: FeedbackRemediation;
 	validHint?: string;
 }
 
 export interface FormFieldRegistration {
 	name: string;
+	label?: string;
 	control: HTMLElement;
 	wrapper?: HTMLElement | null;
 	card?: HTMLElement | null;
@@ -21,9 +34,20 @@ export interface FormFieldRegistration {
 	validBadge?: HTMLElement | null;
 	validate: (showEmptyError: boolean) => FormFieldValidationOutcome;
 	applySuggestion?: (suggestedValue: string) => void;
+	suggestionButtonLabel?: string;
 	liveEvent?: "input" | "change";
 	validateOnBlur?: boolean;
 	isPresent?: () => boolean;
+}
+
+export interface FormValidationAspectOptions {
+	form: HTMLFormElement | HTMLElement;
+	errorBanner?: HTMLElement | null;
+	catalog?: FeedbackMessageCatalog;
+	mode?: FeedbackResourceMode;
+	resourceLabel?: string;
+	fieldLabels?: Record<string, string>;
+	errorMappers?: readonly FeedbackErrorMapper[];
 }
 
 export interface ServerErrorFieldRule {
@@ -53,6 +77,8 @@ export interface FormValidationAspect {
 	clearFieldError(name: string): void;
 	clearAllErrors(): void;
 	setBanner(message: string): void;
+	applyServerError(error: unknown): FeedbackReport;
+	setCatalog(nextCatalog: FeedbackMessageCatalog): void;
 	bindSubmit(options: FormSubmitAroundOptions): void;
 }
 
@@ -69,11 +95,13 @@ interface InternalFieldEntry extends FormFieldRegistration {
  *
  * Strictly zero external dependencies and safe under lightweight DOM test mocks.
  */
-export function createFormValidationAspect(options: {
-	form: HTMLFormElement | HTMLElement;
-	errorBanner?: HTMLElement | null;
-}): FormValidationAspect {
+export function createFormValidationAspect(
+	options: FormValidationAspectOptions,
+): FormValidationAspect {
 	const { form, errorBanner } = options;
+	let catalog: FeedbackMessageCatalog =
+		options.catalog ?? KO_DEFAULT_FEEDBACK_CATALOG;
+	const mode: FeedbackResourceMode = options.mode ?? "form";
 	const fields = new Map<string, InternalFieldEntry>();
 
 	if ("noValidate" in form) {
@@ -102,15 +130,40 @@ export function createFormValidationAspect(options: {
 		}
 		if (entry.suggestRow) {
 			entry.suggestRow.replaceChildren();
-			if (!outcome.valid && outcome.suggestion && entry.applySuggestion) {
+			const remediationValue =
+				outcome.remediation?.suggestedValue !== undefined
+					? String(outcome.remediation.suggestedValue)
+					: undefined;
+			const effectiveSuggestion = outcome.suggestion ?? remediationValue;
+			const canApply =
+				Boolean(entry.applySuggestion) || remediationValue !== undefined;
+
+			if (!outcome.valid && effectiveSuggestion && canApply) {
 				entry.suggestRow.hidden = false;
 				const fixBtn = document.createElement("button");
 				fixBtn.type = "button";
 				fixBtn.className = "field-suggestion-btn";
-				fixBtn.textContent = `자동 정리 적용: ${outcome.suggestion}`;
+				if (entry.suggestionButtonLabel) {
+					fixBtn.textContent = entry.suggestionButtonLabel;
+				} else if (outcome.remediation?.label) {
+					fixBtn.textContent = `${outcome.remediation.label}: ${effectiveSuggestion}`;
+				} else if (catalog.locale === "ko" && catalog.tone === "friendly") {
+					fixBtn.textContent = `자동 정리 적용: ${effectiveSuggestion}`;
+				} else {
+					const prefix = resolveRemediationLabel(
+						"replace_text",
+						catalog,
+						"Apply suggestion",
+					);
+					fixBtn.textContent = `${prefix}: ${effectiveSuggestion}`;
+				}
 				fixBtn.addEventListener("click", () => {
-					const fixed = outcome.suggestion ?? "";
-					entry.applySuggestion?.(fixed);
+					const fixed = effectiveSuggestion;
+					if (entry.applySuggestion) {
+						entry.applySuggestion(fixed);
+					} else if ("value" in entry.control) {
+						(entry.control as { value: string }).value = fixed;
+					}
 					validateField(entry.name, true);
 					setBanner("");
 				});
@@ -215,6 +268,83 @@ export function createFormValidationAspect(options: {
 		});
 	};
 
+	const findRegisteredFieldEntry = (
+		fieldName: string,
+		attribute?: string,
+	): InternalFieldEntry | undefined => {
+		if (fields.has(fieldName)) return fields.get(fieldName);
+		if (attribute && fields.has(attribute)) return fields.get(attribute);
+		if (fieldName.startsWith("attributes.")) {
+			const stripped = fieldName.slice("attributes.".length);
+			if (fields.has(stripped)) return fields.get(stripped);
+		}
+		return undefined;
+	};
+
+	const applyServerError = (error: unknown): FeedbackReport => {
+		const fieldRules: FeedbackFieldRule[] = Array.from(fields.values()).map(
+			(entry) => ({
+				field: entry.name,
+				attribute: entry.name,
+				label: entry.label ?? entry.name,
+			}),
+		);
+		const report = normalizeErrorFeedback(error, {
+			fields: fieldRules,
+			mode,
+			catalog,
+			fieldLabels: options.fieldLabels,
+			resourceLabel: options.resourceLabel,
+			errorMappers: options.errorMappers,
+		});
+		for (const issue of report.issues) {
+			const targetEntry = findRegisteredFieldEntry(
+				issue.field,
+				issue.attribute,
+			);
+			if (targetEntry) {
+				renderFieldOutcome(targetEntry, {
+					valid: false,
+					message: issue.message,
+					remediation: issue.remediation,
+				});
+			}
+		}
+		const rawMsg =
+			error instanceof Error
+				? error.message
+				: error !== null &&
+					  typeof error === "object" &&
+					  "message" in error &&
+					  typeof (error as { message?: unknown }).message === "string"
+					? (error as { message: string }).message
+					: String(error);
+		const isStructuredError =
+			error !== null &&
+			typeof error === "object" &&
+			("details" in error ||
+				"context" in error ||
+				"validationErrors" in error ||
+				"errors" in error ||
+				"issues" in error ||
+				"status" in error ||
+				"statusCode" in error);
+		const legacyLocalized = localizeDomainErrorMessage(rawMsg);
+		const hasTypedIssue = report.issues.some((i) => i.code !== "server");
+		const bannerText =
+			catalog !== KO_DEFAULT_FEEDBACK_CATALOG ||
+			isStructuredError ||
+			(hasTypedIssue && legacyLocalized === rawMsg)
+				? report.banner
+				: legacyLocalized;
+		setBanner(bannerText);
+		return report;
+	};
+
+	const setCatalog = (nextCatalog: FeedbackMessageCatalog): void => {
+		catalog = nextCatalog;
+	};
+
 	const bindSubmit = (submitOptions: FormSubmitAroundOptions): void => {
 		form.addEventListener("submit", async (event) => {
 			event.preventDefault();
@@ -222,10 +352,25 @@ export function createFormValidationAspect(options: {
 
 			const check = validateAll(true);
 			if (!check.valid) {
-				setBanner(
-					submitOptions.validationFailedBanner ??
-						"붉게 표시된 입력값을 확인한 뒤 다시 시도해 주세요.",
-				);
+				let failedBanner = submitOptions.validationFailedBanner;
+				if (!failedBanner) {
+					if (mode === "single" || mode === "inline-text") {
+						const firstField = check.invalidFields[0];
+						const firstEntry = firstField ? fields.get(firstField) : undefined;
+						failedBanner =
+							firstEntry?.errorEl?.textContent ||
+							(catalog.locale === "en"
+								? "Please update the text and try again."
+								: "입력 내용을 수정한 뒤 다시 시도해 주세요.");
+					} else if (catalog === KO_DEFAULT_FEEDBACK_CATALOG) {
+						failedBanner = "붉게 표시된 입력값을 확인한 뒤 다시 시도해 주세요.";
+					} else if (catalog.locale === "en") {
+						failedBanner = "Please check the highlighted fields and try again.";
+					} else {
+						failedBanner = "표시된 입력값을 확인한 뒤 다시 시도해 주세요.";
+					}
+				}
+				setBanner(failedBanner);
 				focusFirstInvalidControl(form);
 				return;
 			}
@@ -239,8 +384,8 @@ export function createFormValidationAspect(options: {
 				await submitOptions.run();
 			} catch (error) {
 				const rawMsg = error instanceof Error ? error.message : String(error);
+				const report = applyServerError(error);
 				const localized = localizeDomainErrorMessage(rawMsg);
-				setBanner(localized);
 
 				for (const rule of submitOptions.serverErrorRules ?? []) {
 					if (!rule.match.test(rawMsg)) continue;
@@ -253,7 +398,9 @@ export function createFormValidationAspect(options: {
 				}
 
 				focusFirstInvalidControl(form);
-				submitOptions.onError?.(localized, error);
+				const reportedMessage =
+					errorBanner?.textContent || report.banner || localized;
+				submitOptions.onError?.(reportedMessage, error);
 			} finally {
 				if (submitBtn) {
 					submitBtn.disabled = false;
@@ -277,6 +424,8 @@ export function createFormValidationAspect(options: {
 		clearFieldError,
 		clearAllErrors,
 		setBanner,
+		applyServerError,
+		setCatalog,
 		bindSubmit,
 	};
 }

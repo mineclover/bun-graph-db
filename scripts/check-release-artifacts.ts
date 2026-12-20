@@ -257,6 +257,36 @@ function main(): void {
 		}
 	}
 
+	const feedbackGraph = walkBundleGraph("dist/feedback/index.js");
+	if (feedbackGraph.filesWalked === 0) {
+		failures.push("dist/feedback/index.js does not exist");
+	}
+	if (feedbackGraph.nodeImports.length > 0) {
+		failures.push(
+			`dist/feedback/index.js must have 0 node:* imports: ${feedbackGraph.nodeImports.join(", ")}`,
+		);
+	}
+	if (feedbackGraph.externalImports.length > 0) {
+		failures.push(
+			`dist/feedback/index.js must have 0 external npm imports: ${feedbackGraph.externalImports.join(", ")}`,
+		);
+	}
+	const feedbackBundlePath = resolve(PROJECT_ROOT, "dist/feedback/index.js");
+	if (existsSync(feedbackBundlePath)) {
+		const fbCode = readFileSync(feedbackBundlePath, "utf8");
+		const unguardedFbProcessLines: number[] = [];
+		for (const [idx, line] of fbCode.split(/\r?\n/).entries()) {
+			if (/\bprocess\.env\b/.test(line) && !line.includes("typeof process")) {
+				unguardedFbProcessLines.push(idx + 1);
+			}
+		}
+		if (unguardedFbProcessLines.length > 0) {
+			failures.push(
+				`dist/feedback/index.js has unguarded process.env references at line(s): ${unguardedFbProcessLines.join(", ")}`,
+			);
+		}
+	}
+
 	if (failures.length > 0) {
 		throw new Error(
 			`Release artifact check failed:\n- ${failures.join("\n- ")}`,
@@ -268,6 +298,9 @@ function main(): void {
 		resolve(PROJECT_ROOT, "dist/embedded/index.js"),
 	).size;
 	const uiBytes = statSync(resolve(PROJECT_ROOT, "dist/ui/index.js")).size;
+	const feedbackBytes = statSync(
+		resolve(PROJECT_ROOT, "dist/feedback/index.js"),
+	).size;
 
 	if (emitManifestPath) {
 		const outPath = resolve(PROJECT_ROOT, emitManifestPath);
@@ -302,6 +335,12 @@ function main(): void {
 					filesWalked: uiGraph.filesWalked,
 					nodeImports: uiGraph.nodeImports,
 					externalImports: uiGraph.externalImports,
+				},
+				feedbackBundle: {
+					bytes: feedbackBytes,
+					filesWalked: feedbackGraph.filesWalked,
+					nodeImports: feedbackGraph.nodeImports,
+					externalImports: feedbackGraph.externalImports,
 				},
 			},
 			null,
