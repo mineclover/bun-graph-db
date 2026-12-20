@@ -690,18 +690,6 @@ mutation { executeTemplate(identifier: "bulk-create-table-nodes", variables: {..
 
 ### 🔧 동적 템플릿 실행 방법
 
-#### 스크립트를 통한 실행
-```bash
-# 템플릿 생성
-bun run scripts/table-crud-templates.ts create
-
-# CRUD 워크플로우 테스트
-bun run scripts/table-crud-templates.ts test
-
-# 전체 실행 (템플릿 생성 + 테스트)
-bun run scripts/table-crud-templates.ts full
-```
-
 #### GraphQL을 통한 직접 실행
 ```graphql
 mutation ExecuteDynamicTemplate {

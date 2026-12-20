@@ -32,8 +32,11 @@ interface RunResult {
 }
 
 const SERIAL_UNIT_TESTS = new Set([
-	// These suites mutate process/global state or install module-level mocks.
+	// These suites mutate process/global state, install module-level mocks,
+	// or assert strict wall-clock budgets sensitive to parallel CPU saturation.
+	"tests/unit/agent-hub-m4.test.ts",
 	"tests/unit/benchmark-hotpaths.test.ts",
+	"tests/unit/company-docs-and-notes-gateway.test.ts",
 	"tests/unit/google-tools-http-sheets-adapter.test.ts",
 	"tests/unit/mcp-internal-bridge.test.ts",
 	"tests/unit/rest-api-controllers.test.ts",

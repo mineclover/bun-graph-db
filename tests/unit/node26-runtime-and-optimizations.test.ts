@@ -94,27 +94,33 @@ describe('SQLiteBackupService hardening', () => {
       async close() {},
     } as unknown as IDatabaseConnection
 
-    const service = new SQLiteBackupService(connection, createSilentLogger())
+    const originalCwd = process.cwd()
+    process.chdir(dir)
+    try {
+      const service = new SQLiteBackupService(connection, createSilentLogger())
 
-    const quotedPath = join(dir, "o'reilly-backup.sqlite")
-    const result = await service.createBackup({
-      outputPath: quotedPath,
-      compress: true,
-      validate: true,
-    })
+      const quotedPath = join(dir, "o'reilly-backup.sqlite")
+      const result = await service.createBackup({
+        outputPath: quotedPath,
+        compress: true,
+        validate: true,
+      })
 
-    expect(result.success).toBe(true)
-    expect(result.backupPath).toBe(`${quotedPath}.gz`)
-    expect(existsSync(result.backupPath)).toBe(true)
-    expect(executedSql[0]).toContain("o''reilly-backup.sqlite")
+      expect(result.success).toBe(true)
+      expect(result.backupPath).toBe(`${quotedPath}.gz`)
+      expect(existsSync(result.backupPath)).toBe(true)
+      expect(executedSql[0]).toContain("o''reilly-backup.sqlite")
 
-    const nulResult = await service.createBackup({
-      outputPath: join(dir, 'bad\0path.sqlite'),
-      compress: false,
-      validate: true,
-    })
-    expect(nulResult.success).toBe(false)
-    expect(nulResult.errors.length).toBeGreaterThan(0)
+      const nulResult = await service.createBackup({
+        outputPath: join(dir, 'bad\0path.sqlite'),
+        compress: false,
+        validate: true,
+      })
+      expect(nulResult.success).toBe(false)
+      expect(nulResult.errors.length).toBeGreaterThan(0)
+    } finally {
+      process.chdir(originalCwd)
+    }
   })
 })
 

@@ -33,7 +33,6 @@ import { Attribute } from '@/domain/entities/Attribute.js'
 import type { IAttributeRepository } from '@/domain/repositories/IAttributeRepository.js'
 import type { IAttributeTypeRepository } from '@/domain/repositories/IAttributeTypeRepository.js'
 import type { IQueryTemplateRepository } from '@/domain/repositories/IQueryTemplateRepository.js'
-import { createContainer } from '@/infrastructure/container/ContainerBootstrap.js'
 import { createPortableGraphNode } from '@/infrastructure/container/PortableBootstrap.js'
 import { createGraphDbRuntimeSurface } from '@/infrastructure/container/RuntimeSurfaceFactory.js'
 import { RepositoryTokens } from '@/infrastructure/container/tokens/RepositoryTokens.js'
@@ -217,7 +216,6 @@ describe('SSOT & AOP Architecture Consolidation', () => {
 
   test('createGraphDbRuntimeSurface exposes unified IA/Memory MCP tools, REST router, and resource access resolver', async () => {
     const db = new Database(':memory:')
-    const container = await createContainer()
     // Build an isolated in-memory portable surface via createPortableGraphNode's container helper pattern
     const node = await createPortableGraphNode(db, { databaseLabel: ':memory:' })
 
@@ -273,7 +271,6 @@ describe('SSOT & AOP Architecture Consolidation', () => {
       }
     } finally {
       await node.dispose()
-      await container.dispose().catch(() => undefined)
     }
   })
 

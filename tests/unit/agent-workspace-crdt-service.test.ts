@@ -88,7 +88,10 @@ afterEach(() => {
 		openDatabases.pop()?.close();
 	}
 	while (tempDirs.length > 0) {
-		rmSync(tempDirs.pop()!, { recursive: true, force: true });
+		const tempDir = tempDirs.pop();
+		if (tempDir) {
+			rmSync(tempDir, { recursive: true, force: true });
+		}
 	}
 });
 

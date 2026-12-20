@@ -154,6 +154,20 @@ describe('SQLiteBackupService', () => {
 
       expect(result.totalCount).toBe(0)
       expect(result.fileBackups).toEqual([])
+      expect(existsSync(testBackupDir)).toBe(false)
+    })
+
+    test('should not create backup directory eagerly on construction or read-only calls', async () => {
+      rmSync(testBackupDir, { recursive: true, force: true })
+
+      const lazyService = new SQLiteBackupService(mockDb, mockLogger)
+      expect(existsSync(testBackupDir)).toBe(false)
+
+      const list = await lazyService.listBackups()
+      const metrics = await lazyService.getMetrics()
+      expect(list.totalCount).toBe(0)
+      expect(metrics.totalBackups).toBe(0)
+      expect(existsSync(testBackupDir)).toBe(false)
     })
 
     test('should sort backups by creation date', async () => {

@@ -33,9 +33,7 @@ export class SQLiteBackupService {
   constructor(
     private readonly db: IDatabaseConnection,
     private readonly logger: ILogger,
-  ) {
-    this.ensureBackupDirectory()
-  }
+  ) {}
 
   /**
    * Create a full database backup
@@ -574,6 +572,7 @@ export class SQLiteBackupService {
       const successCount = metrics.totalBackups - metrics.failedBackups.length
       metrics.successRate = (successCount / metrics.totalBackups) * 100
 
+      this.ensureBackupDirectory()
       await writeFile(this.metricsPath, JSON.stringify(metrics, null, 2))
     } catch (error) {
       this.logger.warn('Failed to update backup metrics', toErrorMeta(error))
