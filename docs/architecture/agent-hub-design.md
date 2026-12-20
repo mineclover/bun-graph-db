@@ -91,7 +91,7 @@ flowchart TB
 
 | 구성 요소 | 책임 | 하지 않는 것 |
 |---|---|---|
-| 미러 | 공간 루트를 스캔·감시해 경로 색인을 현재 트리와 맞춘다. `.gitignore`와 공간 제외 목록을 따른다. 파일을 쓰지 않는다. | 내용 저장, 쓰기 주체 추정 |
+| 미러 | 공간 루트를 스캔·감시해 경로 색인을 현재 트리와 맞춘다. `.gitignore`(1 MiB 이하 일반 파일만 적용하고, 1 MiB를 초과하거나 심볼릭 링크인 파일은 건너뛴다)와 공간 제외 목록을 따른다. 파일을 쓰지 않는다. | 내용 저장, 쓰기 주체 추정 |
 | 경로 색인 | 경로 ↔ 노드 id 변환, 조상·자손 조회, 경로 노드 생성·삭제·이동. | 점유 판정 |
 | 경로 점유 서비스 | 경로 범위 점유의 겹침 판정, 기존 claim/락 API로의 변환, 훅 판정(`check`). | 파일 쓰기 |
 | 게이트웨이 | 경로 중심 REST·MCP 계약, 인증(기존 `AccessControl`), SSE. | 비즈니스 규칙 |
@@ -107,12 +107,15 @@ flowchart TB
 CREATE TABLE hub_spaces (
   table_id     INTEGER PRIMARY KEY REFERENCES tables(id) ON DELETE CASCADE,
   root_path    TEXT NOT NULL UNIQUE,   -- 절대 경로, 실재 경로(realpath)로 정규화
+  source_root_path TEXT,               -- 등록 시 입력한 원본 루트 경로 별칭(선택)
   mode         TEXT NOT NULL DEFAULT 'advisory' CHECK (mode IN ('advisory','enforce')),
   ignore_globs TEXT NOT NULL DEFAULT '[]',  -- JSON 배열, .gitignore에 더해 적용
   require_lease INTEGER NOT NULL DEFAULT 0 CHECK (require_lease IN (0, 1)),
   created_at   TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 ```
+
+`ensureSchema()`는 기존 `hub_spaces`에 `require_lease`와 `source_root_path` 컬럼이 없으면 `PRAGMA table_info(hub_spaces)` 확인 후 `ALTER TABLE`로 멱등하게 추가하고, 저장된 `source_root_path` 별칭을 다시 읽는다. 그래서 재시작 뒤에도 `/tmp`와 `/private/tmp` 같은 OS 별칭 경로를 같은 공간으로 해석하고, 별칭 fallback에서도 공간 루트 아래 심볼릭 링크 성분은 대상 경로로 접지 않고 `PATH_OUTSIDE_SPACE`로 거부한다.
 
 `AGENT_HUB_FAIL_CLOSED`, `AGENT_HUB_INJECT_CONTEXT`, `AGENT_HUB_SPACE` 같은 훅 동작 설정은 `hub_spaces` 컬럼이 아니라 환경 변수다. 공간별 설정은 위 `mode`, `ignore_globs`, `require_lease` 컬럼이 담당한다.
 
@@ -216,7 +219,7 @@ stateDiagram-v2
 - `paths[]`는 한 트랜잭션으로 처리한다. 하나라도 충돌하면 아무것도 잡지 않는다.
 - `GET /api/hub/tree`와 MCP `hub_tree`는 노드 트리에 더해 `occupancy` 롤업을 additive 필드로 싣는다: 살아 있는 `claims`, `plans`, `locks`, `claimCount`/`planCount`/`lockCount`와 경로별 `direct*`/`subtree*` 카운트.
 - `POST /api/hub/plan`·`claim`·`check`와 MCP `hub_plan`·`hub_claim`·`hub_check`는 `properties` 대신 또는 함께 `anchors`를 받아 앵커 겹침 규칙을 적용한다. `claim`은 `anchorSnapshots`(단일/평면) 또는 다중 경로별 `anchorSnapshotsByPath`를 받으며, 스냅숏을 생략하면 REST·MCP 모두 `SpaceMirror.extractAnchors`로 현재 파일 앵커 해시를 캡처한다.
-- `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`(REST·MCP 공통)는 미러의 `resolveValidatedTreePath`/`resolveSpaceForValidatedPath`로 공간 루트와 경로의 실재 경로·심볼릭 링크 포함 여부를 검증하고, 탈출·심볼릭 링크 루트는 `PATH_OUTSIDE_SPACE`로 거부한다.
+- `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`(REST·MCP 공통)는 미러의 `resolveValidatedTreePath`/`resolveSpaceForValidatedPath`로 공간 루트와 경로의 실재 경로·심볼릭 링크 포함 여부를 검증하고, 탈출·심볼릭 링크 루트는 `PATH_OUTSIDE_SPACE`로 거부한다. 루트 별칭 fallback에서도 공간 루트 아래 심볼릭 링크 성분을 대상 경로로 접지 않고 거부한다.
 - 허브 라우트와 MCP 경로 검증은 미러 포트를 필수로 요구한다. REST 처리기는 미러 없이 구성할 수 없고, MCP `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`·`hub_context`는 `McpHubServices.mirror`가 없으면 fail-closed로 `PATH_VALIDATION_UNAVAILABLE`을 반환한다.
 - `properties`·`anchors`를 생략하면 기본 `["*"]`로 간주하지만, 명시적으로 빈 배열(`[]`)을 보내거나 공백만 있는 항목을 포함하면 `400 VALIDATION_ERROR`로 거부한다.
 
@@ -252,7 +255,7 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 
 ### 7.4 Git 훅
 
-`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. `git diff --cached --name-status --find-copies-harder -z`로 이름 변경(R)·복사(C) 항목을 파싱해 이전 경로(삭제)는 `op: "delete"`, 나머지 대상 경로는 `op: "write"`로 검사한다. `check`가 HTTP 400/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증/권한 거부 등)으로 응답하면 `DENY` 메시지를 출력하고 종료 코드 1로 커밋을 막으며, 네트워크 오류·시간 초과·5xx·읽을 수 없는 200 응답은 경고 후 fail-open으로 통과시킨다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
+`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. `git diff --cached --name-status --diff-filter=ACMRDT --find-copies-harder -z`로 이름 변경(R)·복사(C)·타입 변경(T) 항목을 파싱해 이전 경로(삭제)는 `op: "delete"`, 나머지 대상 경로(복사(C)·타입 변경(T) 포함)는 `op: "write"`로 검사한다. `check`가 HTTP 400/401/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증 실패, 권한 거부 등)이나 `404` 가운데 코드가 `SPACE_NOT_FOUND`가 아닌 응답(`not_found` 표 범위 은닉 거부 등)으로 응답하면 `DENY` 메시지를 출력하고 종료 코드 1로 커밋을 막으며, 네트워크 오류·시간 초과·5xx·`404 SPACE_NOT_FOUND`·200 응답이 JSON 객체가 아니거나 배열이거나 `decision`이 `allow`/`warn`/`deny`가 아닌 경우는 경고 후 fail-open으로 통과시킨다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
 
 ### 7.5 이벤트
 
