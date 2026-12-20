@@ -2,13 +2,13 @@
 docType: explanation
 sourceLocale: ko
 canonical: false
-status: proposal
+status: implemented
 owner: "Bun Graph DB maintainers"
 ---
 
-# 에이전트 허브 기본 구성 설계 (제안)
+# 에이전트 허브 기본 구성 설계
 
-> **상태: 제안.** 아직 구현되지 않았다. 각 단계는 [8. 단계별 구현 계획](#8-단계별-구현-계획)의 완료 조건을 테스트로 보인 뒤에 구현됨으로 바꾼다.
+> **상태: 구현됨 (M1~M5).** 각 단계의 구현 파일·검증 테스트·기준선은 [8. 단계별 구현 계획](#8-단계별-구현-계획)을, 현재 운영 절차는 [운영 및 관리 가이드](../guides/OPERATIONS_GUIDE.md)를, 성능 모니터링·QA 기능 리스트와 평가 기준은 [성능 모니터링 및 QA 전문 영역](../qa/README.md)을 따른다.
 > 이 문서는 구현을 맡는 사람·에이전트가 위에서부터 읽고 그대로 착수할 수 있도록 결정 → 구조 → 계약 → 단계 순서로 쓴다.
 
 ## 1. 목적과 범위

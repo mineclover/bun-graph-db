@@ -1,0 +1,101 @@
+---
+docType: reference
+sourceLocale: ko
+canonical: true
+lastVerified: "2026-12-20"
+owner: "Bun Graph DB maintainers"
+sources:
+  - docs/architecture/agent-hub-design.md
+  - src/presentation/http/observability/MetricsRegistry.ts
+  - scripts/benchmark-hub-scan.ts
+  - scripts/benchmark-hotpaths.ts
+  - scripts/test-lanes.ts
+tests:
+  - tests/unit/agent-hub-m1.test.ts
+  - tests/unit/agent-hub-m2.test.ts
+  - tests/unit/agent-hub-m3.test.ts
+  - tests/unit/agent-hub-m4.test.ts
+  - tests/unit/agent-hub-m5.test.ts
+  - tests/unit/benchmark-hotpaths.test.ts
+---
+
+# 성능 모니터링 및 QA 평가 기준
+
+이 문서는 에이전트 허브(M1~M5)와 Bun Graph DB 런타임의 **정량 평가 기준(SLI/SLO)**, **6대 릴리스 품질 게이트(G1~G6)**, **성능 회귀 판정 규칙**, **결함 심각도 및 Go/No-Go 규칙**을 정의한다.
+
+---
+
+## 1. 성능 SLI / SLO 목표 및 판정 임계값
+
+목표값은 [에이전트 허브 설계 §9](../architecture/agent-hub-design.md#9-비기능-요구)(공간당 10만 경로, 동시 에이전트 50, 이벤트→보기 200ms 이내)와 실측 베이스라인을 근거로 한다.
+
+| SLI ID | 지표 | 측정 조건 | Pass (목표) | Warn (주의) | Fail (차단) | 측정 수단 / 상태 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `SLI-01` | 10만 경로 초기 스캔 시간 (`scanMs`) | 200 dirs × 500 files, `node:sqlite`, `autoWatch: false` | ≤ 15,000ms | 15,001 ~ 25,000ms | > 25,000ms | `scripts/benchmark-hub-scan.ts` (실측: 12,303~13,553ms) |
+| `SLI-02` | 10만 경로 스캔 피크 RSS | `SLI-01` 동일 | ≤ 512 MiB | 513 ~ 768 MiB | > 768 MiB | `benchmark-hub-scan.ts` (실측: 358.4~371.3 MiB) |
+| `SLI-03` | 증분 감시 단일 파일 반영 지연 (p95) | 10만 경로 공간에서 단일 create/modify/delete/move | ≤ 200ms (debounce 80ms 포함) | 201 ~ 400ms | > 400ms | `PM-04` + `QA-06` (`PLANNED`) |
+| `SLI-04` | `PreToolUse` 훅 종단 지연 (p95) | 로컬 HTTP loopback, 1개 공간, `POST /api/hub/check` | ≤ 50ms | 51 ~ 150ms | > 150ms | `PM-03` (`PLANNED`; 현재 해시 시간만 계측) |
+| `SLI-05` | `HubTreeState` 1만 경로 초기 로드 (`loadSnapshotMs`) | 10,000 노드 스냅숏 | ≤ 100ms (현재 테스트 상한 1,500ms) | 101 ~ 500ms | > 1,500ms | `agent-hub-m4.test.ts` (실측: 7.788~8.933ms) |
+| `SLI-06` | `HubTreeState` 1만 경로 전체 펼침+평탄화 | `expandAll()` + `visibleRows()` | ≤ 100ms (현재 상한 2,000ms) | 101 ~ 300ms | > 2,000ms | `agent-hub-m4.test.ts` (실측: 60.33~78.895ms) |
+| `SLI-07` | `HubTreeState` 1만 경로 경로 검색 (`searchMs`) | 대소문자 무시 부분 일치 + 조상 유지 | ≤ 20ms (현재 상한 1,500ms) | 21 ~ 100ms | > 1,500ms | `agent-hub-m4.test.ts` (실측: 2.515~4.21ms) |
+| `SLI-08` | `HubTreeState` 1만 경로 라이브 갱신 주기 (p50 / p95) | 200회 혼합 이벤트(`write`/`claim`/`path`) | p50 ≤ 5ms, p95 ≤ 16ms | p50 ≤ 16ms, p95 ≤ 32ms | p50 > 16ms 또는 avg > 32ms | `agent-hub-m4.test.ts` (실측: p50 1.442~2.18ms, p95 10.346~14.816ms) |
+| `SLI-09` | `/studio/hub` 1만 경로 DOM 행 가상화 상한 | 10,001 경로 전체 펼침 상태 브라우저 뷰포트 | DOM 행 ≤ 80 (총 요소 ≤ 200) | 81 ~ 150 | > 150 | `ego-browser` 실측: 45행 / 총 92요소 (`QA-08` 자동화 예정) |
+| `SLI-10` | 브라우저 스크롤/갱신 프레임 드롭률 | 비스로틀 포그라운드 탭, 1만 경로 60Hz 스크롤 | >25ms 드롭 ≤ 5%, Long Task(>50ms) 0건 | 5~15% | > 15% 또는 Long Task ≥ 3건 | `QA-08` (`PLANNED`) |
+| `SLI-11` | 이벤트 발생→보기 반영 지연 (p95) | 서버 `WorkspaceEventBus` → SSE → DOM `rAF` | ≤ 200ms | 201 ~ 500ms | > 500ms | `PM-09` (`PLANNED`) |
+| `SLI-12` | 50 동시 에이전트 경합 무결성 | `plan`/`claim`/`check`/`complete` 동시 부하 | 원자성 위반 0건, `SQLITE_BUSY` 0건, p95 ≤ 100ms | p95 101 ~ 250ms | 위반 ≥ 1건 또는 오류율 > 0% | `QA-07` (`PLANNED`) |
+| `SLI-13` | 중첩 공간 공유 OS 감시자 비율 | 루트 + N개 하위 공간 | `activeOsWatchers === 1`, `reusedWatchers === N` | — | > 1 | `agent-hub-m5.test.ts` (`IMPLEMENTED`) |
+| `SLI-14` | 허브 다운 시 훅 fail-open 성공률 | 연결 불가 포트/타임아웃 | 100% exit 0 (명시 `failClosed` 제외) | — | < 100% | `agent-hub-m3.test.ts` (`IMPLEMENTED`) |
+
+---
+
+## 2. 회귀 판정 규칙 (베이스라인 비교)
+
+코어 핫패스([benchmark-hotpaths.ts](../../scripts/benchmark-hotpaths.ts))와 동일한 이중 임계값 원칙을 허브 베이스라인에도 적용한다.
+
+- **경고/실패 동시 조건**:
+  - 중앙값(median) 회귀 > **15%** AND 절대 증가분 `deltaMs >= 5ms`
+  - 또는 p95 회귀 > **20%** AND 절대 증가분 `deltaMs >= 5ms`
+- **노이즈 억제**: `deltaMs < 5ms`인 미세 흔들림은 실패로 판정하지 않는다.
+- **메모리 회귀**: 피크 RSS > 베이스라인 대비 **+20%** AND `>= +32 MiB`이면 경고, `SLI-02` 상한 초과 시 차단.
+- **CI 적용**: 베이스라인 JSON 파일은 `docs/qa/baselines/`에 버전 관리하고, 변경 PR은 `--baseline <file> --enforce`로 판정한다(`PM-08`).
+
+---
+
+## 3. 6대 릴리스 품질 게이트 (`G1`~`G6`)
+
+| 게이트 | 이름 | 검증 명령 / 기준 | 통과 조건 |
+| --- | --- | --- | --- |
+| `G1` | 정적 · 문서 · 빌드 · 이식성 | `pnpm run check:static` · `pnpm run release:check` · `biome lint --error-on-warnings <변경 파일>` | 오류·경고 0건, `dist/core`·`dist/embedded`·`dist/ui`의 `node:*` import 0개, 정본 문서 깨진 링크 0개 |
+| `G2` | 테스트 레인 무결성 | `pnpm run test:lanes:audit` · `test:parallel-safe` · `test:serial-only` · `test:e2e` | 미분류/중복 파일 0개, 모든 레인 100% PASS |
+| `G3` | 보안 · 경계 · 권한 | M1~M5 경로 탈출·심볼릭 링크·`AccessControl` 테스트 (+ `QA-10`) | `..`·절대경로·형제 접두사·심볼릭 링크 탈출 100% `400 PATH_OUTSIDE_SPACE`, 교차 공간 비인가 접근 0건 |
+| `G4` | 원자성 · 수명주기 · 복구 | 다중 경로 claim 롤백, TTL 만료, `SessionEnd` 일괄 abort, `close`/`dispose`, `require_lease` 업그레이드 | 부분 claim·롤백 이벤트 유출 0건, 잔류 타이머/감시자 0건 |
+| `G5` | MCP · Hook · Git 규약 | `pnpm run check:mcp-spec` · `bin/agent-hub-hook` · `scripts/hub-pre-commit` 테스트 | `enforce` 차단 및 `holderId` 사유 출력, 오프라인 fail-open 100%, `tools/list` 스키마/annotation 완전성 |
+| `G6` | UI 가상화 · 성능 기준선 | `agent-hub-m4.test.ts` + 실브라우저 `/studio/hub` 점검 (+ `QA-08`) | 접힌 디렉터리 하위 충돌 롤업 표시, 1만 경로 DOM 행 ≤ 80, 콘솔 오류 0건, `SLI-01..SLI-12` 실패 0건 |
+
+---
+
+## 4. 결함 심각도 및 Go / No-Go 규칙
+
+| 심각도 | 정의 | 릴리스 판정 |
+| --- | --- | --- |
+| `S0` (Blocker) | 데이터 손실, 부분 claim으로 인한 원자성 파괴, 경로/권한 탈출, 서버 크래시, `node:*` 이식성 위반 | **No-Go** (즉시 수정 필수) |
+| `S1` (Major) | 핵심 API 500 오류(예: `DEF-01` 범용 속성 API 불일치), 강제 모드 미차단, 10만 경로 감시 퇴행(전체 재스캔), `SLI-*` Fail 초과 | **No-Go** (예외 승인 시에만 완화·이슈 연결) |
+| `S2` (Minor) | UI 중복 표기(`DEF-02`), 지표 범위 과소 보고(`DEF-03`), 병렬 테스트 간헐 플래키(`DEF-04`), 자동 게이트 미연결(`DEF-05`, `DEF-06`) | 조건부 Go (후속 작업 백로그 등록) |
+| `S3` (Cosmetic) | 문서 상태 문구 불일치, 비기능 문구 다듬기 | Go (정기 정비) |
+
+### Go 판정 조건
+1. `G1`~`G5` 100% PASS (UI 변경 시 `G6` 필수).
+2. 미해결 `S0` **0건**.
+3. 미해결 `S1`은 **0건**이거나 명시적 범위 경계와 완화 계획이 문서화되어 있어야 한다(현재 `DEF-01`은 허브 전용 REST/MCP 경로에 영향이 없으나 범용 속성 API 통합 전 해결 필요).
+
+---
+
+## 5. 현재 기록된 기준선 스냅숏
+
+### M1 10만 경로 초기 스캔 (`scripts/benchmark-hub-scan.ts`)
+- 환경: 200 dirs × 500 files (총 100,000 파일 + 200 디렉터리 + 루트 `""` = 100,201 노드), `createTestContainer()` 인메모리 `node:sqlite`, `PRAGMA foreign_keys=ON`, `autoWatch: false`.
+- 기록 결과: `{"paths":100201,"dirs":200,"files":100000,"skipped":0,"scanMs":12303,"totalMs":21774,"rssMb":371.3}` (재실측 범위: `scanMs` 12,303~13,553ms, `rssMb` 358.4~371.3 MiB).
+
+### M4 1만 경로 `HubTreeState` (`tests/unit/agent-hub-m4.test.ts`)
+- 기록 결과: `{"nodes":10000,"loadSnapshotMs":7.788,"expandAllVisibleRowsMs":60.33,"collapseAllMs":0.037,"searchMs":2.515,"liveUpdatesMs":1011.011,"liveUpdatesCount":200,"avgUpdateCycleMs":5.055,"medianUpdateCycleMs":1.871,"p95UpdateCycleMs":13.406,"visibleRowsAfterExpand":10000,"searchMatchedRows":99,"finalNodeCount":10132,"finalActiveClaims":67}`.
+- 브라우저 가상화 실측 (`ego-browser`, 10,001 경로 전체 펼침): DOM 행 `45`, 총 DOM 요소 `92`. 비스로틀 포그라운드 프레임 드롭 자동 측정은 `QA-08`로 이관한다.
