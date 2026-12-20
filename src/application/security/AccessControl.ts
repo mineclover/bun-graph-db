@@ -88,6 +88,16 @@ export interface ExternalResourceAccessResolver {
 	resolveTableIdentity?: (
 		tableIdOrIdentifier: string,
 	) => Promise<{ id: string; identifier: string } | undefined>;
+	/**
+	 * Resolve an Agent Hub `absPath` to its owning space identifier/table ID so
+	 * table-scoped hook and MCP tokens can authorize `check` and `report-write`.
+	 */
+	resolveHubPathTableId?: (absPath: string) => Promise<string | undefined>;
+	/**
+	 * Resolve an Agent Hub claim ID to its owning space table ID so table-scoped
+	 * tokens can authorize `heartbeat`, `complete`, and `abort` without `space`.
+	 */
+	resolveHubClaimTableId?: (claimId: string) => Promise<string | undefined>;
 }
 
 interface RateLimitBucket {
@@ -714,6 +724,10 @@ export async function authorizeExternalRequest(
 		: [];
 	let nodeIds: string[] = [];
 	let relationIds: string[] = [];
+	let hubAbsPathToResolve: string | undefined;
+	let hubClaimIdsToResolve: string[] = [];
+	let hubHasInvalidClaimId = false;
+	let hubPendingScopeResolution = false;
 	let unresolvedTableScopedResource = false;
 	let requiresGlobalScope = isSchema;
 	let graphqlComplexity: number | undefined;
@@ -735,6 +749,10 @@ export async function authorizeExternalRequest(
 				payload.method === "tools/call" &&
 				typeof toolName === "string" &&
 				toolName.startsWith("workspace_");
+			const isHubTool =
+				payload.method === "tools/call" &&
+				typeof toolName === "string" &&
+				toolName.startsWith("hub_");
 			action =
 				payload.method === "tools/call"
 					? toolAccess?.action || "admin"
@@ -744,7 +762,8 @@ export async function authorizeExternalRequest(
 			requiresGlobalScope = Boolean(
 				payload.method === "tools/call" && toolAccess?.scope === "global",
 			);
-			nodeIds = isWorkspaceTool ? [] : collectNodeIds(argumentsValue);
+			nodeIds =
+				isWorkspaceTool || isHubTool ? [] : collectNodeIds(argumentsValue);
 			if (
 				isWorkspaceTool &&
 				toolAccess?.scope === "table" &&
@@ -762,9 +781,52 @@ export async function authorizeExternalRequest(
 					unresolvedTableScopedResource = true;
 				}
 			}
+			if (isHubTool && typeof toolName === "string" && isRecord(argumentsValue)) {
+				const rawSpace =
+					typeof argumentsValue.space === "string"
+						? argumentsValue.space.trim()
+						: "";
+				if (rawSpace) {
+					requestedTableIds = uniqueStrings([...requestedTableIds, rawSpace]);
+				}
+				if (
+					toolName === "hub_check" &&
+					requestedTableIds.length === 0 &&
+					typeof argumentsValue.absPath === "string" &&
+					argumentsValue.absPath.trim().length > 0 &&
+					resourceResolver?.resolveHubPathTableId
+				) {
+					hubAbsPathToResolve = argumentsValue.absPath.trim();
+					hubPendingScopeResolution = true;
+				}
+				const isHubClaimLifecycle =
+					toolName === "hub_heartbeat" ||
+					toolName === "hub_complete" ||
+					(toolName === "hub_abort" && argumentsValue.all !== true);
+				if (
+					isHubClaimLifecycle &&
+					Array.isArray(argumentsValue.claimIds) &&
+					argumentsValue.claimIds.length > 0 &&
+					resourceResolver?.resolveHubClaimTableId
+				) {
+					const parsed = collectHubClaimIds(argumentsValue.claimIds);
+					hubClaimIdsToResolve = parsed.claimIds;
+					hubHasInvalidClaimId = parsed.hasInvalid;
+					hubPendingScopeResolution = true;
+				}
+				if (
+					toolName === "hub_abort" &&
+					argumentsValue.all === true &&
+					requestedTableIds.length === 0
+				) {
+					requiresGlobalScope = true;
+				}
+			}
 			if (
 				payload.method === "tools/call" &&
 				toolAccess?.scope === "table" &&
+				!requiresGlobalScope &&
+				!hubPendingScopeResolution &&
 				requestedTableIds.length === 0 &&
 				nodeIds.length === 0
 			) {
@@ -802,6 +864,39 @@ export async function authorizeExternalRequest(
 		nodeIds = apiAccess.nodeIds;
 		relationIds = apiAccess.relationIds;
 		requiresGlobalScope = apiAccess.requiresGlobalScope;
+		const upperMethod = request.method.toUpperCase();
+		if (
+			upperMethod === "POST" &&
+			pathname.startsWith("/api/hub/") &&
+			isRecord(jsonPayload)
+		) {
+			if (
+				(pathname === "/api/hub/check" ||
+					pathname === "/api/hub/report-write") &&
+				requestedTableIds.length === 0 &&
+				typeof jsonPayload.absPath === "string" &&
+				jsonPayload.absPath.trim().length > 0 &&
+				resourceResolver?.resolveHubPathTableId
+			) {
+				hubAbsPathToResolve = jsonPayload.absPath.trim();
+				hubPendingScopeResolution = true;
+			}
+			const isRestHubClaimLifecycle =
+				pathname === "/api/hub/heartbeat" ||
+				pathname === "/api/hub/complete" ||
+				(pathname === "/api/hub/abort" && jsonPayload.all !== true);
+			if (
+				isRestHubClaimLifecycle &&
+				Array.isArray(jsonPayload.claimIds) &&
+				jsonPayload.claimIds.length > 0 &&
+				resourceResolver?.resolveHubClaimTableId
+			) {
+				const parsed = collectHubClaimIds(jsonPayload.claimIds);
+				hubClaimIdsToResolve = parsed.claimIds;
+				hubHasInvalidClaimId = parsed.hasInvalid;
+				hubPendingScopeResolution = true;
+			}
+		}
 	}
 
 	if (resourceResolver?.resolveNodeTableId && nodeIds.length > 0) {
@@ -842,6 +937,55 @@ export async function authorizeExternalRequest(
 		} else {
 			action = "admin";
 			requiresGlobalScope = true;
+		}
+	}
+
+	if (hubAbsPathToResolve !== undefined && resourceResolver?.resolveHubPathTableId) {
+		const resolvedTableId =
+			await resourceResolver.resolveHubPathTableId(hubAbsPathToResolve);
+		if (resolvedTableId) {
+			requestedTableIds = uniqueStrings([
+				...requestedTableIds,
+				resolvedTableId,
+			]);
+			requiresGlobalScope = false;
+			if (isApi && pathname === "/api/hub/report-write") {
+				action = "write";
+			}
+		} else {
+			unresolvedTableScopedResource = true;
+			requiresGlobalScope = false;
+		}
+	}
+
+	if (hubHasInvalidClaimId) {
+		unresolvedTableScopedResource = true;
+		requiresGlobalScope = false;
+	} else if (
+		hubClaimIdsToResolve.length > 0 &&
+		resourceResolver?.resolveHubClaimTableId
+	) {
+		const resolved = await Promise.all(
+			hubClaimIdsToResolve.map(async (claimId) => ({
+				claimId,
+				tableId: await resourceResolver.resolveHubClaimTableId?.(claimId),
+			})),
+		);
+		const resolvedTableIds = resolved.flatMap(({ tableId }) =>
+			tableId ? [tableId] : [],
+		);
+		requestedTableIds = uniqueStrings([
+			...requestedTableIds,
+			...resolvedTableIds,
+		]);
+		if (resolved.some(({ tableId }) => !tableId)) {
+			unresolvedTableScopedResource = true;
+			requiresGlobalScope = false;
+		} else {
+			requiresGlobalScope = false;
+			if (isApi && request.method.toUpperCase() === "POST") {
+				action = "write";
+			}
 		}
 	}
 
@@ -1488,6 +1632,22 @@ function classifyApiAccess(
 		relationIds: requestedRelationIds,
 		requiresGlobalScope: isHubHookTelemetry ? false : !hasScope,
 	};
+}
+
+function collectHubClaimIds(values: unknown[]): {
+	claimIds: string[];
+	hasInvalid: boolean;
+} {
+	const claimIds: string[] = [];
+	let hasInvalid = false;
+	for (const entry of values) {
+		if (typeof entry !== "string" || entry.trim().length === 0) {
+			hasInvalid = true;
+			continue;
+		}
+		claimIds.push(entry.trim());
+	}
+	return { claimIds: uniqueStrings(claimIds), hasInvalid };
 }
 
 function uniqueStrings(values: string[]): string[] {

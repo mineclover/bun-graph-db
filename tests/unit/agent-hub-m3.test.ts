@@ -35,6 +35,7 @@ import type {
 } from "@/application/services/WorkspaceEvents.js";
 import { createTestContainer } from "@/infrastructure/container/ContainerBootstrap.js";
 import type { DIContainer } from "@/infrastructure/container/DIContainer.js";
+import { createGraphDbRuntimeSurface } from "@/infrastructure/container/RuntimeSurfaceFactory.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
 import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
@@ -968,6 +969,65 @@ describe("M3 Git pre-commit hook (§7.4)", () => {
 		expect(disabled.status).toBe(0);
 		expect(disabled.stderr).toBe("");
 	});
+
+	it("parses git rename entries and blocks enforce conflicts on the new or old path and trailing staged files (F-06)", async () => {
+		const env = await makeEnv();
+		const root = await initGitRepo();
+		write(root, "src/old.ts", "export const greeting = 'hello world from rename test';\n");
+		write(root, "src/trailing.ts", "trailing");
+		expect(
+			(await runProcess("git", ["add", "src/old.ts", "src/trailing.ts"], {
+				cwd: root,
+				env: cleanEnv({}),
+			})).status,
+		).toBe(0);
+		expect(
+			(await runProcess("git", ["commit", "-m", "initial"], {
+				cwd: root,
+				env: cleanEnv({}),
+			})).status,
+		).toBe(0);
+
+		expect(
+			(await runProcess("git", ["mv", "src/old.ts", "src/renamed.ts"], {
+				cwd: root,
+				env: cleanEnv({}),
+			})).status,
+		).toBe(0);
+		write(root, "src/trailing.ts", "trailing-updated");
+		expect(
+			(await runProcess("git", ["add", "src/trailing.ts"], {
+				cwd: root,
+				env: cleanEnv({}),
+			})).status,
+		).toBe(0);
+
+		const space = env.mirror.registerAndScanSpace({
+			identifier: "git-rename-repo",
+			rootPath: root,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		env.occupancy.claim({
+			space,
+			paths: ["src/renamed.ts", "src/trailing.ts"],
+			agentId: "holder-rename",
+			notice: "holding renamed target and trailing file",
+		});
+
+		const server = await startHubServer(depsFor(env), env.metrics);
+		const denied = await runProcess(process.execPath, [PRE_COMMIT_PATH], {
+			cwd: root,
+			env: cleanEnv({
+				AGENT_HUB_URL: server.url,
+				AGENT_HUB_ID: "commit-agent",
+			}),
+		});
+		expect(denied.status).toBe(1);
+		expect(denied.stderr).toContain("src/renamed.ts");
+		expect(denied.stderr).toContain("src/trailing.ts");
+		expect(denied.stderr).toContain("holder-rename");
+	});
 });
 
 describe("M3 MCP hub_* tools (§7.2)", () => {
@@ -1426,6 +1486,245 @@ describe("M3 access control, portability, and lifecycle", () => {
 			}),
 		);
 		expect(check).toMatchObject({ allowed: true });
+	});
+
+	it("authorizes table-scoped tokens for absPath hook calls and claim lifecycle REST/MCP calls via resourceAccessResolver (F-05)", async () => {
+		const env = await makeEnv();
+		const rootX = makeTempDir("agent-hub-f05-x-");
+		const rootY = makeTempDir("agent-hub-f05-y-");
+		write(rootX, "src/x.ts", "x");
+		write(rootY, "src/y.ts", "y");
+		const spaceX = env.mirror.registerAndScanSpace({
+			identifier: "space-x",
+			rootPath: rootX,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const spaceY = env.mirror.registerAndScanSpace({
+			identifier: "space-y",
+			rootPath: rootY,
+			mode: "enforce",
+			autoWatch: false,
+		}).space;
+		const claimX = env.occupancy.claim({
+			space: spaceX,
+			paths: ["src/x.ts"],
+			agentId: "writer-x",
+		}).claims[0];
+		const claimY = env.occupancy.claim({
+			space: spaceY,
+			paths: ["src/y.ts"],
+			agentId: "writer-y",
+		}).claims[0];
+		if (!claimX || !claimY) {
+			throw new Error("Expected initial claims for space-x and space-y");
+		}
+
+		const surface = await createGraphDbRuntimeSurface(env.container, {
+			graphqlEndpointUrl: "http://127.0.0.1:0/graphql",
+			restApiBaseUrl: "http://127.0.0.1:0/api",
+			port: 0,
+			inProcessFetch: async () => new Response("unused"),
+			hub: {
+				pathIndex: env.pathIndex,
+				occupancy: env.occupancy,
+				metrics: env.metrics,
+			},
+		});
+		try {
+			const control = AccessControl.fromEnvironment({
+				NODE_ENV: "production",
+				BUN_GRAPH_DB_ACCESS_TOKENS: JSON.stringify({
+					writerX: { id: "writer-x", role: "writer", tableIds: ["space-x"] },
+					readerX: { id: "reader-x", role: "reader", tableIds: ["space-x"] },
+					globalWriter: { id: "gw", role: "writer", tableIds: ["*"] },
+				}),
+			});
+			const resolveTool = (name: string, args: unknown) =>
+				surface.mcpServer.resolveToolAccess(name, args);
+			const postJsonReq = (token: string, path: string, body: Record<string, unknown>) =>
+				new Request(`http://localhost${path}`, {
+					method: "POST",
+					headers: {
+						Authorization: `Bearer ${token}`,
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify(body),
+				});
+
+			// REST absPath-only check and report-write inside space-x
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/api/hub/check", {
+						absPath: join(rootX, "src/x.ts"),
+						agentId: "other",
+						op: "write",
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("readerX", "/api/hub/check", {
+						absPath: join(rootX, "src/x.ts"),
+						agentId: "other",
+						op: "write",
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/api/hub/report-write", {
+						absPath: join(rootX, "src/x.ts"),
+						agentId: "writer-x",
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: true });
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("readerX", "/api/hub/report-write", {
+						absPath: join(rootX, "src/x.ts"),
+						agentId: "reader-x",
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 403, code: "forbidden" });
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/api/hub/check", {
+						absPath: join(rootY, "src/y.ts"),
+						agentId: "other",
+						op: "write",
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 404, code: "not_found" });
+
+			// REST lifecycle without space, resolved from claimIds
+			for (const [path, body] of [
+				["/api/hub/heartbeat", { agentId: "writer-x", claimIds: [claimX.claimId] }],
+				[
+					"/api/hub/complete",
+					{
+						agentId: "writer-x",
+						claimIds: [claimX.claimId],
+						handoffSummary: "done",
+					},
+				],
+				["/api/hub/abort", { agentId: "writer-x", claimIds: [claimX.claimId] }],
+				[
+					"/api/hub/abort",
+					{ agentId: "writer-x", all: true, space: "space-x" },
+				],
+			] as const) {
+				expect(
+					await authorizeExternalRequest(
+						control,
+						postJsonReq("writerX", path, body),
+						resolveTool,
+						surface.resourceAccessResolver,
+					),
+					path,
+				).toMatchObject({ allowed: true });
+			}
+
+			// Spoofing space-x with a claim owned by space-y must be rejected
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/api/hub/abort", {
+						agentId: "writer-y",
+						space: "space-x",
+						claimIds: [claimY.claimId],
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 404, code: "not_found" });
+
+			// Unscoped abort all stays global
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/api/hub/abort", {
+						agentId: "writer-x",
+						all: true,
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 403, code: "forbidden" });
+
+			// MCP lifecycle tools are table-scoped and accept claimIds inside the caller's space
+			for (const [name, args] of [
+				["hub_heartbeat", { claimIds: [claimX.claimId] }],
+				["hub_complete", { claimIds: [claimX.claimId], handoffSummary: "done" }],
+				["hub_abort", { claimIds: [claimX.claimId] }],
+				["hub_abort", { all: true, space: "space-x" }],
+				["hub_check", { absPath: join(rootX, "src/x.ts"), op: "write" }],
+			] as const) {
+				expect(
+					await authorizeExternalRequest(
+						control,
+						postJsonReq("writerX", "/mcp", {
+							jsonrpc: "2.0",
+							id: 1,
+							method: "tools/call",
+							params: { name, arguments: args },
+						}),
+						resolveTool,
+						surface.resourceAccessResolver,
+					),
+					`MCP ${name}`,
+				).toMatchObject({ allowed: true });
+			}
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/mcp", {
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: {
+							name: "hub_abort",
+							arguments: { claimIds: [claimY.claimId] },
+						},
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 404, code: "not_found" });
+			expect(
+				await authorizeExternalRequest(
+					control,
+					postJsonReq("writerX", "/mcp", {
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: {
+							name: "hub_abort",
+							arguments: { all: true },
+						},
+					}),
+					resolveTool,
+					surface.resourceAccessResolver,
+				),
+			).toMatchObject({ allowed: false, status: 403, code: "forbidden" });
+		} finally {
+			await surface.dispose();
+		}
 	});
 
 	it("keeps portable hub modules node-free and ships executable hook scripts", () => {

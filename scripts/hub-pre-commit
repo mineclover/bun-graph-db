@@ -33,12 +33,26 @@ function runGit(args, cwd) {
 function parseStagedEntries(output) {
 	const parts = output.split("\0");
 	const entries = [];
-	for (let index = 0; index + 1 < parts.length; ) {
-		const status = parts[index] ?? "";
-		const path = parts[index + 1] ?? "";
-		index += 2;
-		if (!status || !path) continue;
-		entries.push({ status: status.slice(0, 1), path });
+	for (let index = 0; index < parts.length; ) {
+		const rawStatus = parts[index++] ?? "";
+		if (!rawStatus) continue;
+		const status = rawStatus.slice(0, 1);
+		if (status === "R" || status === "C") {
+			if (index + 1 >= parts.length) break;
+			const oldPath = parts[index++] ?? "";
+			const newPath = parts[index++] ?? "";
+			if (status === "R" && oldPath) {
+				entries.push({ status: "D", path: oldPath });
+			}
+			if (newPath) {
+				entries.push({ status: "A", path: newPath });
+			}
+			continue;
+		}
+		if (index >= parts.length) break;
+		const path = parts[index++] ?? "";
+		if (!path) continue;
+		entries.push({ status, path });
 	}
 	return entries;
 }

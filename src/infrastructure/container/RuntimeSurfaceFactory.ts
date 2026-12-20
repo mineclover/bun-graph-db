@@ -1,3 +1,4 @@
+import type { PathIndexService } from '@/application/hub/PathIndexService.js'
 import { TableSchemaLifecycleAspect } from '@/application/aspects/TableSchemaLifecycleAspect.js'
 import type { ILogger } from '@/application/ports/ILogger.js'
 import type { ExternalResourceAccessResolver } from '@/application/security/AccessControl.js'
@@ -50,8 +51,9 @@ import { GraphDbApiController } from '@/presentation/http/controllers/GraphDbApi
 import { McpToolController } from '@/presentation/http/controllers/McpToolController.js'
 import { type BunApiRouter, createBunApiRouter } from '@/presentation/http/routes/BunApiRouter.js'
 import { createTableMcpMiddleware } from '@/presentation/mcp/routes/mcp-routes.js'
+import type { ISqliteDatabase } from '@/infrastructure/database/sqlite/SqlitePort.js'
 import type { DIContainer } from './DIContainer.js'
-import { CommonTokens, RepositoryTokens, UseCaseTokens } from './tokens/index.js'
+import { CommonTokens, DatabaseTokens, RepositoryTokens, UseCaseTokens } from './tokens/index.js'
 
 export interface GraphDbRuntimeSurfaceOptions {
   graphqlEndpointUrl: string
@@ -336,6 +338,48 @@ export async function createGraphDbRuntimeSurface(
         (await tableRepository.findById(tableIdOrIdentifier)) ??
         (await tableRepository.findByIdentifier(tableIdOrIdentifier))
       return table ? { id: String(table.id), identifier: table.identifier } : undefined
+    },
+    resolveHubPathTableId: async (absPath) => {
+      if (options.hub?.pathIndex || options.hubServices?.pathIndex || container.isRegistered(CommonTokens.PATH_INDEX_SERVICE)) {
+        const pathIndex =
+          options.hub?.pathIndex ??
+          options.hubServices?.pathIndex ??
+          (await container.resolve<PathIndexService>(CommonTokens.PATH_INDEX_SERVICE))
+        try {
+          const lexicalSpace = pathIndex.resolveSpaceForPath(absPath)
+          if (lexicalSpace) return lexicalSpace.identifier
+        } catch {
+          // Malformed or non-absolute paths remain unresolved.
+        }
+        if (container.isRegistered(CommonTokens.SPACE_MIRROR_SERVICE)) {
+          try {
+            const mirror = await container.resolve<{
+              resolveSpaceForValidatedPath?: (
+                target: string,
+              ) => { space: { identifier: string } } | null
+            }>(CommonTokens.SPACE_MIRROR_SERVICE)
+            const validated = mirror.resolveSpaceForValidatedPath?.(absPath)
+            if (validated) return validated.space.identifier
+          } catch {
+            return undefined
+          }
+        }
+      }
+      return undefined
+    },
+    resolveHubClaimTableId: async (claimId) => {
+      if (!container.isRegistered(DatabaseTokens.DATABASE_CONNECTION)) return undefined
+      const db = await container.resolve<ISqliteDatabase>(DatabaseTokens.DATABASE_CONNECTION)
+      try {
+        const row = db
+          .query<{ table_id: string }, [string]>(
+            `SELECT table_id FROM agent_workspace_claims WHERE claim_id = ? LIMIT 1`,
+          )
+          .get(claimId)
+        return row?.table_id
+      } catch {
+        return undefined
+      }
     },
   }
 

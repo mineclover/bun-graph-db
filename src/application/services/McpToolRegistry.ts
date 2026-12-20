@@ -3485,7 +3485,7 @@ export class McpToolRegistry {
       name: 'hub_heartbeat',
       description: 'Extend one or more active hub path claims.',
       operationType: 'mutation',
-      access: { action: 'write', scope: 'global' },
+      access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
       inputSchema: {
         type: 'object',
@@ -3512,7 +3512,7 @@ export class McpToolRegistry {
       name: 'hub_complete',
       description: 'Complete active hub path claims with a handoff summary.',
       operationType: 'mutation',
-      access: { action: 'write', scope: 'global' },
+      access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
       inputSchema: {
         type: 'object',
@@ -3540,7 +3540,7 @@ export class McpToolRegistry {
       name: 'hub_abort',
       description: 'Abort selected hub path claims or every active claim of an agent.',
       operationType: 'mutation',
-      access: { action: 'write', scope: 'global' },
+      access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
       inputSchema: {
         type: 'object',

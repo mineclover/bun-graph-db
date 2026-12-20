@@ -514,12 +514,18 @@ async function handleSessionStart(payload, config) {
 
 async function handleSessionEnd(payload, config) {
 	const agentId = resolveAgentId(payload, config);
+	const space = process.env.AGENT_HUB_SPACE?.trim() ?? "";
 	try {
 		const { response, payload: body } = await hubRequest(
 			config,
 			"POST",
 			"/api/hub/abort",
-			{ agentId, all: true, reason: "Session ended" },
+			{
+				agentId,
+				all: true,
+				...(space ? { space } : {}),
+				reason: "Session ended",
+			},
 		);
 		if (!response.ok) {
 			writeErr(
