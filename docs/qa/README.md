@@ -64,7 +64,7 @@ tests:
 
 | 문서 | 역할 | 주요 ID 체계 |
 | --- | --- | --- |
-| [기능 리스트 (`feature-list.md`)](./feature-list.md) | 현재 구현된 계측·QA·워크스페이스 자산, 후속 설계 항목, 확인된 결함 목록 | `PM-01..PM-12`, `QA-01..QA-14`, `WS-01..WS-08`, `DEF-01..DEF-07` |
+| [기능 리스트 (`feature-list.md`)](./feature-list.md) | 현재 구현된 계측·QA·워크스페이스 자산, 후속 설계 항목, 확인된 결함 목록 | `PM-01..PM-12`, `QA-01..QA-14`, `WS-01..WS-08`, `DEF-01..DEF-12` |
 | [평가 기준 (`evaluation-criteria.md`)](./evaluation-criteria.md) | SLI/SLO 목표치, 6대 릴리스 품질 게이트(G1~G6), 회귀 판정 규칙, 결함 심각도, 현재 기준선 스냅숏 | `SLI-*`, `G1..G6`, `S0..S3` |
 | [베이스라인 (`baselines/`)](./baselines/) | 버전 관리되는 허브 스캔·감시·1만 경로 보드·핫패스 기준선 JSON | `hub-scan`, `hub-watch`, `hub-tree-10k`, `hotpaths` |
 

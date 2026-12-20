@@ -60,7 +60,7 @@ tests:
 
 # 성능 모니터링 및 QA 기능 리스트
 
-이 문서는 성능 모니터링(`PM-*`), QA(`QA-*`), 워크스페이스 CRDT·MCP·시각화(`WS-*`) 영역의 기능 목록과 현재 구현 상태, 그리고 M1~M5 검증 중 확인된 결함(`DEF-*`)을 정리한다. 기능 상태 표기는 `IMPLEMENTED`(동작 및 테스트 확인), `PARTIAL`(일부 연결 또는 제한적 계측), `PLANNED`(설계/명세 완료, 구현 대기)를 사용하고, 결함 상태는 `RESOLVED`(수정 및 회귀 테스트 확인), `PARTIAL`(일부 보완)을 사용한다. 상세 명세는 `managed/specs/06..08-*.md`로 분할 관리한다.
+이 문서는 성능 모니터링(`PM-*`), QA(`QA-*`), 워크스페이스 CRDT·MCP·시각화(`WS-*`) 영역의 기능 목록과 현재 구현 상태, 그리고 M1~M5 검증 중 확인된 결함(`DEF-*`)을 정리한다. 기능 상태 표기는 `IMPLEMENTED`(동작 및 테스트 확인), `PARTIAL`(일부 연결 또는 제한적 계측), `PLANNED`(설계/명세 완료, 구현 대기)를 사용하고, 결함 상태는 `RESOLVED`(수정 및 회귀 테스트 확인), `PARTIAL`(일부 보완), `OPEN`(수정 대기)을 사용한다. 상세 명세는 `managed/specs/06..08-*.md`로 분할 관리한다.
 
 ---
 
@@ -115,6 +115,11 @@ tests:
 | `DEF-05` | `S2` | `RESOLVED` | [benchmark-hotpaths.ts](../../scripts/benchmark-hotpaths.ts)의 `--baseline`/`--enforce`와 버전 관리 기준선 [hotpaths.baseline.json](./baselines/hotpaths.baseline.json)을 `benchmark:hotpaths:enforce` 스크립트에 연결한다. | 핫패스 성능 퇴행이 기준선 비교로 자동 차단된다. | `package.json`의 `benchmark:hotpaths:enforce` 실행과 `tests/unit/benchmark-hotpaths.test.ts`로 검증한다. |
 | `DEF-06` | `S2` | `PARTIAL` | [benchmark-hub-board.ts](../../scripts/benchmark-hub-board.ts)(`QA-05`)가 실제 SQLite `GET /api/hub/board` 직렬화·파싱과 `HubTreeState` 처리를 측정한다. 비스로틀 브라우저 `rAF` 프레임 드롭 자동화 테스트는 아직 없다. | DB·트리 파이프라인 병목은 기준선으로 회귀 감지할 수 있고, 실제 렌더링 병목은 `QA-08` 자동화가 필요하다. | `QA-05` 완료, `QA-08` 브라우저 자동화는 `PLANNED`로 유지한다. |
 | `DEF-07` | `S3` | `RESOLVED` | [agent-hub-design.md](../architecture/agent-hub-design.md)의 상단 frontmatter가 `status: implemented`로 동기화되어 있다. | 설계 문서와 구현 상태의 불일치가 해소된다. | `pnpm run check:docs`와 문서 정합성 검토로 검증한다. |
+| `DEF-08` | `S2` | `OPEN` | [backup-service.test.ts](../../tests/unit/backup-service.test.ts)(`./backups/database`, `./data/test-backup.sqlite`), [sql-coverage-integration.test.ts](../../tests/system-queries/sql-coverage-integration.test.ts)(`data/test-coverage.sqlite`), 기본 `./backups/jsonl` 출력 경로([JsonlBackupService.ts](../../src/domain/services/JsonlBackupService.ts), [JsonlBackupQueries.ts](../../src/presentation/graphql/queries/JsonlBackupQueries.ts), [GraphQLModule.ts](../../src/infrastructure/container/modules/GraphQLModule.ts))를 덮어쓰지 않는 테스트가 저장소 루트에 산출물을 남긴다. | `parallel-safe` 병렬 실행 시 공유 경로 충돌 위험이 있고, 루트에 `backups/`·`data/` 산출물이 잔존한다. | 각 테스트를 `mkdtempSync` 임시 디렉터리와 `JSONL_BACKUP_DIR` 주입으로 격리하고 `afterAll`/`afterEach`에서 정리한다. 잔존 산출물을 제거하고 테스트 후 루트 오염 0건을 확인한다. |
+| `DEF-09` | `S2` | `OPEN` | [package.json](../../package.json)의 `check:biome` 스크립트가 테스트 파일을 개별 나열해 `tests/unit/agent-hub-*.test.ts` 등 신규 테스트가 정적 린트 게이트에서 제외된다. | 신규 테스트의 Biome 경고·오류가 `pnpm run check:static`에서 누락된다. | `check:biome` 대상을 디렉터리/글롭 기준으로 확장하거나 신규 테스트를 포함해 정적 게이트가 일관되게 동작하도록 정리한다. |
+| `DEF-10` | `S3` | `OPEN` | [TESTING.md](../development/TESTING.md)가 `package.json`에 없는 `npm run test:cleanup*`를 안내하고, [test-runner.ts](../../tests/test-runner.ts) 도움말은 `bun run test:runner`를 표기한다. [MCP_TEST_COVERAGE.md](../guides/MCP_TEST_COVERAGE.md)·[SCHEMA_PROJECTION_EXPERIMENT.md](../development/SCHEMA_PROJECTION_EXPERIMENT.md)에 `node:sqlite`에서 실패하는 `bun test` 명령이 남아 있으며, [CLAUDE.md](../../CLAUDE.md)의 테스트 파일 수는 `134개`(현재 `174개`)로 오래되었다. | 문서·도움말대로 실행하면 명령 미존재 또는 `No such built-in module: node:sqlite` 오류가 발생한다. | Node 26 + pnpm + Vitest 5(`pnpm run test`, `pnpm exec vitest run`) 기준으로 문서·도움말·파일 수를 현행화한다. |
+| `DEF-11` | `S3` | `OPEN` | [test-lanes.ts](../../scripts/test-lanes.ts)가 `serial-only`·`e2e`·`stress` 레인에서 파일마다 `pnpm exec vitest run` 프로세스를 새로 띄운다. | 매 파일마다 pnpm 기동 비용이 누적되어 직렬·E2E·스트레스 레인 실행 시간이 길어진다. | 로컬 `vitest` 실행 파일 직접 호출(`node` + `node_modules/.bin/vitest` 또는 동등 방식)로 프로세스 오버헤드를 줄이고 `tests/unit/test-lanes-script.test.ts`로 회귀를 검증한다. |
+| `DEF-12` | `S3` | `OPEN` | `templates/scripts/` 3개 스크립트(`table-crud-templates.ts`, `create-update-templates.ts`, `create-core-query-templates.ts`)에 `require('bun:sqlite')` 호출이 남아 있고, [performance-stress-comprehensive.test.ts](../../tests/comprehensive/performance-stress-comprehensive.test.ts)에 `bun:sqlite` 주석이 남아 있다. | Node 26 LTS(`node:sqlite`) 기준에서 레거시 템플릿 스크립트가 동작하지 않거나 혼동을 준다. | 3개 스크립트를 `node:sqlite` 또는 저장소 SQLite 어댑터 기준으로 갱신하거나 폐기 여부를 결정하고, 테스트 주석을 현행화한다. |
 
 ---
 
