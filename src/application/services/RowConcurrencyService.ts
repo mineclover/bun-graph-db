@@ -401,6 +401,42 @@ export class RowConcurrencyService {
 		return this.occupancyMode;
 	}
 
+	/**
+	 * Resolves hub path metadata for a row-lock event when the locked node
+	 * belongs to a registered hub space. Non-hub tables produce no extras.
+	 */
+	private lockEventPathExtras(
+		tableId: string | null,
+		nodeId: string,
+	): {
+		path?: string;
+		scope?: "subtree";
+		metadata?: Record<string, unknown>;
+	} {
+		if (tableId === null) return {};
+		try {
+			const row = this.db
+				.query<{ content: string }, [string, string, string]>(
+					`SELECT n.content AS content
+					 FROM nodes n
+					 JOIN hub_spaces hs ON hs.table_id = n.table_id
+					 JOIN tables t ON t.id = hs.table_id
+					 WHERE (CAST(hs.table_id AS TEXT) = ? OR t.identifier = ?)
+					   AND CAST(n.id AS TEXT) = ?
+					 LIMIT 1`,
+				)
+				.get(tableId, tableId, nodeId);
+			if (!row) return {};
+			return {
+				path: row.content,
+				scope: "subtree",
+				metadata: { path: row.content, scope: "subtree" },
+			};
+		} catch {
+			return {};
+		}
+	}
+
 	ensureSchema(): void {
 		if (this.schemaReady) {
 			return;
@@ -667,6 +703,7 @@ export class RowConcurrencyService {
 				nodeId,
 				ownerId,
 				expiresAt,
+				...this.lockEventPathExtras(tableId, nodeId),
 			});
 
 			return lock;
@@ -711,6 +748,7 @@ export class RowConcurrencyService {
 				nodeId,
 				ownerId,
 				expiresAt,
+				...this.lockEventPathExtras(existing.table_id, nodeId),
 			});
 
 			return {
@@ -754,6 +792,7 @@ export class RowConcurrencyService {
 				nodeId,
 				ownerId,
 				expiresAt: null,
+				...this.lockEventPathExtras(existing.table_id, nodeId),
 			});
 			return { released: true };
 		}));

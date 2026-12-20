@@ -386,6 +386,7 @@ export class WriteReportService {
 			path: relPath,
 		};
 		this.events.publish(event);
+		this.occupancy.reconcileReportedWriteAnchors?.(space, relPath, { nowIso });
 
 		const effectiveHookLatencyMs = hookLatencyMs ?? split.clientTotalMs;
 		if (effectiveHookLatencyMs !== undefined) {

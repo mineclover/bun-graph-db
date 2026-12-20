@@ -36,6 +36,8 @@ import {
 } from "@/application/hub/PathIndexService.js";
 import {
 	SpaceMirror,
+	hashFile,
+	readRegularFileNoFollow,
 	resolveCanonicalRoot,
 	resolveContainedPath,
 } from "@/application/hub/SpaceMirror.js";
@@ -1712,5 +1714,148 @@ describe("M1 P0/P1 regressions (F-01, F-02)", () => {
 		expect(pathIndex.getNodeByPath(space.tableId, "src0/c.ts")).not.toBeNull();
 		expect(pathIndex.getNodeByPath(space.tableId, "a%b_c/real.ts")).not.toBeNull();
 		expect(pathIndex.getNodeByPath(space.tableId, "aXbYc/other.ts")).not.toBeNull();
+	});
+});
+
+describe("M1 Wave 1 regressions (F-11, F-13)", () => {
+	it("closes symlink check-then-read races with O_NOFOLLOW and regular-file checks (F-13)", async () => {
+		const root = makeTempDir("agent-hub-f13-");
+		const outside = makeTempDir("agent-hub-f13-outside-");
+		const content = "# Hello\n\nbody";
+		const regular = write(root, "note.md", content);
+		const outsideFile = write(outside, "secret.md", "# Secret\n\nbody");
+		const outsideLink = join(root, "outside-link.md");
+		const insideLink = join(root, "inside-link.md");
+		const folder = join(root, "folder");
+		symlinkSync(outsideFile, outsideLink);
+		symlinkSync(regular, insideLink);
+		mkdirSync(folder);
+
+		const read = readRegularFileNoFollow(regular, 1024);
+		expect(read).toMatchObject({
+			ok: true,
+			size: Buffer.byteLength(content, "utf8"),
+		});
+		if (read.ok) {
+			expect(read.content?.toString("utf8")).toBe(content);
+		}
+		expect(readRegularFileNoFollow(outsideLink, 1024)).toEqual({
+			ok: false,
+			reason: "symlink",
+		});
+		expect(readRegularFileNoFollow(insideLink, 1024)).toEqual({
+			ok: false,
+			reason: "symlink",
+		});
+		expect(readRegularFileNoFollow(folder, 1024)).toEqual({
+			ok: false,
+			reason: "not-regular",
+		});
+		expect(readRegularFileNoFollow(join(root, "missing.md"), 1024)).toEqual({
+			ok: false,
+			reason: "missing",
+		});
+		expect(hashFile(outsideLink)).toBe("");
+		expect(hashFile(regular)).toBe(sha256(content));
+
+		const oversized = write(root, "oversized.md", "0123456789");
+		expect(readRegularFileNoFollow(oversized, 5)).toMatchObject({
+			ok: true,
+			size: 10,
+			content: null,
+		});
+
+		const { mirror, pathIndex } = await makeEnv();
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "f13-space",
+			rootPath: root,
+			autoWatch: false,
+		});
+		expect(mirror.extractAnchors(space, "inside-link.md")).toEqual([]);
+		expect(mirror.extractAnchors(space, "note.md").map((a) => a.name)).toEqual([
+			"md:hello",
+		]);
+		expect(pathIndex.getNodeByPath(space.tableId, "outside-link.md")).toBeNull();
+	});
+
+	it("removes indexed nodes and subtrees when a watcher candidate becomes a symlink (F-11)", async () => {
+		const { pathIndex, mirror, bus } = await makeEnv();
+		const root = makeTempDir("agent-hub-f11-symlink-");
+		write(root, "file.txt", "file");
+		write(root, "dir/child.txt", "child");
+		const { space } = mirror.registerAndScanSpace({
+			identifier: "f11-symlink-space",
+			rootPath: root,
+		});
+		const { events, unsubscribe } = collectEvents(bus);
+		await sleep(40);
+
+		const outside = makeTempDir("agent-hub-f11-outside-");
+		const outsideFile = write(outside, "target.txt", "target");
+		rmSync(join(root, "file.txt"));
+		symlinkSync(outsideFile, join(root, "file.txt"));
+		await waitFor(
+			() =>
+				pathIndex.getNodeByPath(space.tableId, "file.txt") === null &&
+				events.some(
+					(event) =>
+						event.type === "path" &&
+						event.op === "deleted" &&
+						event.path === "file.txt",
+				),
+		);
+
+		rmSync(join(root, "dir"), { recursive: true, force: true });
+		symlinkSync(outside, join(root, "dir"));
+		await waitFor(
+			() =>
+				pathIndex.getNodeByPath(space.tableId, "dir") === null &&
+				pathIndex.getNodeByPath(space.tableId, "dir/child.txt") === null,
+		);
+		unsubscribe();
+	});
+
+	it("removes stale non-pending descendants when a directory becomes a file and preserves pending nodes (F-11)", async () => {
+		const { pathIndex } = await makeEnv();
+		const root = makeTempDir("agent-hub-f11-dirfile-");
+		write(root, "folder/child.txt", "child");
+		const space = pathIndex.createSpace({
+			identifier: "f11-dirfile-space",
+			rootPath: resolveCanonicalRoot(root),
+		});
+		pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{ op: "created", path: "folder", kind: "dir" },
+				{ op: "created", path: "folder/child.txt", kind: "file", size: 5, mtime: 1 },
+				{ op: "created", path: "Folder", kind: "dir" },
+				{ op: "created", path: "Folder/keep.txt", kind: "file", size: 4, mtime: 1 },
+			],
+			{ emitEvents: false },
+		);
+		pathIndex.ensurePendingNode(space.tableId, "folder/future.ts");
+		pathIndex.applyMirrorChanges(
+			space.tableId,
+			[
+				{
+					op: "created",
+					path: "folder",
+					kind: "file",
+					size: 8,
+					mtime: 2,
+					contentHash: "filehash",
+				},
+			],
+			{ emitEvents: false },
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "folder")).toMatchObject({
+			kind: "file",
+			contentHash: "filehash",
+		});
+		expect(pathIndex.getNodeByPath(space.tableId, "folder/child.txt")).toBeNull();
+		expect(pathIndex.getNodeByPath(space.tableId, "folder/future.ts")?.kind).toBe(
+			"pending",
+		);
+		expect(pathIndex.getNodeByPath(space.tableId, "Folder/keep.txt")).not.toBeNull();
 	});
 });

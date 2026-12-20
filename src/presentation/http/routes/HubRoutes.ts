@@ -70,6 +70,8 @@ export interface HubMirrorPort {
 		space: HubSpaceRecord | string,
 		path: string,
 	): ExtractedAnchor[] | Promise<ExtractedAnchor[]>;
+	/** Refreshes an active watcher's space settings and reconciles immediately. */
+	updateWatchedSpace?(spaceKey: string): void | Promise<void>;
 }
 
 export interface HubRouteDependencies {
@@ -586,6 +588,9 @@ export async function handleHubRoute(
 				settings.ignoreGlobs = body.ignoreGlobs as readonly string[];
 			}
 			const data = pathIndex.updateSpaceSettings(spaceKey, settings);
+			if (typeof mirror.updateWatchedSpace === "function") {
+				await mirror.updateWatchedSpace(data.identifier);
+			}
 			return jsonResponse({ success: true, data });
 		}
 
@@ -670,7 +675,28 @@ export async function handleHubRoute(
 				path,
 				...(depth !== undefined ? { depth } : {}),
 			});
-			return jsonResponse({ success: true, data });
+			const treeOccupancy = occupancy
+				? occupancy.treeOccupancy({
+						space,
+						path,
+						nodePaths: data.nodes.map((node) => node.path),
+						nowIso: new Date().toISOString(),
+					})
+				: {
+						path,
+						generatedAt: new Date().toISOString(),
+						claims: [],
+						plans: [],
+						locks: [],
+						claimCount: 0,
+						planCount: 0,
+						lockCount: 0,
+						nodes: {},
+					};
+			return jsonResponse({
+				success: true,
+				data: { ...data, occupancy: treeOccupancy },
+			});
 		}
 
 		if (isHubEvents) {
@@ -943,11 +969,15 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
-			let anchorSnapshots = body.anchorSnapshots as
+			const anchorSnapshots = body.anchorSnapshots as
 				| Record<string, string>
+				| undefined;
+			let anchorSnapshotsByPath = body.anchorSnapshotsByPath as
+				| Record<string, Record<string, string>>
 				| undefined;
 			if (
 				anchorSnapshots === undefined &&
+				anchorSnapshotsByPath === undefined &&
 				Array.isArray(body.anchors) &&
 				mirror.extractAnchors &&
 				typeof body.space === "string" &&
@@ -965,7 +995,7 @@ export async function handleHubRoute(
 							.map(normalizeAnchorName)
 							.filter((anchor) => anchor.length > 0),
 					);
-					const captured: Record<string, string> = {};
+					const capturedByPath: Record<string, Record<string, string>> = {};
 					for (const rawPath of body.paths) {
 						if (typeof rawPath !== "string") continue;
 						let relPath: string;
@@ -978,6 +1008,7 @@ export async function handleHubRoute(
 							space,
 							relPath,
 						);
+						const captured: Record<string, string> = {};
 						for (const anchor of anchors) {
 							if (
 								wanted.size === 0 ||
@@ -986,9 +1017,12 @@ export async function handleHubRoute(
 								captured[anchor.name] = anchor.contentHash;
 							}
 						}
+						if (Object.keys(captured).length > 0) {
+							capturedByPath[relPath] = captured;
+						}
 					}
-					if (Object.keys(captured).length > 0) {
-						anchorSnapshots = captured;
+					if (Object.keys(capturedByPath).length > 0) {
+						anchorSnapshotsByPath = capturedByPath;
 					}
 				} catch {
 					// Leave snapshots unset; claim validation still runs below.
@@ -1002,6 +1036,7 @@ export async function handleHubRoute(
 				properties: body.properties as string[] | undefined,
 				anchors: body.anchors as string[] | undefined,
 				anchorSnapshots,
+				anchorSnapshotsByPath,
 				ttlMs: body.ttlMs as number | undefined,
 				notice: body.notice as string | undefined,
 				planId: body.planId as string | undefined,

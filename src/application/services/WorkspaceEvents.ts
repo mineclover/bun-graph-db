@@ -19,6 +19,13 @@ export interface WorkspacePlanEvent {
 	properties: string[];
 	notice: string | null;
 	expiresAt: string | null;
+	/** Space-relative path when the register targets a hub path node. */
+	path?: string;
+	/** Path occupancy scope (`node` or `subtree`) when known. */
+	scope?: "node" | "subtree";
+	/** Intent metadata value (hub plans carry `path` and `scope`). */
+	metadata?: Record<string, unknown> | null;
+	value?: Record<string, unknown> | null;
 }
 
 export interface WorkspaceClaimEventClaim {
@@ -33,12 +40,22 @@ export interface WorkspaceClaimEventClaim {
 	handoffSummary: string | null;
 	resultingVersion: number | null;
 	expiresAt: string;
+	/** Space-relative path when the claim targets a hub path node. */
+	path?: string;
+	/** Path occupancy scope (`node` or `subtree`) when known. */
+	scope?: "node" | "subtree";
+	/** Hub claim metadata, including `path` and `scope`. */
+	metadata?: Record<string, unknown> | null;
 }
 
 /** A claim was taken, refreshed, updated, completed, or aborted. */
 export interface WorkspaceClaimEvent {
 	type: "claim";
 	claim: WorkspaceClaimEventClaim;
+	/** Mirror of `claim.path` for subscribers that read top-level fields. */
+	path?: string;
+	scope?: "node" | "subtree";
+	metadata?: Record<string, unknown> | null;
 }
 
 /** A whole-row lease was taken or refreshed (`held`) or given up (`released`). */
@@ -49,6 +66,11 @@ export interface WorkspaceLockEvent {
 	nodeId: string;
 	ownerId: string;
 	expiresAt: string | null;
+	/** Space-relative path when the lock targets a hub path node. */
+	path?: string;
+	/** Row locks always cover `subtree` when attached to a hub path. */
+	scope?: "node" | "subtree";
+	metadata?: Record<string, unknown> | null;
 }
 
 /** A revision was committed to the change log. */
@@ -102,6 +124,7 @@ export interface WorkspacePathEvent {
 	path: string;
 	fromPath?: string;
 	kind: "dir" | "file" | "pending";
+	nodeId?: string;
 }
 
 /** Current occupancy holder reported with an untracked mirror change. */

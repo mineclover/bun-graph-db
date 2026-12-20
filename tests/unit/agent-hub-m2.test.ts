@@ -1975,3 +1975,156 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 		).toBe(true);
 	});
 });
+
+describe("M2 Wave 1 regressions (F-09, F-14)", () => {
+	it("publishes path, scope, and metadata on plan/claim/lock events and pending path events (F-09)", async () => {
+		const { env, space } = await makeSpace({ "src/existing.ts": "x" });
+		const { occupancy, pathIndex, bus, db } = env;
+		const { events, unsubscribe } = collectEvents(bus);
+
+		occupancy.plan({
+			space,
+			paths: ["docs/new.md"],
+			agentId: "agent-plan",
+			planId: "plan-f09",
+			scope: "subtree",
+			notice: "planning",
+			nowIso: T0,
+		});
+		const pendingEvents = events.filter(
+			(event) =>
+				event.type === "path" &&
+				event.op === "created" &&
+				event.kind === "pending",
+		);
+		expect(pendingEvents.map((event) => event.path)).toEqual([
+			"docs",
+			"docs/new.md",
+		]);
+		expect(events.find((event) => event.type === "plan" && event.planId === "plan-f09")).toMatchObject({
+			type: "plan",
+			path: "docs/new.md",
+			scope: "subtree",
+			metadata: { path: "docs/new.md", scope: "subtree" },
+			value: { path: "docs/new.md", scope: "subtree" },
+		});
+
+		const claimed = occupancy.claim({
+			space,
+			paths: ["src/claimed.md"],
+			agentId: "agent-claim",
+			nowIso: T0,
+		});
+		const claimId = claimed.claims[0]?.claimId ?? "";
+		const claimNodeId = claimed.claims[0]?.nodeId ?? "";
+		expect(
+			events.find((event) => event.type === "claim" && event.claim.claimId === claimId),
+		).toMatchObject({
+			type: "claim",
+			path: "src/claimed.md",
+			scope: "node",
+			metadata: { path: "src/claimed.md", scope: "node" },
+			claim: {
+				path: "src/claimed.md",
+				scope: "node",
+				metadata: { path: "src/claimed.md", scope: "node" },
+			},
+		});
+		expect(
+			events.find(
+				(event) =>
+					event.type === "lock" &&
+					event.state === "held" &&
+					event.nodeId === claimNodeId,
+			),
+		).toMatchObject({
+			type: "lock",
+			path: "src/claimed.md",
+			scope: "subtree",
+			metadata: { path: "src/claimed.md", scope: "subtree" },
+		});
+
+		// Events queued by a rolled-back transaction are dropped together.
+		const eventCountBefore = events.length;
+		const nodeCountBefore = countRows(db, "nodes");
+		expect(() =>
+			bus.atomically(() =>
+				db.transaction(() => {
+					occupancy.plan({
+						space,
+						paths: ["rollback/pending.md"],
+						agentId: "agent-rollback",
+						planId: "plan-rollback",
+						nowIso: T0,
+					});
+					throw new Error("rollback");
+				})(),
+			),
+		).toThrowError("rollback");
+		expect(events).toHaveLength(eventCountBefore);
+		expect(countRows(db, "nodes")).toBe(nodeCountBefore);
+		expect(
+			pathIndex.getNodeByPath(space.tableId, "rollback/pending.md"),
+		).toBeNull();
+		unsubscribe();
+	});
+
+	it("keeps a file whole-node claim scope as node while preserving row-lock subtree semantics (F-14)", async () => {
+		const { env, space } = await makeSpace({ "src/file.ts": "file" });
+		const { occupancy } = env;
+		occupancy.claim({
+			space,
+			paths: ["src/file.ts"],
+			agentId: "agent-a",
+			nowIso: T0,
+		});
+
+		const samePath = occupancy.check({
+			space,
+			path: "src/file.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso: at(MINUTE),
+		});
+		expect(samePath.report.violations).toHaveLength(1);
+		expect(samePath.report.violations[0]).toMatchObject({
+			kind: "workspace-claim",
+			holderId: "agent-a",
+			path: "src/file.ts",
+			scope: "node",
+			overlappingProperties: ["*"],
+		});
+
+		const descendant = occupancy.check({
+			space,
+			path: "src/file.ts/child.ts",
+			agentId: "agent-b",
+			op: "write",
+			nowIso: at(MINUTE),
+		});
+		expect(descendant.report.violations[0]).toMatchObject({
+			kind: "row-lock",
+			holderId: "agent-a",
+			path: "src/file.ts",
+			scope: "subtree",
+			overlappingProperties: ["*"],
+		});
+
+		try {
+			occupancy.claim({
+				space,
+				paths: ["src/file.ts"],
+				agentId: "agent-b",
+				nowIso: at(MINUTE),
+			});
+			throw new Error("expected conflict");
+		} catch (error) {
+			expect(error).toBeInstanceOf(PathClaimConflictError);
+			expect((error as PathClaimConflictError).conflicts[0]).toMatchObject({
+				kind: "workspace-claim",
+				path: "src/file.ts",
+				scope: "node",
+			});
+		}
+	});
+});

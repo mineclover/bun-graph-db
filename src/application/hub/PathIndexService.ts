@@ -1050,13 +1050,115 @@ export class PathIndexService {
 		}
 		const normalized = normalizeRelativePath(relPath);
 
-		return this.db.transaction(() => {
-			const selectNodeStmt = this.db.query<RawNodeRow, [string, string]>(
-				`SELECT id, content FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`,
-			);
-			const existing = selectNodeStmt.get(table.id, normalized);
-			if (existing) {
-				const hydrated = this.hydrateNodes(table.id, [existing], {
+		return this.events.atomically(() =>
+			this.db.transaction(() => {
+				const selectNodeStmt = this.db.query<RawNodeRow, [string, string]>(
+					`SELECT id, content FROM nodes WHERE table_id = ? AND content = ? LIMIT 1`,
+				);
+				const existing = selectNodeStmt.get(table.id, normalized);
+				if (existing) {
+					const hydrated = this.hydrateNodes(table.id, [existing], {
+						sqlChildCounts: true,
+					});
+					const node = hydrated[0];
+					if (!node) {
+						throw new HubValidationError(
+							`Failed to load path node '${normalized}'`,
+						);
+					}
+					return node;
+				}
+
+				const attributeIds = this.loadAttributeIds(table.id);
+				const relationTypeRow = this.db
+					.query<{ id: number | bigint | string }, []>(
+						`SELECT id FROM relation_types WHERE identifier = 'parentOf' LIMIT 1`,
+					)
+					.get();
+				if (!relationTypeRow) {
+					throw new HubValidationError("parentOf relation type is missing");
+				}
+				const relationTypeId = Number(relationTypeRow.id);
+
+				const missing: string[] = [];
+				let current: string | null = normalized;
+				while (current !== null) {
+					const row = selectNodeStmt.get(table.id, current);
+					if (row) break;
+					missing.push(current);
+					current = parentRelativePath(current);
+				}
+				missing.reverse();
+
+				const createdPendingEvents: WorkspacePathEvent[] = [];
+				const nodeIdsByPath = new Map<string, number>();
+				for (const path of missing) {
+					const kind: PathNodeKind = path === "" ? "dir" : "pending";
+					const insertResult = this.db.run(
+						`INSERT INTO nodes (table_id, content, title) VALUES (?, ?, ?)`,
+						[table.numericId, path, path === "" ? "" : baseNameOf(path)],
+					);
+					const nodeId = Number(insertResult.lastInsertRowid);
+					this.db.run(
+						`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES
+					 (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
+						[
+							nodeId,
+							attributeIds.kind,
+							kind,
+							nodeId,
+							attributeIds.size,
+							"0",
+							nodeId,
+							attributeIds.mtime,
+							"0",
+							nodeId,
+							attributeIds.content_hash,
+							"",
+						],
+					);
+					nodeIdsByPath.set(path, nodeId);
+					if (path !== "") {
+						const parentPath = parentRelativePath(path) ?? "";
+						let parentId = nodeIdsByPath.get(parentPath);
+						if (parentId === undefined) {
+							const parentRow = selectNodeStmt.get(table.id, parentPath);
+							if (!parentRow) {
+								throw new HubValidationError(
+									`Missing parent path node '${parentPath}'`,
+								);
+							}
+							parentId = toNumericId(parentRow.id);
+							nodeIdsByPath.set(parentPath, parentId);
+						}
+						this.db.run(
+							`INSERT OR IGNORE INTO node_relations (
+								table_id, source_node_id, source_external_id,
+								target_node_id, target_external_id, relation_type_id
+							 ) VALUES (?, ?, 'internal', ?, 'internal', ?)`,
+							[table.numericId, parentId, nodeId, relationTypeId],
+						);
+					}
+					if (kind === "pending") {
+						createdPendingEvents.push({
+							type: "path",
+							tableId: table.id,
+							tableIdentifier: table.identifier,
+							op: "created",
+							path,
+							kind,
+							nodeId: String(nodeId),
+						});
+					}
+				}
+
+				const createdRow = selectNodeStmt.get(table.id, normalized);
+				if (!createdRow) {
+					throw new HubValidationError(
+						`Failed to create path node '${normalized}'`,
+					);
+				}
+				const hydrated = this.hydrateNodes(table.id, [createdRow], {
 					sqlChildCounts: true,
 				});
 				const node = hydrated[0];
@@ -1065,97 +1167,12 @@ export class PathIndexService {
 						`Failed to load path node '${normalized}'`,
 					);
 				}
-				return node;
-			}
-
-			const attributeIds = this.loadAttributeIds(table.id);
-			const relationTypeRow = this.db
-				.query<{ id: number | bigint | string }, []>(
-					`SELECT id FROM relation_types WHERE identifier = 'parentOf' LIMIT 1`,
-				)
-				.get();
-			if (!relationTypeRow) {
-				throw new HubValidationError("parentOf relation type is missing");
-			}
-			const relationTypeId = Number(relationTypeRow.id);
-
-			const missing: string[] = [];
-			let current: string | null = normalized;
-			while (current !== null) {
-				const row = selectNodeStmt.get(table.id, current);
-				if (row) break;
-				missing.push(current);
-				current = parentRelativePath(current);
-			}
-			missing.reverse();
-
-			const nodeIdsByPath = new Map<string, number>();
-			for (const path of missing) {
-				const kind: PathNodeKind = path === "" ? "dir" : "pending";
-				const insertResult = this.db.run(
-					`INSERT INTO nodes (table_id, content, title) VALUES (?, ?, ?)`,
-					[table.numericId, path, path === "" ? "" : baseNameOf(path)],
-				);
-				const nodeId = Number(insertResult.lastInsertRowid);
-				this.db.run(
-					`INSERT INTO node_attributes (node_id, attribute_id, value) VALUES
-					 (?, ?, ?), (?, ?, ?), (?, ?, ?), (?, ?, ?)`,
-					[
-						nodeId,
-						attributeIds.kind,
-						kind,
-						nodeId,
-						attributeIds.size,
-						"0",
-						nodeId,
-						attributeIds.mtime,
-						"0",
-						nodeId,
-						attributeIds.content_hash,
-						"",
-					],
-				);
-				nodeIdsByPath.set(path, nodeId);
-				if (path !== "") {
-					const parentPath = parentRelativePath(path) ?? "";
-					let parentId = nodeIdsByPath.get(parentPath);
-					if (parentId === undefined) {
-						const parentRow = selectNodeStmt.get(table.id, parentPath);
-						if (!parentRow) {
-							throw new HubValidationError(
-								`Missing parent path node '${parentPath}'`,
-							);
-						}
-						parentId = toNumericId(parentRow.id);
-						nodeIdsByPath.set(parentPath, parentId);
-					}
-					this.db.run(
-						`INSERT OR IGNORE INTO node_relations (
-							table_id, source_node_id, source_external_id,
-							target_node_id, target_external_id, relation_type_id
-						 ) VALUES (?, ?, 'internal', ?, 'internal', ?)`,
-						[table.numericId, parentId, nodeId, relationTypeId],
-					);
+				for (const event of createdPendingEvents) {
+					this.events.publish(event);
 				}
-			}
-
-			const createdRow = selectNodeStmt.get(table.id, normalized);
-			if (!createdRow) {
-				throw new HubValidationError(
-					`Failed to create path node '${normalized}'`,
-				);
-			}
-			const hydrated = this.hydrateNodes(table.id, [createdRow], {
-				sqlChildCounts: true,
-			});
-			const node = hydrated[0];
-			if (!node) {
-				throw new HubValidationError(
-					`Failed to load path node '${normalized}'`,
-				);
-			}
-			return node;
-		})();
+				return node;
+			})(),
+		);
 	}
 
 	getAncestors(tableId: string, relPath: string): PathIndexNode[] {
@@ -1610,6 +1627,38 @@ export class PathIndexService {
 					}
 				};
 
+				const deleteStaleDescendantsPreservingPending = (
+					path: string,
+				): Array<{ path: string; kind: PathNodeKind }> => {
+					const { lower, upper } = subtreePathRange(path);
+					const rows = selectSubtreeWithKindStmt
+						.all(table.numericId, path, lower, upper)
+						.filter((row) => row.content !== path);
+					if (rows.length === 0) return [];
+					const pendingPaths = new Set<string>();
+					const preservedAncestors = new Set<string>();
+					for (const row of rows) {
+						if (parseNodeKind(row.kind ?? undefined, "file") !== "pending") {
+							continue;
+						}
+						pendingPaths.add(row.content);
+						let ancestor = parentRelativePath(row.content);
+						while (ancestor !== null) {
+							preservedAncestors.add(ancestor);
+							ancestor = parentRelativePath(ancestor);
+						}
+					}
+					const removed: Array<{ path: string; kind: PathNodeKind }> = [];
+					for (const row of rows) {
+						if (pendingPaths.has(row.content)) continue;
+						if (preservedAncestors.has(row.content)) continue;
+						const kind = parseNodeKind(row.kind ?? undefined, "file");
+						deleteNodeById(toNumericId(row.id), row.content);
+						removed.push({ path: row.content, kind });
+					}
+					return removed;
+				};
+
 				const applyCreated = (change: MirrorChange): void => {
 					const path = normalizeRelativePath(change.path);
 					const parentPath = parentRelativePath(path);
@@ -1619,6 +1668,22 @@ export class PathIndexService {
 						change,
 						path === "" ? "dir" : "file",
 					);
+					if (existing?.kind === "dir" && props.kind === "file") {
+						const removed = deleteStaleDescendantsPreservingPending(path);
+						result.deleted += removed.length;
+						if (emitEvents) {
+							for (const removedDescendant of removed) {
+								pendingEvents.push({
+									type: "path",
+									tableId: table.id,
+									tableIdentifier: table.identifier,
+									op: "deleted",
+									path: removedDescendant.path,
+									kind: removedDescendant.kind,
+								});
+							}
+						}
+					}
 					let info: NodeInfo;
 					if (existing) {
 						info = {

@@ -1189,6 +1189,34 @@ describe("M3 MCP hub_* tools (§7.2)", () => {
 		expect(claimA?.claimId).toBeDefined();
 		expect(claimB?.claimId).toBeDefined();
 
+		const treeWithOccupancy = await mcpTool(
+			mcpServer,
+			"hub_tree",
+			{ space: space.identifier },
+			audience,
+			11,
+		);
+		expect(treeWithOccupancy).toMatchObject({
+			path: "",
+			occupancy: {
+				path: "",
+				claimCount: 2,
+				planCount: 1,
+			},
+		});
+		const treeOccupancy = treeWithOccupancy.occupancy as {
+			claims: Array<{ agentId: string }>;
+			plans: Array<{ agentId: string }>;
+			locks: Array<{ ownerId: string }>;
+			nodes: Record<string, { directClaimCount: number }>;
+		};
+		expect(treeOccupancy.claims.every((claim) => claim.agentId === "mcp-principal")).toBe(
+			true,
+		);
+		expect(treeOccupancy.plans[0]?.agentId).toBe("mcp-principal");
+		expect(treeOccupancy.locks.length).toBeGreaterThanOrEqual(2);
+		expect(treeOccupancy.nodes["src/a.ts"]?.directClaimCount).toBe(1);
+
 		const otherCheck = await mcpTool(
 			mcpServer,
 			"hub_check",

@@ -565,12 +565,22 @@ async function handleHubTool(
 		execute: async (hub) => {
 			const agentId = resolveHubAgentId(args, audience);
 			switch (toolName) {
-				case "hub_tree":
-					return hub.pathIndex.listTree({
+				case "hub_tree": {
+					const tree = hub.pathIndex.listTree({
 						space: args.space as string,
 						...(typeof args.path === "string" ? { path: args.path } : {}),
 						...(typeof args.depth === "number" ? { depth: args.depth } : {}),
 					});
+					return {
+						...tree,
+						occupancy: hub.occupancy.treeOccupancy({
+							space: args.space as string,
+							path: tree.path,
+							nodePaths: tree.nodes.map((node) => node.path),
+							nowIso: new Date().toISOString(),
+						}),
+					};
+				}
 				case "hub_plan":
 					return hub.occupancy.plan({
 						space: args.space as string,

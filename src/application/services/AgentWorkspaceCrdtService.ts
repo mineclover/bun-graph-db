@@ -2042,7 +2042,28 @@ function detectPropertyConflicts(
 	return conflicts;
 }
 
+function readHubEventPath(
+	metadata: Record<string, unknown> | null | undefined,
+): string | undefined {
+	if (!metadata) return undefined;
+	return typeof metadata.path === "string" && metadata.path.length > 0
+		? metadata.path
+		: undefined;
+}
+
+function readHubEventScope(
+	metadata: Record<string, unknown> | null | undefined,
+): "node" | "subtree" | undefined {
+	if (!metadata) return undefined;
+	return metadata.scope === "node" || metadata.scope === "subtree"
+		? metadata.scope
+		: undefined;
+}
+
 function planEvent(register: CrdtRegisterRecord): WorkspaceEventPayload {
+	const metadata = register.value;
+	const path = readHubEventPath(metadata);
+	const scope = readHubEventScope(metadata);
 	return {
 		type: "plan",
 		tableId: register.tableId,
@@ -2052,10 +2073,18 @@ function planEvent(register: CrdtRegisterRecord): WorkspaceEventPayload {
 		properties: register.targetProperties,
 		notice: register.notice,
 		expiresAt: register.expiresAt,
+		...(path !== undefined ? { path } : {}),
+		...(scope !== undefined ? { scope } : {}),
+		...(metadata !== null
+			? { metadata: { ...metadata }, value: { ...metadata } }
+			: {}),
 	};
 }
 
 function claimEvent(claim: WorkspaceClaimRecord): WorkspaceEventPayload {
+	const metadata = claim.metadata;
+	const path = readHubEventPath(metadata);
+	const scope = readHubEventScope(metadata);
 	return {
 		type: "claim",
 		claim: {
@@ -2070,6 +2099,12 @@ function claimEvent(claim: WorkspaceClaimRecord): WorkspaceEventPayload {
 			handoffSummary: claim.handoffSummary,
 			resultingVersion: claim.resultingVersion,
 			expiresAt: claim.expiresAt,
+			...(path !== undefined ? { path } : {}),
+			...(scope !== undefined ? { scope } : {}),
+			...(metadata !== null ? { metadata: { ...metadata } } : {}),
 		},
+		...(path !== undefined ? { path } : {}),
+		...(scope !== undefined ? { scope } : {}),
+		...(metadata !== null ? { metadata: { ...metadata } } : {}),
 	};
 }

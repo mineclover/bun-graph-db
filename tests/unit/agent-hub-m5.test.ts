@@ -19,6 +19,7 @@ import type {
 } from "@/application/hub/PathIndexService.js";
 import type { PathOccupancyService } from "@/application/hub/PathOccupancyService.js";
 import { SpaceMirror } from "@/application/hub/SpaceMirror.js";
+import { WriteReportService } from "@/application/hub/WriteReportService.js";
 import {
 	AccessControl,
 	authorizeExternalRequest,
@@ -1122,6 +1123,61 @@ describe("M5 anchor rename preservation rule", () => {
 			],
 		});
 	});
+
+	it("reconciles anchors on same-size hook-reported writes without reloading the board (F-08)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const oldContent = "# Alpha\n\nstable body";
+		const newContent = "# Gamma\n\nstable body";
+		expect(Buffer.byteLength(newContent, "utf8")).toBe(
+			Buffer.byteLength(oldContent, "utf8"),
+		);
+		const space = registerSpace(env, root, { "doc.md": oldContent });
+		const oldAnchors = extractAnchorsFromContent("doc.md", oldContent);
+		const claimed = env.occupancy.claim({
+			space,
+			paths: ["doc.md"],
+			agentId: "agent-a",
+			anchors: ["md:alpha"],
+			anchorSnapshots: snapshotMap(oldAnchors, ["md:alpha"]),
+			nowIso: T0,
+		});
+		const claimId = claimed.claims[0]?.claimId ?? "";
+		writeFileSync(join(root, "doc.md"), newContent, "utf8");
+		const writeReports = new WriteReportService(
+			env.pathIndex,
+			env.occupancy,
+			env.bus,
+			{ untrackedDelayMs: 1_000 },
+		);
+		try {
+			const reported = writeReports.reportWrite({
+				space,
+				path: "doc.md",
+				agentId: "agent-a",
+				contentHash: sha256Hex(newContent),
+				source: "hook",
+				nowIso: T1,
+			});
+			expect(reported.contentHash).toBe(sha256Hex(newContent));
+		} finally {
+			writeReports.close();
+		}
+		const updated = findClaim(env.workspace, space, claimId, T1);
+		expect(updated.properties).toEqual(["md:gamma"]);
+		expect(updated.metadata).toMatchObject({
+			renamedAnchors: [
+				{
+					from: "md:alpha",
+					to: "md:gamma",
+					reason: "content-hash-match",
+				},
+			],
+		});
+		expect(env.pathIndex.getNodeByPath(space.tableId, "doc.md")?.contentHash).toBe(
+			sha256Hex(newContent),
+		);
+	});
 });
 
 describe("M5 requireLease enforcement", () => {
@@ -1873,6 +1929,158 @@ describe("M5 portability and HTTP surface", () => {
 					extractAnchorsFromContent("doc.md", content),
 				).get("md:intro")?.contentHash,
 			},
+		});
+	});
+});
+
+describe("M5 Wave 1 regressions (F-12, F-19)", () => {
+	it("applies PATCH ignoreGlobs and settings immediately to an active watcher (F-12)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const space = registerSpace(
+			env,
+			root,
+			{
+				"keep.ts": "keep",
+				"drop.log": "drop",
+				"sub/other.log": "other",
+			},
+			{ identifier: "f12-space" },
+		);
+		env.mirror.startWatching(space.identifier);
+		await sleep(40);
+		expect(env.pathIndex.getNodeByPath(space.tableId, "drop.log")).not.toBeNull();
+		const deps = depsFor(env);
+
+		const patched = await readJson(
+			await call(
+				deps,
+				"PATCH",
+				`/api/hub/spaces/${encodeURIComponent(space.identifier)}`,
+				{
+					ignoreGlobs: ["*.log"],
+					mode: "enforce",
+					requireLease: true,
+				},
+			),
+		);
+		expect(patched.status).toBe(200);
+		expect(env.pathIndex.getNodeByPath(space.tableId, "drop.log")).toBeNull();
+		expect(env.pathIndex.getNodeByPath(space.tableId, "sub/other.log")).toBeNull();
+		expect(env.pathIndex.getNodeByPath(space.tableId, "keep.ts")).not.toBeNull();
+		expect(env.pathIndex.getNodeByPath(space.tableId, "sub")).not.toBeNull();
+
+		writeFileSync(join(root, "new.log"), "new", "utf8");
+		await sleep(120);
+		expect(env.pathIndex.getNodeByPath(space.tableId, "new.log")).toBeNull();
+		expect(
+			env.occupancy.check({
+				space: env.pathIndex.requireSpace(space.identifier),
+				path: "keep.ts",
+				agentId: "agent-b",
+				op: "write",
+				nowIso: T0,
+			}).reason,
+		).toBe("LEASE_REQUIRED");
+
+		const unpatched = await readJson(
+			await call(
+				deps,
+				"PATCH",
+				`/api/hub/spaces/${encodeURIComponent(space.identifier)}`,
+				{ ignoreGlobs: [] },
+			),
+		);
+		expect(unpatched.status).toBe(200);
+		expect(env.pathIndex.getNodeByPath(space.tableId, "drop.log")).not.toBeNull();
+		expect(env.pathIndex.getNodeByPath(space.tableId, "sub/other.log")).not.toBeNull();
+	});
+
+	it("keeps per-path anchor snapshots for multi-path claims and flat snapshots for single-path callers (F-19)", async () => {
+		const env = await makeEnv();
+		const root = makeTempDir();
+		const aContent = "# Intro\n\nbody A";
+		const bContent = "# Intro\n\nbody B";
+		const space = registerSpace(env, root, {
+			"a.md": aContent,
+			"b.md": bContent,
+		});
+		const aHash = anchorsByName(
+			extractAnchorsFromContent("a.md", aContent),
+		).get("md:intro")?.contentHash;
+		const bHash = anchorsByName(
+			extractAnchorsFromContent("b.md", bContent),
+		).get("md:intro")?.contentHash;
+		expect(aHash).toBeTruthy();
+		expect(bHash).toBeTruthy();
+		expect(aHash).not.toBe(bHash);
+
+		const routeClaim = await readJson(
+			await call(depsFor(env), "POST", "/api/hub/claim", {
+				space: space.identifier,
+				paths: ["a.md", "b.md"],
+				agentId: "agent-a",
+				anchors: ["md:intro"],
+				nowIso: T0,
+			}),
+		);
+		expect(routeClaim.status).toBe(200);
+		const routeClaims = (
+			routeClaim.body.data as { claims: WorkspaceClaimRecord[] }
+		).claims;
+		const claimA = routeClaims.find(
+			(claim) => claim.metadata?.path === "a.md",
+		);
+		const claimB = routeClaims.find(
+			(claim) => claim.metadata?.path === "b.md",
+		);
+		expect(claimA?.metadata).toMatchObject({
+			anchorSnapshots: { "md:intro": aHash },
+		});
+		expect(claimB?.metadata).toMatchObject({
+			anchorSnapshots: { "md:intro": bHash },
+		});
+
+		env.occupancy.abort({
+			agentId: "agent-a",
+			all: true,
+			space,
+			nowIso: T0,
+		});
+		const direct = env.occupancy.claim({
+			space,
+			paths: ["a.md", "b.md"],
+			agentId: "agent-b",
+			anchors: ["md:intro"],
+			anchorSnapshotsByPath: {
+				"a.md": { "md:intro": aHash ?? "" },
+				"b.md": { "md:intro": bHash ?? "" },
+			},
+			nowIso: T0,
+		});
+		expect(
+			direct.claims.find((claim) => claim.metadata?.path === "a.md")?.metadata,
+		).toMatchObject({ anchorSnapshots: { "md:intro": aHash } });
+		expect(
+			direct.claims.find((claim) => claim.metadata?.path === "b.md")?.metadata,
+		).toMatchObject({ anchorSnapshots: { "md:intro": bHash } });
+
+		env.occupancy.abort({
+			agentId: "agent-b",
+			all: true,
+			space,
+			nowIso: T0,
+		});
+		const flat = env.occupancy.claim({
+			space,
+			paths: ["a.md"],
+			agentId: "agent-c",
+			anchors: ["md:intro"],
+			anchorSnapshots: { "md:intro": aHash ?? "" },
+			nowIso: T0,
+		});
+		expect(flat.claims[0]?.metadata).toMatchObject({
+			anchorSnapshots: { "md:intro": aHash },
 		});
 	});
 });

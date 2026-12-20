@@ -150,6 +150,8 @@ export interface HubClaimInput {
 	properties?: readonly string[];
 	anchors?: readonly string[];
 	anchorSnapshots?: Record<string, string>;
+	/** Per-path anchor snapshots keyed by normalized space-relative path. */
+	anchorSnapshotsByPath?: Record<string, Record<string, string>>;
 	ttlMs?: number;
 	notice?: string;
 	planId?: string;
@@ -267,6 +269,33 @@ export interface HubContextResult {
 	plannedIntents: CrdtRegisterRecord[];
 	activeLocks: RowLockRecord[];
 	recentHandoffs: WorkspaceClaimRecord[];
+}
+
+/** Per-node direct and subtree occupancy counts for a hub tree response. */
+export interface PathTreeOccupancyNodeRollup {
+	path: string;
+	claimCount: number;
+	planCount: number;
+	lockCount: number;
+	directClaimCount: number;
+	directPlanCount: number;
+	directLockCount: number;
+	subtreeClaimCount: number;
+	subtreePlanCount: number;
+	subtreeLockCount: number;
+}
+
+/** Additive occupancy/plan rollup attached to `GET /api/hub/tree` and `hub_tree`. */
+export interface PathTreeOccupancySummary {
+	path: string;
+	generatedAt: string;
+	claims: WorkspaceClaimRecord[];
+	plans: CrdtRegisterRecord[];
+	locks: RowLockRecord[];
+	claimCount: number;
+	planCount: number;
+	lockCount: number;
+	nodes: Record<string, PathTreeOccupancyNodeRollup>;
 }
 
 export interface PathOccupancyServiceOptions {
@@ -436,6 +465,27 @@ function normalizeAnchorSnapshotsInput(
 		const key = normalizeAnchorName(rawKey);
 		if (key.length === 0) continue;
 		result[key] = rawValue;
+	}
+	return result;
+}
+
+function normalizeAnchorSnapshotsByPathInput(
+	value: unknown,
+): Record<string, Record<string, string>> | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "object" || Array.isArray(value)) {
+		throw new HubValidationError(
+			"anchorSnapshotsByPath must be an object mapping paths to anchor snapshots",
+		);
+	}
+	const result: Record<string, Record<string, string>> = {};
+	for (const [rawPath, rawSnapshots] of Object.entries(
+		value as Record<string, unknown>,
+	)) {
+		const path = normalizeRelativePath(rawPath);
+		const snapshots = normalizeAnchorSnapshotsInput(rawSnapshots);
+		if (snapshots === undefined) continue;
+		result[path] = snapshots;
 	}
 	return result;
 }
@@ -631,6 +681,13 @@ export class PathOccupancyService {
 	private readonly pathIndex: PathIndexService;
 	private readonly events: WorkspaceEventSink;
 	private telemetry: PathOccupancyTelemetry | undefined;
+	private reportedWriteAnchorReconciler:
+		| ((
+				space: HubSpaceRecord,
+				relPath: string,
+				options?: { nowIso?: string },
+		  ) => void)
+		| undefined;
 
 	constructor(
 		db: ISqliteDatabase,
@@ -675,6 +732,48 @@ export class PathOccupancyService {
 	/** Event sink shared with the workspace layer (read-only accessor). */
 	getEventSink(): WorkspaceEventSink {
 		return this.events;
+	}
+
+	/**
+	 * Registers the (node-only) mirror callback used to reconcile anchors after
+	 * a portable write report updates the path index. Returns an unsubscribe
+	 * handle; the latest registered handler wins.
+	 */
+	setReportedWriteAnchorReconciler(
+		handler:
+			| ((
+					space: HubSpaceRecord,
+					relPath: string,
+					options?: { nowIso?: string },
+			  ) => void)
+			| undefined,
+	): () => void {
+		this.reportedWriteAnchorReconciler = handler;
+		return () => {
+			if (this.reportedWriteAnchorReconciler === handler) {
+				this.reportedWriteAnchorReconciler = undefined;
+			}
+		};
+	}
+
+	/**
+	 * Best-effort trigger called by `WriteReportService` after a hook/hub write
+	 * report updates the path index. It lets the mirror reconcile anchors even
+	 * when the watcher later sees no content/size change (same-size edits).
+	 */
+	reconcileReportedWriteAnchors(
+		spaceInput: HubSpaceRecord | string,
+		relPath: string,
+		options?: { nowIso?: string },
+	): void {
+		const handler = this.reportedWriteAnchorReconciler;
+		if (!handler) return;
+		try {
+			const space = this.resolveSpace(spaceInput);
+			handler(space, relPath, options);
+		} catch {
+			// Best-effort: report-write must not fail because anchors failed.
+		}
 	}
 
 	private resolveSpace(space: HubSpaceRecord | string | undefined): HubSpaceRecord {
@@ -885,6 +984,13 @@ export class PathOccupancyService {
 					entry.properties.includes(WILDCARD_PROPERTY),
 			);
 			if (owningClaim) {
+				const node = this.getNode(space, owningClaim.path, caches);
+				if (node?.kind === "file") {
+					// File claims stay `node`-scoped; keep the separate lock
+					// entry so the row-lock `subtree` + `*` rule still applies.
+					entries.push(lockEntry);
+					continue;
+				}
 				owningClaim.scope = "subtree";
 				owningClaim.properties = [WILDCARD_PROPERTY];
 				continue;
@@ -900,12 +1006,30 @@ export class PathOccupancyService {
 	): PathOccupancyViolation[] {
 		const violations: PathOccupancyViolation[] = [];
 		for (const target of targets) {
+			const matching: Array<{
+				entry: OccupancyEntry;
+				overlappingProperties: string[];
+			}> = [];
 			for (const entry of entries) {
 				const { overlaps, overlappingProperties } = overlapWithSubject(
 					target,
 					entry,
 				);
 				if (!overlaps) continue;
+				matching.push({ entry, overlappingProperties });
+			}
+			const claimKeys = new Set<string>();
+			for (const { entry } of matching) {
+				if (entry.kind !== "workspace-claim") continue;
+				claimKeys.add(`${entry.holderId}\0${entry.nodeId}\0${entry.path}`);
+			}
+			for (const { entry, overlappingProperties } of matching) {
+				if (
+					entry.kind === "row-lock" &&
+					claimKeys.has(`${entry.holderId}\0${entry.nodeId}\0${entry.path}`)
+				) {
+					continue;
+				}
 				violations.push({
 					kind: entry.kind,
 					tableId: entry.tableId,
@@ -1127,6 +1251,9 @@ export class PathOccupancyService {
 		const requestedScope = parseOptionalScope(input.scope);
 		const properties = normalizeInputProperties(input.properties, input.anchors);
 		const anchorSnapshots = normalizeAnchorSnapshotsInput(input.anchorSnapshots);
+		const anchorSnapshotsByPath = normalizeAnchorSnapshotsByPathInput(
+			input.anchorSnapshotsByPath,
+		);
 		const ttlMs = resolvePathTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const notice = readOptionalString(input.notice, "notice");
 		const planId =
@@ -1201,7 +1328,8 @@ export class PathOccupancyService {
 							nowIso: now.nowIso,
 						});
 					}
-					let effectiveSnapshots = anchorSnapshots;
+					let effectiveSnapshots =
+						anchorSnapshotsByPath?.[target.path] ?? anchorSnapshots;
 					if (
 						!properties.includes(WILDCARD_PROPERTY) &&
 						effectiveSnapshots === undefined
@@ -2064,6 +2192,101 @@ export class PathOccupancyService {
 			claims: claimIds.size,
 			plans: planKeys.size,
 			locks: lockKeys.size,
+		};
+	}
+
+	/**
+	 * Builds the additive occupancy/plan rollup for a hub tree query by reusing
+	 * {@link context}. `claims`, `plans`, and `locks` list the live occupancies
+	 * relevant to the requested subtree; `nodes` holds per-path direct and
+	 * subtree counts keyed by space-relative path.
+	 */
+	treeOccupancy(input: {
+		space: HubSpaceRecord | string;
+		path?: string;
+		nodePaths?: readonly string[];
+		nowIso?: string;
+	}): PathTreeOccupancySummary {
+		const space = this.resolveSpace(input.space);
+		const targetPath = normalizeRelativePath(input.path ?? "");
+		const now = resolveNow(input.nowIso);
+		const contextResult = this.context({
+			space,
+			path: targetPath,
+			handoffLimit: 0,
+			nowIso: now.nowIso,
+		});
+		const caches = createCaches();
+		const claimPaths: string[] = [];
+		for (const claim of contextResult.activeClaims) {
+			const described = this.describeClaim(space, claim, caches);
+			if (described) claimPaths.push(described.path);
+		}
+		const planPaths: string[] = [];
+		for (const plan of contextResult.plannedIntents) {
+			const described = this.describePlan(space, plan, caches);
+			if (described) planPaths.push(described.path);
+		}
+		const lockPaths: string[] = [];
+		for (const lock of contextResult.activeLocks) {
+			const path = this.resolveNodePath(space, lock.nodeId, caches);
+			if (path !== null) lockPaths.push(path);
+		}
+		const nodePathSet = new Set<string>();
+		for (const rawNodePath of input.nodePaths ?? []) {
+			try {
+				nodePathSet.add(normalizeRelativePath(rawNodePath));
+			} catch {
+				// Ignore malformed node paths.
+			}
+		}
+		for (const path of [...claimPaths, ...planPaths, ...lockPaths]) {
+			nodePathSet.add(path);
+		}
+		if (input.path !== undefined) nodePathSet.add(targetPath);
+		const nodes: Record<string, PathTreeOccupancyNodeRollup> = {};
+		for (const nodePath of nodePathSet) {
+			let directClaimCount = 0;
+			let directPlanCount = 0;
+			let directLockCount = 0;
+			let subtreeClaimCount = 0;
+			let subtreePlanCount = 0;
+			let subtreeLockCount = 0;
+			for (const path of claimPaths) {
+				if (path === nodePath) directClaimCount += 1;
+				if (isDescendantOrSelf(nodePath, path)) subtreeClaimCount += 1;
+			}
+			for (const path of planPaths) {
+				if (path === nodePath) directPlanCount += 1;
+				if (isDescendantOrSelf(nodePath, path)) subtreePlanCount += 1;
+			}
+			for (const path of lockPaths) {
+				if (path === nodePath) directLockCount += 1;
+				if (isDescendantOrSelf(nodePath, path)) subtreeLockCount += 1;
+			}
+			nodes[nodePath] = {
+				path: nodePath,
+				claimCount: directClaimCount,
+				planCount: directPlanCount,
+				lockCount: directLockCount,
+				directClaimCount,
+				directPlanCount,
+				directLockCount,
+				subtreeClaimCount,
+				subtreePlanCount,
+				subtreeLockCount,
+			};
+		}
+		return {
+			path: targetPath,
+			generatedAt: now.nowIso,
+			claims: contextResult.activeClaims,
+			plans: contextResult.plannedIntents,
+			locks: contextResult.activeLocks,
+			claimCount: contextResult.activeClaims.length,
+			planCount: contextResult.plannedIntents.length,
+			lockCount: contextResult.activeLocks.length,
+			nodes,
 		};
 	}
 

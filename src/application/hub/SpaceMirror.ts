@@ -6,11 +6,16 @@
 
 import { createHash, randomUUID } from "node:crypto";
 import {
+	closeSync,
+	constants as fsConstants,
 	type Dirent,
 	type FSWatcher,
+	fstatSync,
 	lstatSync,
+	openSync,
 	readFileSync,
 	readdirSync,
+	readSync,
 	realpathSync,
 	type Stats,
 	statSync,
@@ -70,6 +75,15 @@ export interface SpaceMirrorAnchorOccupancy {
 		anchors: readonly ExtractedAnchor[],
 		options?: { nowIso?: string },
 	): unknown;
+	setReportedWriteAnchorReconciler?(
+		handler:
+			| ((
+					space: HubSpaceRecord,
+					relPath: string,
+					options?: { nowIso?: string },
+			  ) => void)
+			| undefined,
+	): () => void;
 }
 
 export interface WatcherStats {
@@ -347,12 +361,86 @@ export function resolveContainedPath(
 	return candidateAbs;
 }
 
-function hashFile(absPath: string): string {
-	try {
-		return createHash("sha256").update(readFileSync(absPath)).digest("hex");
-	} catch {
-		return "";
+export type RegularFileReadResult =
+	| { ok: true; size: number; mtime: number; content: Buffer | null }
+	| { ok: false; reason: "missing" | "symlink" | "not-regular" | "error" };
+
+function errorCode(error: unknown): string | undefined {
+	if (typeof error !== "object" || error === null) return undefined;
+	const code = (error as { code?: unknown }).code;
+	return typeof code === "string" ? code : undefined;
+}
+
+function hashBytes(content: Buffer): string {
+	return createHash("sha256").update(content).digest("hex");
+}
+
+function readFdUpTo(fd: number, maxBytes: number): Buffer | null {
+	const chunks: Buffer[] = [];
+	const buffer = Buffer.allocUnsafe(64 * 1024);
+	let total = 0;
+	for (;;) {
+		const bytesRead = readSync(fd, buffer, 0, buffer.length, null);
+		if (bytesRead <= 0) break;
+		total += bytesRead;
+		if (total > maxBytes) return null;
+		chunks.push(Buffer.from(buffer.subarray(0, bytesRead)));
 	}
+	return Buffer.concat(chunks, total);
+}
+
+/**
+ * Opens a path with `O_NOFOLLOW` (when the platform provides it), verifies the
+ * opened descriptor is a regular file via `fstat`, and reads from that same
+ * descriptor. Symlinks and non-regular files are never followed.
+ */
+export function readRegularFileNoFollow(
+	absPath: string,
+	maxBytes: number,
+): RegularFileReadResult {
+	const noFollow =
+		typeof fsConstants.O_NOFOLLOW === "number"
+			? fsConstants.O_NOFOLLOW
+			: 0;
+	let fd: number;
+	try {
+		fd = openSync(absPath, fsConstants.O_RDONLY | noFollow);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ELOOP") return { ok: false, reason: "symlink" };
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return { ok: false, reason: "missing" };
+		}
+		return { ok: false, reason: "error" };
+	}
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) {
+			return { ok: false, reason: "not-regular" };
+		}
+		const size = stat.size;
+		const mtime = Math.trunc(stat.mtimeMs);
+		const content = size > maxBytes ? null : readFdUpTo(fd, maxBytes);
+		return { ok: true, size, mtime, content };
+	} catch {
+		return { ok: false, reason: "error" };
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			// Ignore close errors on an already-closed descriptor.
+		}
+	}
+}
+
+/** SHA-256 of a file read through the no-follow descriptor helper. */
+export function hashFile(
+	absPath: string,
+	maxBytes = Number.POSITIVE_INFINITY,
+): string {
+	const opened = readRegularFileNoFollow(absPath, maxBytes);
+	if (!opened.ok || opened.content === null) return "";
+	return hashBytes(opened.content);
 }
 
 function loadGitignore(dirAbs: string, baseRelDir: string, matcher: IgnoreMatcher): void {
@@ -438,28 +526,23 @@ function buildTreeSnapshot(
 				continue;
 			}
 			if (dirent.isFile()) {
-				let stat: Stats;
-				try {
-					stat = lstatSync(abs);
-				} catch {
+				const opened = readRegularFileNoFollow(abs, maxHashBytes);
+				if (!opened.ok) {
 					skipped += 1;
-					skippedByReason.error += 1;
+					if (opened.reason === "symlink") {
+						skippedByReason.symlink += 1;
+					} else {
+						skippedByReason.error += 1;
+					}
 					continue;
 				}
-				if (!stat.isFile()) {
-					skipped += 1;
-					skippedByReason.error += 1;
-					continue;
-				}
-				const size = stat.size;
-				const mtime = Math.trunc(stat.mtimeMs);
-				const contentHash = size <= maxHashBytes ? hashFile(abs) : "";
 				entries.set(rel, {
 					path: rel,
 					kind: "file",
-					size,
-					mtime,
-					contentHash,
+					size: opened.size,
+					mtime: opened.mtime,
+					contentHash:
+						opened.content !== null ? hashBytes(opened.content) : "",
 				});
 				files += 1;
 				continue;
@@ -545,6 +628,7 @@ export class SpaceMirror {
 	private telemetry: SpaceMirrorTelemetry | undefined;
 	private readonly watchers = new Map<string, WatchedSpace>();
 	private readonly osWatchers = new Map<string, SharedOsWatcher>();
+	private detachAnchorReconciler: (() => void) | undefined;
 
 	constructor(pathIndex: PathIndexService, options: SpaceMirrorOptions = {}) {
 		this.pathIndex = pathIndex;
@@ -569,6 +653,15 @@ export class SpaceMirror {
 		this.writeReports = options.writeReports;
 		this.occupancy = options.occupancy;
 		this.telemetry = options.telemetry;
+		if (
+			this.occupancy &&
+			typeof this.occupancy.setReportedWriteAnchorReconciler === "function"
+		) {
+			this.detachAnchorReconciler =
+				this.occupancy.setReportedWriteAnchorReconciler((space, relPath, options) => {
+					this.reconcileReportedAnchorPath(space, relPath, options);
+				});
+		}
 	}
 
 	/** Installs or replaces optional scan/watch telemetry callbacks. */
@@ -626,17 +719,11 @@ export class SpaceMirror {
 		const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
 		const absPath = resolveContainedPath(rootRealPath, normalized);
 		try {
-			const stat = lstatSync(absPath);
-			if (
-				!stat.isFile() ||
-				stat.isSymbolicLink() ||
-				stat.size > this.maxHashBytes
-			) {
-				return [];
-			}
+			const opened = readRegularFileNoFollow(absPath, this.maxHashBytes);
+			if (!opened.ok || opened.content === null) return [];
 			return extractAnchorsFromContent(
 				normalized,
-				readFileSync(absPath, "utf8"),
+				opened.content.toString("utf8"),
 			);
 		} catch {
 			return [];
@@ -931,15 +1018,23 @@ export class SpaceMirror {
 				queueDeletedNode(descendant);
 			}
 		};
-		const queueFileState = (
-			relPath: string,
-			absPath: string,
-			stat: Stats,
-		): void => {
-			const size = stat.size;
-			const mtime = Math.trunc(stat.mtimeMs);
-			const contentHash = size <= this.maxHashBytes ? hashFile(absPath) : "";
+		const queueFileState = (relPath: string, absPath: string): void => {
 			const existing = this.pathIndex.getNodeByPath(space.tableId, relPath);
+			const opened = readRegularFileNoFollow(absPath, this.maxHashBytes);
+			if (!opened.ok) {
+				if (existing && existing.kind !== "pending") {
+					if (existing.kind === "dir") {
+						queueDeletedWithDescendants(existing);
+					} else {
+						queueDeletedNode(existing);
+					}
+				}
+				return;
+			}
+			const size = opened.size;
+			const mtime = opened.mtime;
+			const contentHash =
+				opened.content !== null ? hashBytes(opened.content) : "";
 			if (!existing || existing.kind === "pending" || existing.kind !== "file") {
 				created.set(relPath, {
 					op: "created",
@@ -956,7 +1051,8 @@ export class SpaceMirror {
 				existing.contentHash !== contentHash ||
 				(contentHash === "" &&
 					existing.contentHash === "" &&
-					existing.mtime !== mtime);
+					existing.mtime !== mtime) ||
+				(isAnchorExtractableFile(relPath) && existing.mtime !== mtime);
 			if (changed) {
 				modified.set(relPath, {
 					op: "modified",
@@ -1023,6 +1119,14 @@ export class SpaceMirror {
 					}
 					if (isSymlink) {
 						skippedByReason.symlink += 1;
+						const existing = this.pathIndex.getNodeByPath(space.tableId, rel);
+						if (existing && existing.kind !== "pending") {
+							if (existing.kind === "dir") {
+								queueDeletedWithDescendants(existing);
+							} else {
+								queueDeletedNode(existing);
+							}
+						}
 						continue;
 					}
 					if (isDirectory) {
@@ -1041,7 +1145,7 @@ export class SpaceMirror {
 						continue;
 					}
 					if (stat.isFile()) {
-						queueFileState(rel, abs, stat);
+						queueFileState(rel, abs);
 					}
 				}
 				for (let index = childDirs.length - 1; index >= 0; index -= 1) {
@@ -1099,10 +1203,18 @@ export class SpaceMirror {
 			}
 			if (stat.isSymbolicLink()) {
 				skippedByReason.symlink += 1;
+				const existing = getIndexed();
+				if (existing && existing.kind !== "pending") {
+					if (existing.kind === "dir") {
+						queueDeletedWithDescendants(existing);
+					} else {
+						queueDeletedNode(existing);
+					}
+				}
 				continue;
 			}
 			if (stat.isFile()) {
-				queueFileState(relPath, absPath, stat);
+				queueFileState(relPath, absPath);
 				continue;
 			}
 			if (stat.isDirectory()) {
@@ -1162,37 +1274,66 @@ export class SpaceMirror {
 		rootRealPath: string,
 		changes: readonly MirrorChange[],
 	): void {
-		const occupancy = this.occupancy;
-		if (!occupancy) return;
+		if (!this.occupancy) return;
 		const seen = new Set<string>();
 		for (const change of changes) {
 			if (change.kind !== "file") continue;
 			if (change.op !== "created" && change.op !== "modified") continue;
 			if (seen.has(change.path)) continue;
 			seen.add(change.path);
-			if (!isAnchorExtractableFile(change.path)) continue;
-			if (
-				occupancy.hasActiveAnchorClaims &&
-				!occupancy.hasActiveAnchorClaims(space, change.path)
-			) {
-				continue;
+			this.reconcileAnchorFile(space, rootRealPath, change.path);
+		}
+	}
+
+	private reconcileAnchorFile(
+		space: HubSpaceRecord,
+		rootRealPath: string,
+		relPath: string,
+		options?: { nowIso?: string },
+	): void {
+		const occupancy = this.occupancy;
+		if (!occupancy) return;
+		if (!isAnchorExtractableFile(relPath)) return;
+		const claimOptions =
+			options?.nowIso !== undefined ? { nowIso: options.nowIso } : undefined;
+		if (
+			occupancy.hasActiveAnchorClaims &&
+			!occupancy.hasActiveAnchorClaims(space, relPath, claimOptions)
+		) {
+			return;
+		}
+		const absPath = absolutePathForRelative(rootRealPath, relPath);
+		try {
+			const opened = readRegularFileNoFollow(absPath, this.maxHashBytes);
+			if (!opened.ok || opened.content === null) return;
+			const anchors = extractAnchorsFromContent(
+				relPath,
+				opened.content.toString("utf8"),
+			);
+			if (claimOptions) {
+				occupancy.reconcileAnchors(space, relPath, anchors, claimOptions);
+			} else {
+				occupancy.reconcileAnchors(space, relPath, anchors);
 			}
-			const absPath = absolutePathForRelative(rootRealPath, change.path);
-			try {
-				const stat = lstatSync(absPath);
-				if (
-					!stat.isFile() ||
-					stat.isSymbolicLink() ||
-					stat.size > this.maxHashBytes
-				) {
-					continue;
-				}
-				const content = readFileSync(absPath, "utf8");
-				const anchors = extractAnchorsFromContent(change.path, content);
-				occupancy.reconcileAnchors(space, change.path, anchors);
-			} catch {
-				// A transient missing/unreadable file is retried on the next event.
-			}
+		} catch {
+			// A transient missing/unreadable file is retried on the next event.
+		}
+	}
+
+	private reconcileReportedAnchorPath(
+		space: HubSpaceRecord,
+		rawRelPath: string,
+		options?: { nowIso?: string },
+	): void {
+		if (!this.occupancy) return;
+		let relPath: string;
+		try {
+			relPath = normalizeRelativePath(rawRelPath);
+			if (relPath === "") return;
+			const rootRealPath = assertCanonicalSpaceRoot(space.rootPath);
+			this.reconcileAnchorFile(space, rootRealPath, relPath, options);
+		} catch {
+			// Hook-reported anchor reconciliation is best effort.
 		}
 	}
 
@@ -1247,6 +1388,8 @@ export class SpaceMirror {
 					existing.contentHash !== entry.contentHash ||
 					(entry.contentHash === "" &&
 						existing.contentHash === "" &&
+						existing.mtime !== entry.mtime) ||
+					(isAnchorExtractableFile(entry.path) &&
 						existing.mtime !== entry.mtime);
 				if (changed) {
 					modified.push({
@@ -1476,6 +1619,26 @@ export class SpaceMirror {
 		this.emitPendingPaths();
 	}
 
+	/**
+	 * Refreshes the settings snapshot of an actively watched space and runs a
+	 * full reconcile so changed `ignoreGlobs`, `mode`, or `requireLease` take
+	 * effect immediately. No-op when the space is not watched.
+	 */
+	updateWatchedSpace(spaceKey: string): void {
+		const state = this.findWatcher(spaceKey);
+		if (!state) return;
+		const space = this.pathIndex.requireSpace(spaceKey);
+		state.space = space;
+		if (state.timer !== undefined) {
+			clearTimeout(state.timer);
+			state.timer = undefined;
+		}
+		state.pendingPaths.clear();
+		state.needsFullReconcile = false;
+		this.emitPendingPaths();
+		this.reconcileSpace(space, true);
+	}
+
 	private scheduleWatchedFlush(state: WatchedSpace): void {
 		if (state.timer !== undefined) clearTimeout(state.timer);
 		state.timer = setTimeout(() => {
@@ -1627,6 +1790,8 @@ export class SpaceMirror {
 		this.osWatchers.clear();
 		this.telemetry?.onPendingPaths?.(0);
 		this.writeReports?.close();
+		this.detachAnchorReconciler?.();
+		this.detachAnchorReconciler = undefined;
 	}
 
 	dispose(): void {

@@ -196,22 +196,22 @@ interface ActivityPoint {
 	agentId: string | null;
 }
 
-interface ClaimEventExtras extends WorkspaceClaimEventClaim {
+interface ClaimEventExtras extends Omit<WorkspaceClaimEventClaim, "path"> {
 	metadata?: Record<string, unknown> | null;
 	path?: unknown;
 }
 
-interface PlanEventExtras extends WorkspacePlanEvent {
+interface PlanEventExtras extends Omit<WorkspacePlanEvent, "path"> {
 	value?: Record<string, unknown> | null;
 	metadata?: Record<string, unknown> | null;
 	path?: unknown;
 }
 
-interface LockEventExtras extends WorkspaceLockEvent {
+interface LockEventExtras extends Omit<WorkspaceLockEvent, "path"> {
 	path?: unknown;
 }
 
-interface PathEventExtras extends WorkspacePathEvent {
+interface PathEventExtras extends Omit<WorkspacePathEvent, "nodeId"> {
 	nodeId?: unknown;
 }
 

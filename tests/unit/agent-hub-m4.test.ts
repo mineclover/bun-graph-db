@@ -1767,3 +1767,133 @@ describe("M4 portability", () => {
 		}
 	});
 });
+
+describe("M4 Wave 1 regression (F-10)", () => {
+	it("includes occupancy and plan rollups on GET /api/hub/tree without changing existing fields", async () => {
+		const env = await makeEnv();
+		const { space } = registerSpace(env, {
+			"src/a.ts": "a",
+			"src/deep/b.ts": "b",
+		});
+		env.occupancy.plan({
+			space: space.identifier,
+			paths: ["src/a.ts"],
+			agentId: "agent-plan",
+			planId: "plan-tree",
+			ttlMs: 60_000,
+		});
+		env.occupancy.claim({
+			space: space.identifier,
+			paths: ["src/deep/b.ts"],
+			agentId: "agent-claim",
+			notice: "claiming b",
+			ttlMs: 60_000,
+		});
+		const srcNode = env.pathIndex.getNodeByPath(space.tableId, "src");
+		expect(srcNode).not.toBeNull();
+		env.concurrency.claimLock({
+			tableId: space.tableId,
+			nodeId: srcNode?.id ?? "",
+			ownerId: "batch",
+			ttlMs: 60_000,
+		});
+		const deps = depsFor(env);
+
+		const rootUrl = new URL(
+			`http://localhost/api/hub/tree?space=${encodeURIComponent(space.identifier)}`,
+		);
+		const rootResponse = await readJson(
+			await handleHubRoute(new Request(rootUrl), rootUrl, deps),
+		);
+		expect(rootResponse.status).toBe(200);
+		const rootData = rootResponse.body.data as {
+			space: HubSpaceRecord;
+			path: string;
+			depth: number;
+			root: PathIndexNode;
+			nodes: PathIndexNode[];
+			occupancy: {
+				path: string;
+				claims: WorkspaceClaimRecord[];
+				plans: CrdtRegisterRecord[];
+				locks: RowLockRecord[];
+				claimCount: number;
+				planCount: number;
+				lockCount: number;
+				nodes: Record<
+					string,
+					{
+						directClaimCount: number;
+						subtreeClaimCount: number;
+						directPlanCount: number;
+						directLockCount: number;
+					}
+				>;
+			};
+		};
+		expect(rootData.path).toBe("");
+		expect(rootData.root.path).toBe("");
+		expect(rootData.nodes.map((node) => node.path)).toEqual(
+			expect.arrayContaining(["src", "src/a.ts", "src/deep/b.ts"]),
+		);
+		expect(rootData.occupancy).toMatchObject({
+			path: "",
+			claimCount: 1,
+			planCount: 1,
+		});
+		expect(rootData.occupancy.claimCount).toBe(
+			rootData.occupancy.claims.length,
+		);
+		expect(rootData.occupancy.plans[0]).toMatchObject({
+			agentId: "agent-plan",
+			planId: "plan-tree",
+		});
+		expect(rootData.occupancy.claims[0]).toMatchObject({
+			agentId: "agent-claim",
+			metadata: { path: "src/deep/b.ts" },
+		});
+		expect(
+			rootData.occupancy.locks.some((lock) => lock.ownerId === "batch"),
+		).toBe(true);
+		expect(rootData.occupancy.nodes["src/deep/b.ts"]).toMatchObject({
+			directClaimCount: 1,
+			subtreeClaimCount: 1,
+		});
+		expect(rootData.occupancy.nodes["src/a.ts"]).toMatchObject({
+			directPlanCount: 1,
+			subtreePlanCount: 1,
+			directClaimCount: 0,
+		});
+
+		const subUrl = new URL(
+			`http://localhost/api/hub/tree?space=${encodeURIComponent(space.identifier)}&path=src`,
+		);
+		const subResponse = await readJson(
+			await handleHubRoute(new Request(subUrl), subUrl, deps),
+		);
+		expect(subResponse.status).toBe(200);
+		const subData = subResponse.body.data as {
+			path: string;
+			nodes: PathIndexNode[];
+			occupancy: {
+				path: string;
+				claimCount: number;
+				planCount: number;
+				nodes: Record<string, { directClaimCount: number }>;
+			};
+		};
+		expect(subData.path).toBe("src");
+		expect(subData.nodes.map((node) => node.path)).toEqual([
+			"src",
+			"src/a.ts",
+			"src/deep",
+			"src/deep/b.ts",
+		]);
+		expect(subData.occupancy).toMatchObject({
+			path: "src",
+			claimCount: 1,
+			planCount: 1,
+		});
+		expect(subData.occupancy.nodes["src/deep/b.ts"]?.directClaimCount).toBe(1);
+	});
+});
