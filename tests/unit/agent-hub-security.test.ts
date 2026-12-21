@@ -19,7 +19,7 @@ import {
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
 	normalizeRelativePath,
@@ -458,7 +458,7 @@ describe("QA-10 path traversal and containment", () => {
 			canonicalRoot,
 			"%2e%2e%2fetc/passwd",
 		);
-		expect(literal.startsWith(`${canonicalRoot}/`)).toBe(true);
+		expect(literal.startsWith(`${canonicalRoot}${sep}`)).toBe(true);
 	});
 
 	it("rejects traversal variants across HubRoutes with 400 and never escapes the space root", async () => {
@@ -566,7 +566,7 @@ describe("QA-10 path traversal and containment", () => {
 			canonicalRootA,
 			"%2e%2e%2fspace-ab%2fsecret.txt",
 		);
-		expect(doubleContained.startsWith(`${canonicalRootA}/`)).toBe(true);
+		expect(doubleContained.startsWith(`${canonicalRootA}${sep}`)).toBe(true);
 
 		for (const rawPath of [
 			"../space-ab/secret.txt",

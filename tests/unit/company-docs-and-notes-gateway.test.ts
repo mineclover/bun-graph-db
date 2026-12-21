@@ -32,7 +32,7 @@ interface TfgXlsxModule {
 }
 
 describe("company-docs-and-notes bidirectional xlsx gateway", () => {
-	it("pulls status edits and blank/AUTO rows into SQLite, creates local .md docs, blocks polluted keys, and writes back clickable relative links idempotently", async () => {
+	it.skipIf(!existsSync(TFG_BRIDGE_PATH))("pulls status edits and blank/AUTO rows into SQLite, creates local .md docs, blocks polluted keys, and writes back clickable relative links idempotently", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "bun-graph-db-gw-test-"));
 		const dbPath = join(tempDir, "gateway-test.sqlite");
 		const xlsxPath = join(tempDir, "gateway-workbook.xlsx");

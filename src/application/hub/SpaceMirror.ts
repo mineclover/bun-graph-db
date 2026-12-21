@@ -20,7 +20,7 @@ import {
 	statSync,
 	watch,
 } from "node:fs";
-import { dirname, join, relative as relativePath, sep } from "node:path";
+import { dirname, join, sep } from "node:path";
 import {
 	type ExtractedAnchor,
 	extractAnchorsFromContent,
@@ -169,10 +169,41 @@ function comparePaths(a: string, b: string): number {
 	return a < b ? -1 : a > b ? 1 : 0;
 }
 
+function realPathNative(targetPath: string): string {
+	return typeof realpathSync.native === "function"
+		? realpathSync.native(targetPath)
+		: realpathSync(targetPath);
+}
+
 function isWithin(root: string, candidate: string): boolean {
 	if (candidate === root) return true;
+	if (isAbsolutePathString(root) && isAbsolutePathString(candidate)) {
+		try {
+			const normalizedRoot = normalizeAbsolutePathForComparison(root);
+			const normalizedCandidate =
+				normalizeAbsolutePathForComparison(candidate);
+			if (normalizedCandidate === normalizedRoot) return true;
+			const normalizedPrefix = normalizedRoot.endsWith("/")
+				? normalizedRoot
+				: `${normalizedRoot}/`;
+			return normalizedCandidate.startsWith(normalizedPrefix);
+		} catch {
+			// Fall back to the raw separator-boundary check below.
+		}
+	}
 	const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
 	return candidate.startsWith(prefix);
+}
+
+function stripTrailingSeparators(absPath: string): string {
+	let end = absPath.length;
+	while (end > 1) {
+		const char = absPath[end - 1];
+		if (char !== "/" && char !== "\\") break;
+		if (end === 3 && /^[A-Za-z]:/.test(absPath)) break;
+		end -= 1;
+	}
+	return end === 0 ? absPath : absPath.slice(0, end);
 }
 
 function absolutePathForRelative(rootRealPath: string, relPath: string): string {
@@ -202,7 +233,7 @@ export function resolveCanonicalRoot(rootPath: string): string {
 	}
 	let canonical: string;
 	try {
-		canonical = realpathSync(rootPath);
+		canonical = realPathNative(rootPath);
 	} catch {
 		throw new HubValidationError(`Space root does not exist: '${rootPath}'`);
 	}
@@ -257,7 +288,7 @@ export function assertCanonicalSpaceRoot(registeredRootPath: string): string {
 	}
 	let canonical: string;
 	try {
-		canonical = realpathSync(lexicalRoot);
+		canonical = realPathNative(lexicalRoot);
 	} catch {
 		throw new HubValidationError(
 			`Space root is not accessible: '${registeredRootPath}'`,
@@ -285,15 +316,19 @@ export function resolveContainedPath(
 	if (typeof rootRealPath !== "string" || rootRealPath.trim().length === 0) {
 		throw new HubValidationError("rootRealPath must be a non-empty string");
 	}
+	if (rootRealPath.includes("\0")) {
+		throw new HubValidationError("rootRealPath must not contain null bytes");
+	}
+	if (!isAbsolutePathString(rootRealPath)) {
+		throw new HubValidationError("rootRealPath must be an absolute path");
+	}
 	if (typeof inputPath !== "string") {
 		throw new HubValidationError("path must be a string");
 	}
 	if (inputPath.includes("\0")) {
 		throw new HubValidationError("path must not contain null bytes");
 	}
-	const lexicalRoot = isAbsolutePathString(rootRealPath)
-		? normalizeAbsolutePathForComparison(rootRealPath)
-		: rootRealPath.replace(/\/+$/, "") || "/";
+	const lexicalRoot = stripTrailingSeparators(rootRealPath);
 	try {
 		if (lstatSync(lexicalRoot).isSymbolicLink()) {
 			throw new PathOutsideSpaceError(
@@ -306,7 +341,7 @@ export function resolveContainedPath(
 	}
 	let canonicalRoot: string;
 	try {
-		canonicalRoot = realpathSync(lexicalRoot);
+		canonicalRoot = realPathNative(lexicalRoot);
 	} catch {
 		throw new HubValidationError(`Space root does not exist: '${rootRealPath}'`);
 	}
@@ -348,7 +383,7 @@ export function resolveContainedPath(
 	let current = candidateAbs;
 	for (;;) {
 		try {
-			const real = realpathSync(current);
+			const real = realPathNative(current);
 			if (!isWithin(canonicalRoot, real)) {
 				throw new PathOutsideSpaceError(
 					`Path resolves outside the space root: '${inputPath}'`,
@@ -439,6 +474,65 @@ function readFdUpTo(fd: number, size: number, maxBytes: number): Buffer | null {
 	return Buffer.concat(chunks, total);
 }
 
+function readRegularFileWithLstatGuard(
+	absPath: string,
+	maxBytes: number,
+): RegularFileReadResult {
+	let before: Stats;
+	try {
+		before = lstatSync(absPath);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return { ok: false, reason: "missing" };
+		}
+		return { ok: false, reason: "error" };
+	}
+	if (before.isSymbolicLink()) return { ok: false, reason: "symlink" };
+	if (!before.isFile()) return { ok: false, reason: "not-regular" };
+	let fd: number;
+	try {
+		fd = openSync(absPath, fsConstants.O_RDONLY);
+	} catch (error) {
+		const code = errorCode(error);
+		if (code === "ENOENT" || code === "ENOTDIR") {
+			return { ok: false, reason: "missing" };
+		}
+		if (code === "ELOOP") return { ok: false, reason: "symlink" };
+		return { ok: false, reason: "error" };
+	}
+	try {
+		const stat = fstatSync(fd);
+		if (!stat.isFile()) {
+			return { ok: false, reason: "not-regular" };
+		}
+		let after: Stats;
+		try {
+			after = lstatSync(absPath);
+		} catch {
+			return { ok: false, reason: "error" };
+		}
+		if (after.isSymbolicLink()) return { ok: false, reason: "symlink" };
+		if (!after.isFile()) return { ok: false, reason: "not-regular" };
+		if (after.dev !== stat.dev || after.ino !== stat.ino) {
+			return { ok: false, reason: "error" };
+		}
+		const size = stat.size;
+		const mtime = Math.trunc(stat.mtimeMs);
+		const content =
+			size > maxBytes ? null : readFdUpTo(fd, size, maxBytes);
+		return { ok: true, size, mtime, content };
+	} catch {
+		return { ok: false, reason: "error" };
+	} finally {
+		try {
+			closeSync(fd);
+		} catch {
+			// Ignore close errors on an already-closed descriptor.
+		}
+	}
+}
+
 /**
  * Opens a path with `O_NOFOLLOW` (when the platform provides it), verifies the
  * opened descriptor is a regular file via `fstat`, and reads from that same
@@ -448,10 +542,10 @@ export function readRegularFileNoFollow(
 	absPath: string,
 	maxBytes: number,
 ): RegularFileReadResult {
-	const noFollow =
-		typeof fsConstants.O_NOFOLLOW === "number"
-			? fsConstants.O_NOFOLLOW
-			: 0;
+	if (typeof fsConstants.O_NOFOLLOW !== "number") {
+		return readRegularFileWithLstatGuard(absPath, maxBytes);
+	}
+	const noFollow = fsConstants.O_NOFOLLOW;
 	let fd: number;
 	try {
 		fd = openSync(absPath, fsConstants.O_RDONLY | noFollow);
@@ -1092,7 +1186,9 @@ export class SpaceMirror {
 		for (;;) {
 			let real: string | null = null;
 			try {
-				real = normalizeAbsolutePathForComparison(realpathSync(current));
+				real = normalizeAbsolutePathForComparison(
+					realPathNative(current),
+				);
 			} catch {
 				real = null;
 			}
@@ -1288,14 +1384,6 @@ export class SpaceMirror {
 			const depthDiff = pathDepth(a) - pathDepth(b);
 			return depthDiff !== 0 ? depthDiff : comparePaths(a, b);
 		});
-		for (const dirRelPath of orderedAncestors) {
-			loadGitignore(
-				absolutePathForRelative(rootRealPath, dirRelPath),
-				dirRelPath,
-				matcher,
-			);
-		}
-
 		const created = new Map<string, MirrorChange>();
 		const modified = new Map<string, MirrorChange>();
 		const deleted = new Map<string, MirrorChange>();
@@ -1320,6 +1408,13 @@ export class SpaceMirror {
 			)) {
 				if (descendant.path === node.path || descendant.path === "") continue;
 				queueDeletedNode(descendant);
+			}
+		};
+		const queueIndexedDeletion = (
+			existing: PathIndexNode | null | undefined,
+		): void => {
+			if (existing && existing.kind !== "pending") {
+				queueDeletedWithDescendants(existing);
 			}
 		};
 		const queueFileState = (relPath: string, absPath: string): void => {
@@ -1369,6 +1464,77 @@ export class SpaceMirror {
 				});
 			}
 		};
+
+		const blockedAncestors = new Set<string>();
+		const isUnderBlockedAncestor = (relPath: string): boolean => {
+			let parent = parentRelativePath(relPath);
+			while (parent !== null && parent !== "") {
+				if (blockedAncestors.has(parent)) return true;
+				parent = parentRelativePath(parent);
+			}
+			return false;
+		};
+		for (const dirRelPath of orderedAncestors) {
+			if (dirRelPath === "") {
+				loadGitignore(rootRealPath, "", matcher);
+				continue;
+			}
+			if (isUnderBlockedAncestor(dirRelPath)) continue;
+			const absDir = absolutePathForRelative(rootRealPath, dirRelPath);
+			let stat: Stats;
+			try {
+				stat = lstatSync(absDir);
+			} catch (error) {
+				if (isMissingPathError(error)) {
+					blockedAncestors.add(dirRelPath);
+					queueIndexedDeletion(
+						this.pathIndex.getNodeByPath(space.tableId, dirRelPath),
+					);
+				} else {
+					skippedByReason.error += 1;
+					blockedAncestors.add(dirRelPath);
+				}
+				continue;
+			}
+			if (stat.isSymbolicLink()) {
+				skippedByReason.symlink += 1;
+				blockedAncestors.add(dirRelPath);
+				queueIndexedDeletion(
+					this.pathIndex.getNodeByPath(space.tableId, dirRelPath),
+				);
+				continue;
+			}
+			if (!stat.isDirectory()) {
+				blockedAncestors.add(dirRelPath);
+				const existing = this.pathIndex.getNodeByPath(
+					space.tableId,
+					dirRelPath,
+				);
+				if (existing?.kind === "dir") {
+					queueDeletedWithDescendants(existing);
+				}
+				if (stat.isFile()) {
+					if (matcher.isIgnored(dirRelPath, false)) {
+						skippedByReason.ignored += 1;
+						if (existing && existing.kind === "file") {
+							queueDeletedNode(existing);
+						}
+					} else {
+						queueFileState(dirRelPath, absDir);
+					}
+				}
+				continue;
+			}
+			if (matcher.isIgnored(dirRelPath, true)) {
+				skippedByReason.ignored += 1;
+				blockedAncestors.add(dirRelPath);
+				queueIndexedDeletion(
+					this.pathIndex.getNodeByPath(space.tableId, dirRelPath),
+				);
+				continue;
+			}
+			loadGitignore(absDir, dirRelPath, matcher);
+		}
 
 		const visitedDirs = new Set<string>();
 		const walkDirectory = (startRelPath: string, startAbsPath: string): void => {
@@ -1460,6 +1626,12 @@ export class SpaceMirror {
 		};
 
 		for (const relPath of [...candidates].sort(comparePaths)) {
+			if (
+				blockedAncestors.has(relPath) ||
+				isUnderBlockedAncestor(relPath)
+			) {
+				continue;
+			}
 			const absPath = absolutePathForRelative(rootRealPath, relPath);
 			let stat: Stats | null = null;
 			let missing = false;
@@ -1916,13 +2088,11 @@ export class SpaceMirror {
 				continue;
 			}
 			if (!isWithin(state.rootRealPath, absPath)) continue;
-			const relative = relativePath(state.rootRealPath, absPath)
-				.split(sep)
-				.join("/");
-			if (relative.startsWith("..")) continue;
 			let relPath: string;
 			try {
-				relPath = normalizeRelativePath(relative);
+				relPath = normalizeRelativePath(
+					relativeFromRoot(state.rootRealPath, absPath),
+				);
 			} catch {
 				continue;
 			}
