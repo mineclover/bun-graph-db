@@ -105,7 +105,9 @@ function rewriteDeclarationContent(filePath: string, source: string): string {
 
 rmSync(TYPES_ROOT, { recursive: true, force: true });
 
-execFileSync("pnpm", ["exec", "tsc", "--project", "tsconfig.dts.json"], {
+const tscBin = resolve(PROJECT_ROOT, "node_modules", "typescript", "bin", "tsc");
+
+execFileSync(process.execPath, [tscBin, "--project", "tsconfig.dts.json"], {
 	cwd: PROJECT_ROOT,
 	stdio: "inherit",
 });
