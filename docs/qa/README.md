@@ -2,7 +2,7 @@
 docType: explanation
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-20"
+lastVerified: "2026-12-21"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/presentation/http/observability/MetricsRegistry.ts
@@ -24,6 +24,8 @@ sources:
   - scripts/benchmark-hotpaths.ts
   - scripts/benchmark-vector-storage.ts
   - scripts/test-lanes.ts
+  - src/presentation/http/StandaloneServer.ts
+  - .github/workflows/cross-platform.yml
   - docs/qa/baselines/hub-scan.baseline.json
   - docs/qa/baselines/hub-watch.baseline.json
   - docs/qa/baselines/hub-tree-10k.baseline.json
@@ -41,6 +43,8 @@ tests:
   - tests/unit/observability-studio-and-security-ops.test.ts
   - tests/unit/benchmark-hotpaths.test.ts
   - tests/unit/performance-monitor.test.ts
+  - tests/unit/pm-observability.test.ts
+  - tests/unit/cross-platform-paths.test.ts
   - tests/comprehensive/agent-hub-load.test.ts
   - tests/comprehensive/agent-hub-watcher-soak.test.ts
   - tests/e2e/agent-hub-restart.e2e.test.ts
@@ -94,9 +98,10 @@ flowchart LR
 
 ## 4. 기존 자산과의 연결
 
-- **실시간 메트릭**: `GET /metrics` (Prometheus 텍스트 / `?format=json`, 전역 `admin` 권한, [MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts), [OpsRoutes.ts](../../src/presentation/http/observability/OpsRoutes.ts))
+- **실시간 메트릭**: `GET /metrics` (Prometheus 텍스트 / `?format=json`, 전역 `admin` 권한, [MetricsRegistry.ts](../../src/presentation/http/observability/MetricsRegistry.ts), [OpsRoutes.ts](../../src/presentation/http/observability/OpsRoutes.ts)). 라우트 템플릿별 HTTP 지연(`bun_graph_db_http_route_duration_ms{route}`)·상태 코드(`bun_graph_db_http_responses_total{status}`), 옵트인 느린 작업(`bun_graph_db_slow_operations_total`), 런타임 메모리·이벤트 루프·SQLite WAL·대기 미추적 타이머 게이지를 함께 노출한다.
 - **감사 로그**: `GET /api/audit-log` (전역 `admin` 권한)
-- **인메모리 타이밍 유틸**: [PerformanceMonitor.ts](../../src/core/utils/PerformanceMonitor.ts) (현재 에이전트 허브 미연결)
+- **인메모리 타이밍 유틸**: [PerformanceMonitor.ts](../../src/core/utils/PerformanceMonitor.ts). `MetricsRegistry.attachPerformanceMonitor`와 `StandaloneServer`의 `BUN_GRAPH_DB_SLOW_OP_THRESHOLD_MS` 옵트인으로 HTTP·허브 스캔/감시/체크·MCP 허브 도구 지연을 기록하며, 미연결 시에는 집계 전용으로 동작한다.
+- **교차 플랫폼 검증**: [.github/workflows/cross-platform.yml](../../.github/workflows/cross-platform.yml)이 Ubuntu·macOS·Windows에서 문서·타입체크·훅 구문·허브/경로 테스트를 실행하고, [cross-platform-paths.test.ts](../../tests/unit/cross-platform-paths.test.ts)가 Windows 드라이브/UNC 경로와 훅·`pre-commit` 서브프로세스를 검증한다. `QA-13`은 원격 GitHub Actions의 Ubuntu/Windows 실행 확인 전까지 `PARTIAL` 상태다.
 - **테스트 레인**: [test-lanes.ts](../../scripts/test-lanes.ts) (`parallel-safe`, `serial-only`, `e2e`, `stress`)
 - **벤치마크**: [benchmark-hub-scan.ts](../../scripts/benchmark-hub-scan.ts)(메모리/`file-wal` 초기 스캔), [benchmark-hub-watch.ts](../../scripts/benchmark-hub-watch.ts)(10만 경로 증분 감시 지연), [benchmark-hub-board.ts](../../scripts/benchmark-hub-board.ts)(실제 SQLite `GET /api/hub/board` + `HubTreeState`), [benchmark-hotpaths.ts](../../scripts/benchmark-hotpaths.ts), [benchmark-vector-storage.ts](../../scripts/benchmark-vector-storage.ts)
 - **회귀 기준선 비교**: 공용 스키마·이중 임계값 비교는 [hub-benchmark-baseline.ts](../../scripts/hub-benchmark-baseline.ts)가 담당한다. [docs/qa/baselines/](./baselines/)의 JSON 기준선을 `--baseline <file> --enforce`로 적용하며, `pnpm run benchmark:hotpaths:enforce`는 핫패스 CI 기준선 게이트다. 허브 벤치마크는 `pnpm run benchmark:hub:scan`, `pnpm run benchmark:hub:watch`, `pnpm run benchmark:hub:board`로 실행한다.

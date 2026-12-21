@@ -2,7 +2,7 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-20"
+lastVerified: "2026-12-21"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/application/services/RowConcurrencyService.ts
@@ -35,6 +35,7 @@ sources:
   - scripts/hub-benchmark-baseline.ts
   - scripts/benchmark-hotpaths.ts
   - scripts/test-lanes.ts
+  - .github/workflows/cross-platform.yml
   - docs/qa/baselines/hub-scan.baseline.json
   - docs/qa/baselines/hub-watch.baseline.json
   - docs/qa/baselines/hub-tree-10k.baseline.json
@@ -51,6 +52,8 @@ tests:
   - tests/unit/agent-hub-telemetry.test.ts
   - tests/unit/agent-hub-security.test.ts
   - tests/unit/agent-hub-hook-faults.test.ts
+  - tests/unit/pm-observability.test.ts
+  - tests/unit/cross-platform-paths.test.ts
   - tests/unit/hub-benchmark-baseline.test.ts
   - tests/e2e/agent-hub-restart.e2e.test.ts
   - tests/comprehensive/agent-hub-load.test.ts
@@ -76,10 +79,10 @@ tests:
 | `PM-06` | SSE 스트림 생존·드롭·팬아웃 계측 | `IMPLEMENTED` | P1 | `WorkspaceEventStream.ts`, `WorkspaceEventBus`, `MetricsRegistry.ts`, `StandaloneServer.ts` | `WorkspaceEventStream` 텔레메트리가 `bun_graph_db_sse_active_clients` 게이지, `bun_graph_db_sse_dropped_clients_total{reason="slow_consumer|abort"}` 카운터, `bun_graph_db_sse_events_sent_total{type}` 카운터를 갱신한다. 연결 종료·드롭·이벤트 전송 시점에 카운터가 증분되며 서버가 `/api/workspace/events`와 `/api/hub/events` 스트림에 텔레메트리를 주입한다. |
 | `PM-07` | 앵커 재조정 결과 및 MCP 허브 도구 메트릭 | `IMPLEMENTED` | P1 | `PathOccupancyService.reconcileAnchors`, `McpRootToolHandlers.ts`, `MetricsRegistry.ts` | `bun_graph_db_hub_anchor_reconcile_total{outcome="kept|renamed|missing"}`, `bun_graph_db_hub_mcp_tool_calls_total{tool,outcome}`, `bun_graph_db_hub_mcp_tool_duration_ms{tool}`을 `/metrics`와 JSON 스냅숏에 노출한다. 앵커 재조정 결과는 `PathOccupancyService` 텔레메트리로, MCP `hub_*` 도구 호출·지연은 루트 MCP 핸들러 텔레메트리로 기록한다. |
 | `PM-08` | 버전 관리된 베이스라인 JSON 및 `--enforce` CI 게이트 | `IMPLEMENTED` | P0 | `scripts/hub-benchmark-baseline.ts`, `scripts/benchmark-hub-scan.ts`, `scripts/benchmark-hub-watch.ts`, `scripts/benchmark-hub-board.ts`, `docs/qa/baselines/`, `package.json` | 공용 스키마(`bun-graph-db.hub-benchmark-baseline.v1`)와 이중 임계값 비교(`medianMs` 15%·`p95Ms` 20% 각 5ms 절대 하한, 단일 샷 기간 15%·`maxAbsoluteMs`, RSS +20%/+32 MiB 경고 및 768 MiB 초과 실패)를 제공한다. 스캔·감시·1만 경로 보드·핫패스 버전 관리 기준선 JSON과 `--baseline`/`--enforce`/`--write-baseline`을 연결하고 `benchmark:hotpaths:enforce` 스크립트로 핫패스 회귀를 차단한다. |
-| `PM-09` | 이벤트→보기(Event-to-View) 지연 계측 | `PARTIAL` | P1 | `WorkspaceEvents.ts`, `HubTreeState.ts`, `hub-entry.ts` | `HubTreeState.eventToApplyStats()`가 `event.at`과 `apply()` 시각의 차이를 최근 500개 샘플 링 버퍼에 저장하고 `{count,p50Ms,p95Ms,maxMs}`를 반환하며 단위 테스트로 검증된다. 상태 바의 UI 진단 드로어 연결은 아직 구현되지 않았다. |
-| `PM-10` | HTTP 경로별 지연·상태 코드 Prometheus 내보내기 | `PLANNED` | P2 | `MetricsRegistry.ts`, `OpsRoutes.ts` | 카디널리티를 제한한 라우트 템플릿 라벨(`route="/api/hub/check"` 등)별 지연 히스토그램 및 `httpByStatus` Prometheus export 추가(현재 JSON 스냅숏에만 `httpByStatus` 존재). |
-| `PM-11` | `PerformanceMonitor` 허브 어댑터 또는 단일화 | `PLANNED` | P2 | `src/core/utils/PerformanceMonitor.ts`, `MetricsRegistry.ts` | 허브 서비스와 미연결된 `PerformanceMonitor`를 `MetricsRegistry`의 보조 상세 타이밍 백엔드(옵트인 느린 작업 캡처)로 연결하거나 경계 역할을 명확히 분리한다. |
-| `PM-12` | 런타임 메모리·이벤트 루프·SQLite WAL 압력 모니터 | `PLANNED` | P2 | `StandaloneServer.ts`, `MetricsRegistry.ts` | `process_resident_memory_bytes`, `nodejs_eventloop_lag_ms`, SQLite WAL 파일 크기·체크포인트 지연, `WriteReportService` 대기 타이머 수 게이지 추가. |
+| `PM-09` | 이벤트→보기(Event-to-View) 지연 계측 | `IMPLEMENTED` | P1 | `WorkspaceEvents.ts`, `HubTreeState.ts`, `hub-entry.ts`, `hub.css` | `HubTreeState.eventToApplyStats()`가 `event.at`과 `apply()` 시각의 차이를 최근 500개 샘플 링 버퍼에 저장해 `{count,p50Ms,p95Ms,maxMs}`를 반환하고 `formatEventToApplyDiagnostic`·`eventToApplySliStatus`가 SLI-11 상태(`<=200ms` Pass, `201..500ms` Warn, `>500ms` Fail, 표본 0개 idle `-`)를 계산한다. `/studio/hub` 상태 표시줄의 `진단` 토글(`data-role="diagnostics-toggle"`, `aria-expanded`)은 가상화 행 컨테이너 밖의 접이식 패널(`hidden` 기본)을 열어 `count`·`p50Ms`·`p95Ms`·`maxMs`·SLI-11, 스트림 상태, `eventCursor`, `eventCount`, 활성 공간 식별자와 실시간 `nodes`·`claims`·`plans`·`locks`·`untracked`를 표시하며 연 상태에서는 기존 렌더 루프에서만 갱신한다. |
+| `PM-10` | HTTP 경로별 지연·상태 코드 Prometheus 내보내기 | `IMPLEMENTED` | P2 | `MetricsRegistry.ts`, `OpsRoutes.ts` | `normalizeHttpRouteTemplate`이 동적 식별자와 임의 경로를 `/api/hub/spaces/:space`, `/api/nodes/:id`, `/studio/asset`, `/other` 등 제한된 라우트 템플릿으로 접고 멱등하게 유지한다. `recordHttpResponseMetric`이 정규화한 `route`를 넘겨 `bun_graph_db_http_route_duration_ms{route}` 히스토그램과 `bun_graph_db_http_responses_total{status}` 카운터를 Prometheus 텍스트와 JSON 스냅숏(`httpRouteDurationMs`, `httpByStatus`)에 노출한다. |
+| `PM-11` | `PerformanceMonitor` 허브 어댑터 또는 단일화 | `IMPLEMENTED` | P2 | `src/core/utils/PerformanceMonitor.ts`, `MetricsRegistry.ts`, `StandaloneServer.ts` | `PerformanceMonitor.record`가 사전 측정된 지속 시간을 타이머 없이 기록하고, `MetricsRegistry.attachPerformanceMonitor`·`recordOperationTiming`·`getSlowOperationSnapshot`이 옵트인으로 느린 작업(임계값 초과)을 최근 20건까지 보관하며 `bun_graph_db_slow_operations_total`과 JSON `slowOperations`를 노출한다. `StandaloneServer`는 `BUN_GRAPH_DB_SLOW_OP_THRESHOLD_MS`가 양의 유한수일 때만 모니터를 연결해 HTTP 요청, 허브 스캔·감시 재조정·체크, MCP 허브 도구 지연을 전달하고 미연결 시 추가 작업 없이 집계 전용으로 동작한다. |
+| `PM-12` | 런타임 메모리·이벤트 루프·SQLite WAL 압력 모니터 | `IMPLEMENTED` | P2 | `StandaloneServer.ts`, `MetricsRegistry.ts`, `WriteReportService.ts` | `WriteReportService.getPendingUntrackedCount()`가 대기 중인 미추적 타이머 수를 반환한다. `StandaloneServer`는 기동 시 `monitorEventLoopDelay({ resolution: 20 })`를 활성화하고 `cleanup()`에서 비활성화하며, `/metrics` 스크레이프 시 `process.memoryUsage().rss`, 유한 클램프한 이벤트 루프 지연(ms), 실제 파일 DB의 `${dbPath}-wal` 크기(`statSync`, `:memory:`는 `0`, 스크레이프 내 `PRAGMA wal_checkpoint` 금지), `hubPendingUntrackedTimers`를 제공한다. `MetricsRegistry`는 `bun_graph_db_process_resident_memory_bytes`, `bun_graph_db_nodejs_eventloop_lag_ms`, `bun_graph_db_sqlite_wal_size_bytes`, `bun_graph_db_sqlite_wal_checkpoint_duration_ms`, `bun_graph_db_hub_pending_untracked_timers`와 JSON `runtime`·`hub.pendingUntrackedTimers`·`recordSqliteWalCheckpoint`를 노출한다. |
 
 ---
 
@@ -87,7 +90,7 @@ tests:
 
 | ID | 기능명 | 상태 | 우선순위 | 현재 위치 / 제안 위치 | 상세 명세 |
 | --- | --- | --- | --- | --- | --- |
-| `QA-01` | 4-레인 테스트 분류 감사 및 실행기 | `IMPLEMENTED` | P0 | `scripts/test-lanes.ts` | `parallel-safe`, `serial-only`, `e2e`, `stress` 4개 레인의 중복/누락 자동 감사(`pnpm run test:lanes:audit`). 현재 총 175개 파일(123 / 37 / 5 / 10). |
+| `QA-01` | 4-레인 테스트 분류 감사 및 실행기 | `IMPLEMENTED` | P0 | `scripts/test-lanes.ts` | `parallel-safe`, `serial-only`, `e2e`, `stress` 4개 레인의 중복/누락 자동 감사(`pnpm run test:lanes:audit`). 현재 총 180개 파일(128 / 37 / 5 / 10). |
 | `QA-02` | 에이전트 허브 M1~M5 기능·통합 단위 테스트 | `IMPLEMENTED` | P0 | `tests/unit/agent-hub-m1..m5.test.ts` | 실제 SQLite(`createTestContainer()`)·임시 디렉터리·로컬 HTTP 서버·실제 훅/pre-commit 서브프로세스 기반 총 98개 케이스(M1 24, M2 18, M3 19, M4 14, M5 23). |
 | `QA-03` | 정적·번들·문서·MCP 규약 통합 게이트 | `IMPLEMENTED` | P0 | `package.json`, `scripts/check-docs.ts`, `scripts/check-release-artifacts.ts` | `check:static`, `release:check`(포터블 번들 `node:*` import 0개), `check:mcp-spec`(ToolAnnotations/outputSchema/structuredContent). |
 | `QA-04` | 10만 경로 초기 스캔 벤치마크 | `IMPLEMENTED` | P0 | `scripts/benchmark-hub-scan.ts` | 기본 200 dirs × 500 files(총 100,000 파일) 실제 생성 후 스캔을 측정한다. `--db-mode memory|file-wal`(실제 임시 SQLite 파일 + WAL, `finally` 정리), `--dirs`/`--files-per-dir`, `--baseline`/`--enforce`/`--write-baseline`을 지원하고 `dbMode`·`comparison`을 포함한 단일 JSON 라인을 출력한다. |
@@ -99,7 +102,7 @@ tests:
 | `QA-10` | 보안·경로 탈출·권한 퍼징 QA | `IMPLEMENTED` | P1 | `tests/unit/agent-hub-security.test.ts`, `PathNormalization.ts` | URL 인코딩·공백 감싼 `..` 탈출, 혼합 구분자, 유니코드 NFC/NFD, 중첩·순환·깨진 심볼릭 링크, `maxHashBytes` 경계, 비인가·교차 공간 토큰 접근 매트릭스와 훅 경로 검증을 다룬다. |
 | `QA-11` | `bin/agent-hub-hook`·`hub-pre-commit` 장애 주입 QA | `IMPLEMENTED` | P1 | `tests/unit/agent-hub-hook-faults.test.ts` | 타임아웃, HTTP 500, 비정상·부분 JSON·무효 `decision` 응답(`invalid_response`), `AGENT_HUB_FAIL_CLOSED=true|false` 경계, `PostToolUse` fail-open, 대량 스테이징 파일의 `pre-commit` 단일 배치 텔레메트리를 검증한다. |
 | `QA-12` | 영속성·재기동 복구·마이그레이션 호환 E2E | `IMPLEMENTED` | P1 | `tests/e2e/agent-hub-restart.e2e.test.ts`, `StandaloneServer.ts` | 임시 포트 0 기동·중지 핸들, 디스크 WAL SQLite 재기동 복구, M1~M4 스키마(`require_lease` 누락) 업그레이드와 점유·`pending` 노드·감시자 복구를 검증한다. |
-| `QA-13` | 크로스 플랫폼 감시/경로 호환성 매트릭스 | `PLANNED` | P2 | CI 매트릭스(macOS / Linux / Windows) | Linux `inotify` 비재귀/한계, macOS FSEvents 병합/워밍업, Windows 드라이브 문자·`\` 정규화·대소문자 비구분 경로 비교 및 감시 동작(F-22), `pre-commit` 경로 검증. 현재 자동 검증은 macOS/Linux 기준이며 Windows 동작은 미검증 플랜 항목이다. |
+| `QA-13` | 크로스 플랫폼 감시/경로 호환성 매트릭스 | `PARTIAL` | P2 | `.github/workflows/cross-platform.yml`, `tests/unit/cross-platform-paths.test.ts`, `PathNormalization.ts`, `bin/agent-hub-hook` | `.github/workflows/cross-platform.yml`이 `ubuntu-latest`·`macos-latest`·`windows-latest` 매트릭스(`fail-fast: false`)에서 Node 26·pnpm 12.21.0으로 `check:docs`, `typecheck`, `node --check` 훅 구문 검사, `cross-platform-paths`·허브 M1~M5·텔레메트리·훅 장애·보안·`pm-observability` 테스트를 실행한다. `tests/unit/cross-platform-paths.test.ts`가 Windows 드라이브 문자·`C:relative` 거부·UNC(`//server/share/...`)·혼합/후행 구분자·`..\` 탈출·공백 감싼 절대 경로·대소문자 비구분 루트 포함 관계와 `bin/agent-hub-hook`/`scripts/hub-pre-commit`의 경로 처리(대소문자·혼합 구분자·`git diff -z` 이름 변경/공백/유니코드)를 실제 서브프로세스로 검증한다. 워크플로 YAML과 테스트는 로컬 macOS에서 검증된 상태이며, 원격 GitHub Actions의 Ubuntu/Windows 실행은 푸시 후 확인한다. |
 | `QA-14` | 통합 QA 대시보드·리포트 아티팩트 생성기 | `IMPLEMENTED` | P2 | `scripts/run-hub-qa-report.ts`, `tests/unit/qa-hub-report.test.ts` | `G1~G6` 실행 결과, `/metrics?format=json` 스냅숏, 벤치마크 JSON, 브라우저 QA, `DEF-*`/`QA-*` 상태를 단일 `hub-qa-report.json`+`hub-qa-report.md` 및 Go/Conditional Go/No-Go 판정으로 집계(`pnpm run qa:hub:report`). |
 
 ---

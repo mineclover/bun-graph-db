@@ -98,9 +98,9 @@ describe("hub QA report", () => {
 		expect(countQaFeatures(parsed.qaFeatures)).toEqual({
 			total: 14,
 			implemented: 13,
-			partial: 0,
-			planned: 1,
-			byStatus: { IMPLEMENTED: 13, PARTIAL: 0, PLANNED: 1 },
+			partial: 1,
+			planned: 0,
+			byStatus: { IMPLEMENTED: 13, PARTIAL: 1, PLANNED: 0 },
 		});
 	});
 
