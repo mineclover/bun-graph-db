@@ -24,13 +24,20 @@ import type {
 	WorkspaceClaimEventClaim,
 	WorkspaceEvent,
 } from "@/application/services/WorkspaceEvents.js";
+import {
+	covers as scopeCovers,
+	type Scope,
+	type ScopeFacets,
+	WILDCARD_FACET,
+} from "@/application/occupancy/core/index.js";
 
-export const WHOLE_ROW = "*";
+export const WHOLE_ROW = WILDCARD_FACET;
 /** Node field shown as the first property column; the rest are attributes. */
 export const TITLE_PROPERTY = "title";
 const ACTIVE_CLAIM_STATUSES = new Set(["claimed", "updating"]);
 export const FLASH_MS = 1_800;
 const LOG_LIMIT = 200;
+const BOARD_SPACE = "occupancy-board";
 /** Activity points kept for {@link OccupancyBoardState.activityCenter}. */
 const ACTIVITY_LIMIT = 300;
 
@@ -123,8 +130,28 @@ function parseMs(iso: string | null): number {
 	return Number.isNaN(ms) ? Number.POSITIVE_INFINITY : ms;
 }
 
-function covers(properties: readonly string[], property: string): boolean {
-	return properties.includes(WHOLE_ROW) || properties.includes(property);
+function covers(
+	nodeId: string,
+	properties: readonly string[],
+	property: string,
+): boolean {
+	if (properties.length === 0) return false;
+	const leaseFacets: ScopeFacets = properties.includes(WHOLE_ROW)
+		? WILDCARD_FACET
+		: properties;
+	const lease: Scope = {
+		space: BOARD_SPACE,
+		path: [nodeId],
+		depth: "self",
+		facets: leaseFacets,
+	};
+	const target: Scope = {
+		space: BOARD_SPACE,
+		path: [nodeId],
+		depth: "self",
+		facets: [property],
+	};
+	return scopeCovers(lease, target);
 }
 
 function planKey(nodeId: string, agentId: string, planId: string): string {
@@ -413,10 +440,10 @@ export class OccupancyBoardState {
 	cell(nodeId: string, property: string): CellView {
 		this.reindex();
 		const claims = (this.claimsByNode.get(nodeId) ?? []).filter((claim) =>
-			covers(claim.properties, property),
+			covers(nodeId, claim.properties, property),
 		);
 		const plans = (this.plansByNode.get(nodeId) ?? []).filter((plan) =>
-			covers(plan.properties, property),
+			covers(nodeId, plan.properties, property),
 		);
 		const claim = claims[0] ?? null;
 		const agents = new Set([

@@ -1,5 +1,10 @@
 import {
-	findPropertyOverlap,
+	createTableRowScope,
+	intersectsFacets,
+	overlappingFacets,
+	overlaps,
+} from "@/application/occupancy/core/index.js";
+import {
 	normalizePropertyScope,
 	type OccupancyInspector,
 	type OccupancyMode,
@@ -1176,26 +1181,36 @@ export class AgentWorkspaceCrdtService {
 					])
 				: requestedProperties;
 			const isWholeNode = properties.includes(WILDCARD_PROPERTY);
+			const claimScope = createTableRowScope(tableId, nodeId, properties);
 
 			for (const row of liveRows) {
 				if (row.claim_id === claimId) {
 					continue;
 				}
-				const overlap = findPropertyOverlap(
-					properties,
+				const rowScope = createTableRowScope(
+					tableId,
+					nodeId,
 					parseStringArray(row.properties_json),
 				);
-				if (overlap.length > 0) {
-					throw new WorkspaceClaimConflictError({
-						nodeId,
-						holderClaimId: row.claim_id,
-						holderAgentId: row.agent_id,
-						holderPlanId: row.plan_id,
-						overlappingProperties: overlap,
-						holderNotice: row.notice,
-						expiresAt: row.expires_at,
-					});
+				if (!overlaps(claimScope, rowScope)) {
+					continue;
 				}
+				const overlap = overlappingFacets(
+					claimScope.facets,
+					rowScope.facets,
+				);
+				if (overlap.length === 0) {
+					continue;
+				}
+				throw new WorkspaceClaimConflictError({
+					nodeId,
+					holderClaimId: row.claim_id,
+					holderAgentId: row.agent_id,
+					holderPlanId: row.plan_id,
+					overlappingProperties: overlap,
+					holderNotice: row.notice,
+					expiresAt: row.expires_at,
+				});
 			}
 
 			// Enforce compatibility with low-level RowConcurrencyService whole-node locks.
@@ -1307,7 +1322,14 @@ export class AgentWorkspaceCrdtService {
 				.filter(
 					(reg) =>
 						isRegisterActive(reg, nowMs) &&
-						findPropertyOverlap(properties, reg.targetProperties).length > 0,
+						overlaps(
+							claimScope,
+							createTableRowScope(
+								tableId,
+								nodeId,
+								reg.targetProperties,
+							),
+						),
 				);
 
 			return {
@@ -1847,7 +1869,7 @@ export class AgentWorkspaceCrdtService {
 		const where = conds.join(" AND ");
 
 		const matchesProp = (props: string[]): boolean =>
-			property === null || findPropertyOverlap(props, [property]).length > 0;
+			property === null || intersectsFacets(props, [property]);
 
 		const claims = this.db
 			.query<WorkspaceClaimRow, Array<string | number>>(
@@ -2024,6 +2046,12 @@ export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
 		}
 		const nowMs = Date.parse(scope.nowIso);
 		const tableId = this.tableKeys.resolve(scope.tableId);
+		if (!scope.scope && scope.properties.length === 0) {
+			return [];
+		}
+		const targetScope =
+			scope.scope ??
+			createTableRowScope(tableId, scope.nodeId, scope.properties);
 		return this.db
 			.query<WorkspaceClaimRow, [string, string]>(
 				`SELECT * FROM agent_workspace_claims
@@ -2036,9 +2064,17 @@ export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
 					row.agent_id !== scope.actorId && !isExpired(row.expires_at, nowMs),
 			)
 			.flatMap((row): OccupancyViolation[] => {
-				const overlap = findPropertyOverlap(
-					scope.properties,
+				const claimScope = createTableRowScope(
+					tableId,
+					row.node_id,
 					parseStringArray(row.properties_json),
+				);
+				if (!overlaps(targetScope, claimScope)) {
+					return [];
+				}
+				const overlap = overlappingFacets(
+					targetScope.facets,
+					claimScope.facets,
 				);
 				if (overlap.length === 0) {
 					return [];

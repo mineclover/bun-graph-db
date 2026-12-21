@@ -9,12 +9,18 @@
  */
 
 import {
+	normalizeFacets,
+	overlappingFacets,
+	type Scope,
+	WILDCARD_FACET,
+} from "@/application/occupancy/core/index.js";
+import {
 	BaseException,
 	ErrorCode,
 } from "@/shared/exceptions/DomainException.js";
 
 /** The property name that stands for the whole node. */
-export const WILDCARD_PROPERTY = "*";
+export const WILDCARD_PROPERTY = WILDCARD_FACET;
 
 export type OccupancyMode = "advisory" | "enforce";
 
@@ -74,34 +80,37 @@ export function normalizePropertyScope(
 	if (!properties || properties.length === 0) {
 		return [WILDCARD_PROPERTY];
 	}
-	const cleaned = new Set<string>();
+	const cleaned: string[] = [];
 	for (const raw of properties) {
 		const trimmed = String(raw ?? "").trim();
 		if (trimmed.length > 0) {
-			cleaned.add(trimmed);
+			cleaned.push(trimmed);
 		}
 	}
-	if (cleaned.size === 0 || cleaned.has(WILDCARD_PROPERTY)) {
+	if (cleaned.length === 0) {
 		return [WILDCARD_PROPERTY];
 	}
-	return Array.from(cleaned).sort();
+	const normalized = normalizeFacets(cleaned);
+	return normalized === WILDCARD_FACET
+		? [WILDCARD_PROPERTY]
+		: [...normalized];
 }
 
 /** Properties two normalized scopes share; the wildcard overlaps everything. */
 export function findPropertyOverlap(a: string[], b: string[]): string[] {
+	const overlap = new Set(overlappingFacets(a, b));
+	if (overlap.size === 0) {
+		return [];
+	}
 	const aWild = a.includes(WILDCARD_PROPERTY);
 	const bWild = b.includes(WILDCARD_PROPERTY);
 	if (aWild && bWild) {
 		return [WILDCARD_PROPERTY];
 	}
-	if (aWild) {
-		return [...b];
-	}
-	if (bWild) {
-		return [...a];
-	}
-	const setB = new Set(b);
-	return a.filter((p) => setB.has(p));
+	// Preserve the legacy order of the non-wildcard side while sharing the
+	// protocol wildcard/intersection rules with the occupancy core.
+	const ordered = aWild ? b : a;
+	return ordered.filter((property) => overlap.has(property));
 }
 
 export type OccupancyViolationKind = "workspace-claim" | "row-lock";
@@ -126,6 +135,8 @@ export interface OccupancyScope {
 	/** Writer identity; occupancy held by the same identity is never a violation. */
 	actorId: string | null;
 	properties: string[];
+	/** Canonical protocol scope for the row/cell being written, when available. */
+	scope?: Scope;
 	nowIso: string;
 }
 
