@@ -77,7 +77,6 @@ import {
 } from "../../application/security/SecurityAuditLog.js";
 import {
 	type LeaseToken,
-	type LeaseTokenSetVerification,
 	LeaseTokenSyntaxError,
 	LeaseStore,
 	mergeLeaseTokenInputs,
@@ -890,10 +889,14 @@ const fallbackHubLeaseStores = new WeakMap<object, LeaseStore>();
 function resolveHubLeaseStore(hub: McpHubServices): LeaseStore | undefined {
 	if (hub.leaseStore) return hub.leaseStore;
 	const occupancy = hub.occupancy as unknown as {
+		getLeaseStore?: () => LeaseStore;
 		leaseStore?: LeaseStore;
 		workspace?: { leaseStore?: LeaseStore };
 		db?: ConstructorParameters<typeof LeaseStore>[0];
 	};
+	if (typeof occupancy.getLeaseStore === "function") {
+		return occupancy.getLeaseStore();
+	}
 	if (occupancy.leaseStore) return occupancy.leaseStore;
 	if (occupancy.workspace?.leaseStore) return occupancy.workspace.leaseStore;
 	if (!occupancy.db) return undefined;
@@ -970,64 +973,6 @@ function verifyHubLifecycleTokens(
 			}
 		}
 	}
-}
-
-function verifyHubCheckTokens(
-	hub: McpHubServices,
-	identity: McpResolvedAgentIdentity,
-	tokens: readonly LeaseToken[],
-): LeaseTokenSetVerification | undefined {
-	if (tokens.length === 0) return undefined;
-	const leaseStore = resolveHubLeaseStore(hub);
-	if (!leaseStore) {
-		return {
-			valid: false,
-			reason: "unknown",
-			message: "Lease authority is unavailable for token verification",
-			token: tokens[0] ?? { claimId: "", epoch: 0 },
-		};
-	}
-	return leaseStore.verifyLeaseTokens(tokens, {
-		holderAgentId: identity.agentId,
-		...(identity.subjectId !== undefined
-			? { holderSubjectId: identity.subjectId }
-			: {}),
-	});
-}
-
-function buildHubCheckTokenDenial(
-	result: ReturnType<PathOccupancyService["check"]>,
-	failure: Extract<LeaseTokenSetVerification, { valid: false }>,
-): Record<string, unknown> {
-	const reason =
-		failure.reason === "coverage"
-			? ("LEASE_REQUIRED" as const)
-			: ("LEASE_TOKEN_INVALID" as const);
-	const leaseTokenError =
-		failure.reason === "coverage"
-			? undefined
-			: {
-					reason: failure.reason,
-					claimId: failure.token.claimId,
-					epoch: failure.token.epoch,
-					message: failure.message,
-				};
-	const reportExtra =
-		leaseTokenError === undefined
-			? { reason }
-			: { reason, leaseTokenError };
-	return {
-		...result,
-		decision: "deny" as const,
-		reason,
-		...(leaseTokenError !== undefined ? { leaseTokenError } : {}),
-		report: {
-			...result.report,
-			allowed: false,
-			decision: "deny" as const,
-			...reportExtra,
-		},
-	};
 }
 
 function addClaimFencingFields<
@@ -1252,10 +1197,15 @@ async function handleHubTool(
 				}
 				case "hub_plan": {
 					await validateMcpHubSpacePaths(hub, args.space, args.paths);
+					const leaseTokens = readMcpLeaseTokens(args);
+					const epoch = readMcpEpoch(args);
 					return hub.occupancy.plan({
 						space: args.space as string,
 						paths: args.paths as string[],
 						agentId,
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
 						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
 						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
 						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
@@ -1268,6 +1218,8 @@ async function handleHubTool(
 						...(args.scope === "node" || args.scope === "subtree"
 							? { scope: args.scope }
 							: {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 					});
 				}
 				case "hub_claim": {
@@ -1347,6 +1299,9 @@ async function handleHubTool(
 						space: args.space as string,
 						paths: args.paths as string[],
 						agentId,
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
 						...(args.scope === "node" || args.scope === "subtree"
 							? { scope: args.scope }
 							: {}),
@@ -1365,6 +1320,8 @@ async function handleHubTool(
 						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
 						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
 						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 					});
 					return addClaimFencingFields(claimed);
 				}
@@ -1379,7 +1336,12 @@ async function handleHubTool(
 					const result = hub.occupancy.heartbeat({
 						agentId,
 						claimIds,
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
 						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 					});
 					return addClaimFencingFields(result);
 				}
@@ -1395,9 +1357,14 @@ async function handleHubTool(
 						agentId,
 						claimIds,
 						handoffSummary: args.handoffSummary as string,
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
 						...(Array.isArray(args.changedPaths)
 							? { changedPaths: args.changedPaths as string[] }
 							: {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 					});
 					return addClaimFencingFields(result);
 				}
@@ -1413,29 +1380,31 @@ async function handleHubTool(
 					});
 					const result = hub.occupancy.abort({
 						agentId,
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
 						...(claimIds ? { claimIds } : {}),
 						...(typeof args.all === "boolean" ? { all: args.all } : {}),
 						...(typeof args.space === "string" ? { space: args.space } : {}),
 						...(typeof args.reason === "string" ? { reason: args.reason } : {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 					});
 					return addClaimFencingFields(result);
 				}
 				case "hub_check": {
 					const target = await resolveMcpHubCheckTarget(hub, args);
 					const leaseTokens = readMcpLeaseTokens(args);
-					readMcpEpoch(args);
-					const tokenVerification = verifyHubCheckTokens(
-						hub,
-						identity,
-						leaseTokens,
-					);
-					const tokenDenied =
-						tokenVerification !== undefined &&
-						!tokenVerification.valid;
+					const epoch = readMcpEpoch(args);
 					const result = hub.occupancy.check({
 						agentId,
 						op: args.op as "write" | "delete" | "move",
 						telemetrySurface: "mcp",
+						...(identity.subjectId !== undefined
+							? { subjectId: identity.subjectId }
+							: {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 						...target,
 						...(args.mode === "advisory" || args.mode === "enforce"
 							? { mode: args.mode }
@@ -1446,17 +1415,35 @@ async function handleHubTool(
 						...(Array.isArray(args.anchors)
 							? { anchors: args.anchors as string[] }
 							: {}),
-						...(tokenDenied ? { recordTelemetry: false } : {}),
+						...(args.scope === "node" || args.scope === "subtree"
+							? { scope: args.scope }
+							: {}),
+						...(typeof args.fromPath === "string"
+							? { fromPath: args.fromPath }
+							: {}),
+						...(typeof args.from === "string"
+							? { from: args.from }
+							: {}),
+						...(typeof args.fromAbsPath === "string"
+							? { fromAbsPath: args.fromAbsPath }
+							: {}),
+						...(typeof args.toPath === "string"
+							? { toPath: args.toPath }
+							: {}),
+						...(typeof args.allowOverwrite === "boolean"
+							? { allowOverwrite: args.allowOverwrite }
+							: {}),
+						...(typeof args.structural === "boolean"
+							? { structural: args.structural }
+							: {}),
+						...(args.anchorEdit !== undefined
+							? {
+									anchorEdit: args.anchorEdit as Parameters<
+										PathOccupancyService["check"]
+									>[0]["anchorEdit"],
+								}
+							: {}),
 					});
-					if (
-						tokenVerification !== undefined &&
-						!tokenVerification.valid
-					) {
-						return buildHubCheckTokenDenial(
-							result,
-							tokenVerification,
-						);
-					}
 					if (!hub.occupancy.hasDecisionTelemetry?.()) {
 						const reason =
 							result.reason === "LEASE_REQUIRED"

@@ -12,12 +12,32 @@ import {
 	type WorkspaceClaimRecord,
 } from "@/application/services/AgentWorkspaceCrdtService.js";
 import {
+	covers,
+	isPrefix,
+	normalizeScope,
+	overlaps,
+	overlappingFacets,
+	type Scope,
+	type ScopeFacets,
+	ScopeValidationError,
+	WILDCARD_FACET,
+} from "@/application/occupancy/core/index.js";
+import {
+	LeaseStore,
+	type LeaseTokenInput,
+	type LeaseTokenSetVerification,
+	mergeLeaseTokenInputs,
+} from "@/application/occupancy/store/index.js";
+import {
 	buildOccupancyReport,
 	findPropertyOverlap,
 	isOccupancyMode,
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
 	normalizePropertyScope,
 	type OccupancyMode,
 	type OccupancyReport,
+	type OccupancyReportReason,
 	type OccupancyViolation,
 	type OccupancyViolationKind,
 	resolveOccupancyMode,
@@ -27,6 +47,7 @@ import type {
 	RowConcurrencyService,
 	RowLockRecord,
 } from "@/application/services/RowConcurrencyService.js";
+import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import type { WorkspaceEventSink } from "@/application/services/WorkspaceEvents.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
@@ -34,6 +55,7 @@ import {
 	isAbsolutePathString,
 	isDescendantOrSelf,
 	normalizeRelativePath,
+	parentRelativePath,
 	PathOutsideSpaceError,
 	subtreePathRange,
 } from "./PathNormalization.js";
@@ -64,6 +86,10 @@ export type HubCheckTelemetryReason =
 	| "OCCUPANCY_CONFLICT"
 	| "LEASE_REQUIRED";
 
+export type HubCheckReason =
+	| OccupancyReportReason
+	| "OVERWRITE_NOT_ALLOWED";
+
 export type HubCheckTelemetrySurface = "rest" | "mcp" | "service";
 
 export interface HubCheckDecisionTelemetry {
@@ -91,8 +117,45 @@ export interface PathOccupancyViolation extends OccupancyViolation {
 
 export type PathOccupancyReport = OccupancyReport & {
 	violations: PathOccupancyViolation[];
-	reason?: "LEASE_REQUIRED";
+	decision?: HubCheckDecision;
+	reason?: HubCheckReason;
+	leaseTokenError?: HubLeaseTokenError;
+	uncoveredScopes?: Scope[];
 };
+
+export interface HubLeaseTokenError {
+	reason: string;
+	claimId: string;
+	epoch: number;
+	message: string;
+}
+
+export interface HubAnchorEditInput {
+	/** Anchor facets edited while keeping anchor names and structure stable. */
+	anchors?: readonly string[];
+	/** True when content may be structurally rewritten (renamed/dropped anchors). */
+	structural?: boolean;
+}
+
+export interface HubMoveWriteScopesInput {
+	space: string;
+	fromPath: string;
+	toPath: string;
+	/** Destination is an indexed file or directory (a real overwrite target). */
+	destinationExists?: boolean;
+	/** Destination path carries an active lease (including a `pending` lease). */
+	destinationHasPendingLease?: boolean;
+	allowOverwrite?: boolean;
+}
+
+export interface HubMoveWriteScopes {
+	from: Scope;
+	fromParentChildren: Scope;
+	toParentChildren: Scope;
+	target?: Scope;
+	overwrite: boolean;
+	requiredScopes: Scope[];
+}
 
 export interface PathClaimConflict {
 	/** Path of the occupancy that blocks the claim. */
@@ -139,6 +202,11 @@ export interface HubPlanInput {
 	properties?: readonly string[];
 	anchors?: readonly string[];
 	scope?: PathOccupancyScope;
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -155,6 +223,11 @@ export interface HubClaimInput {
 	ttlMs?: number;
 	notice?: string;
 	planId?: string;
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -162,6 +235,11 @@ export interface HubHeartbeatInput {
 	agentId: string;
 	claimIds: readonly string[];
 	ttlMs?: number;
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -170,6 +248,11 @@ export interface HubCompleteInput {
 	claimIds: readonly string[];
 	handoffSummary: string;
 	changedPaths?: readonly string[];
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -179,6 +262,11 @@ export interface HubAbortInput {
 	all?: boolean;
 	space?: HubSpaceRecord | string;
 	reason?: string;
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -189,8 +277,28 @@ export interface HubCheckInput {
 	agentId: string;
 	op: HubCheckOp;
 	mode?: OccupancyMode;
+	scope?: PathOccupancyScope;
 	properties?: readonly string[];
 	anchors?: readonly string[];
+	/** Space-relative source path for `op: "move"` checks. */
+	fromPath?: string;
+	/** Alias for {@link fromPath}. */
+	from?: string;
+	/** Absolute source path for `op: "move"` checks. */
+	fromAbsPath?: string;
+	/** Alias for {@link path} used by move callers. */
+	toPath?: string;
+	/** Explicit overwrite opt-in for move checks targeting an existing path. */
+	allowOverwrite?: boolean;
+	/** True when a write may rename or drop anchors (requires content or `*`). */
+	structural?: boolean;
+	/** In-place anchor edit metadata; `structural: true` requires content or `*`. */
+	anchorEdit?: boolean | HubAnchorEditInput | readonly string[];
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	/** Whether to emit check decision telemetry (defaults to `true`). */
 	recordTelemetry?: boolean;
 	nowIso?: string;
@@ -235,7 +343,9 @@ export interface HubCheckResult {
 	op: HubCheckOp;
 	decision: HubCheckDecision;
 	report: PathOccupancyReport;
-	reason?: "LEASE_REQUIRED";
+	reason?: HubCheckReason;
+	leaseTokenError?: HubLeaseTokenError;
+	requiredScopes?: Scope[];
 }
 
 export interface AnchorRenameRecord {
@@ -321,19 +431,23 @@ interface OccupancyEntry {
 	tableId: string;
 	nodeId: string;
 	holderId: string;
+	holderSubjectId: string | null;
 	holderClaimId: string | null;
 	holderPlanId: string | null;
 	path: string;
 	scope: PathOccupancyScope;
+	canonicalScope: Scope;
 	properties: string[];
 	notice: string | null;
 	expiresAt: string;
 }
 
-interface OverlapSubject {
+interface OverlapTarget {
 	holderId: string;
+	subjectId?: string | null;
 	path: string;
 	scope: PathOccupancyScope;
+	canonicalScope: Scope;
 	properties: string[];
 }
 
@@ -461,6 +575,233 @@ function normalizeInputProperties(
 		combined.push(...normalizeExplicitList(anchors, "anchors"));
 	}
 	return normalizePropertyScope(combined);
+}
+
+function pathSegments(relPath: string): string[] {
+	return relPath === "" ? [] : relPath.split("/");
+}
+
+function scopePathString(scope: Scope): string {
+	return scope.path.join("/");
+}
+
+function facetsToScopeProperties(facets: ScopeFacets): string[] {
+	return facets === WILDCARD_FACET ? [WILDCARD_PROPERTY] : [...facets];
+}
+
+function facetsForScope(
+	scope: PathOccupancyScope,
+	properties: readonly string[],
+	strict: boolean,
+): ScopeFacets {
+	if (scope === "subtree") {
+		if (properties.includes(WILDCARD_PROPERTY)) return WILDCARD_FACET;
+		if (strict) {
+			throw new HubValidationError(
+				"Scope facets must be '*' when depth is 'subtree'; explicit facet lists are not allowed",
+			);
+		}
+		return WILDCARD_FACET;
+	}
+	return properties.length === 0 ? WILDCARD_FACET : properties;
+}
+
+function createCanonicalScope(
+	spaceKey: string,
+	relPath: string,
+	scope: PathOccupancyScope,
+	properties: readonly string[],
+	strict: boolean,
+): Scope {
+	const depth = scope === "subtree" ? "subtree" : "self";
+	try {
+		return normalizeScope({
+			space: spaceKey,
+			path: pathSegments(relPath),
+			depth,
+			facets: facetsForScope(scope, properties, strict),
+		});
+	} catch (error) {
+		if (error instanceof ScopeValidationError) {
+			if (strict) {
+				throw new HubValidationError(error.message);
+			}
+			return normalizeScope({
+				space: spaceKey,
+				path: pathSegments(relPath),
+				depth,
+				facets: WILDCARD_FACET,
+			});
+		}
+		throw error;
+	}
+}
+
+function normalizeOptionalSubject(input: {
+	subjectId?: unknown;
+	holderSubjectId?: unknown;
+}): string | null | undefined {
+	const raw =
+		input.subjectId !== undefined ? input.subjectId : input.holderSubjectId;
+	if (raw === undefined) return undefined;
+	if (raw === null) return null;
+	if (typeof raw !== "string" || raw.trim().length === 0) {
+		throw new HubValidationError("subjectId must be a non-empty string");
+	}
+	return raw.trim();
+}
+
+function normalizeOptionalEpoch(value: unknown): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+		throw new HubValidationError("epoch must be a positive safe integer");
+	}
+	return value;
+}
+
+function normalizeLeaseTokenInputs(
+	leaseToken: LeaseTokenInput | undefined,
+	leaseTokens: readonly LeaseTokenInput[] | undefined,
+): LeaseTokenInput[] {
+	return mergeLeaseTokenInputs(leaseToken, leaseTokens);
+}
+
+function holderSubjectMatches(
+	leaseSubjectId: string | null,
+	requestSubjectId: string | null | undefined,
+): boolean {
+	if (requestSubjectId === undefined || requestSubjectId === null) return true;
+	return leaseSubjectId === null || leaseSubjectId === requestSubjectId;
+}
+
+function resolveInputScope(
+	spaceKey: string,
+	relPath: string,
+	node: PathIndexNode | null,
+	requestedScope: PathOccupancyScope | undefined,
+	properties: readonly string[],
+): { scopeKind: PathOccupancyScope; canonicalScope: Scope } {
+	const scopeKind = resolveOccupancyScope(node, requestedScope);
+	return {
+		scopeKind,
+		canonicalScope: createCanonicalScope(
+			spaceKey,
+			relPath,
+			scopeKind,
+			properties,
+			true,
+		),
+	};
+}
+
+export function buildMoveWriteScopes(
+	input: HubMoveWriteScopesInput,
+): HubMoveWriteScopes {
+	if (typeof input.space !== "string" || input.space.trim().length === 0) {
+		throw new HubValidationError("space must be a non-empty string");
+	}
+	const space = input.space.trim();
+	const fromPath = normalizeRelativePath(input.fromPath);
+	const toPath = normalizeRelativePath(input.toPath);
+	if (fromPath === "" || toPath === "") {
+		throw new HubValidationError(
+			"move source and destination must not be the space root",
+		);
+	}
+	if (fromPath === toPath) {
+		throw new HubValidationError(
+			"move source and destination must be different",
+		);
+	}
+	if (isPrefix(pathSegments(fromPath), pathSegments(toPath))) {
+		throw new HubValidationError(
+			`Cannot move path '${fromPath}' into itself ('${toPath}')`,
+		);
+	}
+	if (isPrefix(pathSegments(toPath), pathSegments(fromPath))) {
+		throw new HubValidationError(
+			`Cannot replace ancestor path '${toPath}' with '${fromPath}'`,
+		);
+	}
+	const overwrite =
+		input.destinationExists === true ||
+		input.destinationHasPendingLease === true;
+	if (overwrite && input.allowOverwrite !== true) {
+		throw new HubValidationError(
+			"Move overwrite requires allowOverwrite: true",
+		);
+	}
+	const from = createCanonicalScope(
+		space,
+		fromPath,
+		"subtree",
+		[WILDCARD_PROPERTY],
+		true,
+	);
+	const fromParent = parentRelativePath(fromPath) ?? "";
+	const toParent = parentRelativePath(toPath) ?? "";
+	const fromParentChildren = createCanonicalScope(
+		space,
+		fromParent,
+		"node",
+		["children"],
+		true,
+	);
+	const toParentChildren = createCanonicalScope(
+		space,
+		toParent,
+		"node",
+		["children"],
+		true,
+	);
+	const target = overwrite
+		? createCanonicalScope(
+				space,
+				toPath,
+				"subtree",
+				[WILDCARD_PROPERTY],
+				true,
+			)
+		: undefined;
+	const requiredScopes: Scope[] = [from, fromParentChildren];
+	if (toParent !== fromParent) requiredScopes.push(toParentChildren);
+	if (target) requiredScopes.push(target);
+	return {
+		from,
+		fromParentChildren,
+		toParentChildren,
+		...(target ? { target } : {}),
+		overwrite,
+		requiredScopes,
+	};
+}
+
+function buildStoredOccupancyScope(
+	spaceKey: string,
+	relPath: string,
+	node: PathIndexNode | null,
+	storedScope: unknown,
+	properties: readonly string[],
+): { scopeKind: PathOccupancyScope; canonicalScope: Scope } {
+	let scopeKind: PathOccupancyScope;
+	if (storedScope === "node" || storedScope === "subtree") {
+		scopeKind = storedScope;
+	} else {
+		scopeKind = resolveOccupancyScope(node, undefined);
+	}
+	if (scopeKind === "subtree" && node?.kind === "file") {
+		scopeKind = "node";
+	}
+	return {
+		scopeKind,
+		canonicalScope: createCanonicalScope(
+			spaceKey,
+			relPath,
+			scopeKind,
+			properties,
+			false,
+		),
+	};
 }
 
 function normalizeAnchorSnapshotsInput(
@@ -635,37 +976,6 @@ function resolveNow(nowIso?: string): { nowIso: string; nowMs: number } {
 	return { nowIso: new Date(nowMs).toISOString(), nowMs };
 }
 
-function overlapWithSubject(
-	target: OverlapSubject,
-	other: OverlapSubject,
-): { overlaps: boolean; overlappingProperties: string[] } {
-	if (target.holderId === other.holderId) {
-		return { overlaps: false, overlappingProperties: [] };
-	}
-	const propertyOverlap = findPropertyOverlap(
-		target.properties,
-		other.properties,
-	);
-	if (target.path === other.path) {
-		if (propertyOverlap.length > 0) {
-			return { overlaps: true, overlappingProperties: propertyOverlap };
-		}
-		return { overlaps: false, overlappingProperties: [] };
-	}
-	const targetCovers = (target.scope === "subtree" && isDescendantOrSelf(target.path, other.path));
-	const otherCovers = (other.scope === "subtree" && isDescendantOrSelf(other.path, target.path));
-	if (targetCovers || otherCovers) {
-		return {
-			overlaps: true,
-			overlappingProperties:
-				propertyOverlap.length > 0
-					? propertyOverlap
-					: [...target.properties],
-		};
-	}
-	return { overlaps: false, overlappingProperties: [] };
-}
-
 function matchesContextPath(
 	entryPath: string,
 	entryScope: PathOccupancyScope,
@@ -696,6 +1006,8 @@ export class PathOccupancyService {
 	private readonly workspace: AgentWorkspaceCrdtService;
 	private readonly concurrency: RowConcurrencyService;
 	private readonly pathIndex: PathIndexService;
+	private readonly leaseStore: LeaseStore;
+	private readonly tableKeys: TableKeyResolver;
 	private readonly events: WorkspaceEventSink;
 	private telemetry: PathOccupancyTelemetry | undefined;
 	private reportedWriteAnchorReconciler:
@@ -717,6 +1029,11 @@ export class PathOccupancyService {
 		this.workspace = workspace;
 		this.concurrency = concurrency;
 		this.pathIndex = pathIndex;
+		const sharedLeaseStore = (
+			workspace as unknown as { leaseStore?: LeaseStore }
+		).leaseStore;
+		this.leaseStore = sharedLeaseStore ?? new LeaseStore(db);
+		this.tableKeys = new TableKeyResolver(db);
 		const providedEvents =
 			typeof (options as WorkspaceEventSink).atomically === "function"
 				? (options as WorkspaceEventSink)
@@ -731,6 +1048,7 @@ export class PathOccupancyService {
 		this.pathIndex.ensureSchema();
 		this.concurrency.ensureSchema();
 		this.workspace.ensureSchema();
+		this.leaseStore.ensureSchema();
 	}
 
 	/** Installs or replaces optional telemetry callbacks (for example metrics). */
@@ -749,6 +1067,11 @@ export class PathOccupancyService {
 	/** Event sink shared with the workspace layer (read-only accessor). */
 	getEventSink(): WorkspaceEventSink {
 		return this.events;
+	}
+
+	/** Shared lease authority used for fencing token verification. */
+	getLeaseStore(): LeaseStore {
+		return this.leaseStore;
 	}
 
 	/**
@@ -814,11 +1137,161 @@ export class PathOccupancyService {
 		throw new HubValidationError("space must be a space key or record");
 	}
 
-	private spaceTableKeys(space: HubSpaceRecord): string[] {
-		const keys = [space.tableId, space.identifier].filter(
-			(key): key is string => typeof key === "string" && key.length > 0,
+	private canonicalSpaceKey(space: HubSpaceRecord): string {
+		return this.tableKeys.resolve(space.tableId);
+	}
+
+	private hasLeasesTable(): boolean {
+		return Boolean(
+			this.db
+				.query<{ name: string }, []>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'leases' LIMIT 1`,
+				)
+				.get(),
 		);
-		return [...new Set(keys)];
+	}
+
+	private spaceTableKeys(space: HubSpaceRecord): string[] {
+		const canonical = this.canonicalSpaceKey(space);
+		// Legacy fallback only applies when the unified `leases` table does not
+		// exist yet and untouched read-only legacy tables still hold alias keys.
+		if (!this.hasLeasesTable()) {
+			const keys = [canonical, space.identifier].filter(
+				(key): key is string =>
+					typeof key === "string" && key.length > 0,
+			);
+			return [...new Set(keys)];
+		}
+		return [canonical];
+	}
+
+	private claimSubjectMatches(
+		claim: WorkspaceClaimRecord,
+		requestSubjectId: string | null | undefined,
+	): boolean {
+		if (requestSubjectId === undefined || requestSubjectId === null) {
+			return true;
+		}
+		const lease = this.leaseStore.getLease(claim.claimId);
+		return holderSubjectMatches(lease?.holderSubjectId ?? null, requestSubjectId);
+	}
+
+	private assertPresentedTokens(params: {
+		tokens: readonly LeaseTokenInput[];
+		nowIso: string;
+		agentId: string;
+		subjectId?: string | null;
+		requiredScopes?: readonly Scope[];
+	}): LeaseTokenSetVerification | undefined {
+		if (params.tokens.length === 0) return undefined;
+		const verification = this.leaseStore.verifyLeaseTokens(params.tokens, {
+			nowIso: params.nowIso,
+			holderAgentId: params.agentId,
+			...(params.subjectId !== undefined
+				? { holderSubjectId: params.subjectId }
+				: {}),
+			...(params.requiredScopes !== undefined
+				? { requiredScopes: params.requiredScopes }
+				: {}),
+		});
+		if (verification.valid) return verification;
+		if (verification.reason === "coverage") {
+			throw new LeaseRequiredError({
+				scopes: verification.uncoveredScopes ?? [],
+				message: verification.message,
+			});
+		}
+		throw new LeaseTokenInvalidError({
+			reason: verification.reason,
+			claimId: verification.token.claimId,
+			epoch: verification.token.epoch,
+			message: verification.message,
+		});
+	}
+
+	private verifyCheckTokens(params: {
+		tokens: readonly LeaseTokenInput[];
+		nowIso: string;
+		agentId: string;
+		subjectId?: string | null;
+		requiredScopes: readonly Scope[];
+	}): LeaseTokenSetVerification {
+		const verification = this.leaseStore.verifyLeaseTokens(params.tokens, {
+			nowIso: params.nowIso,
+			holderAgentId: params.agentId,
+			...(params.subjectId !== undefined
+				? { holderSubjectId: params.subjectId }
+				: {}),
+		});
+		if (!verification.valid) return verification;
+		const hubScopes = verification.leases.map((lease) =>
+			this.leaseToHubScope(lease),
+		);
+		const uncoveredScopes = params.requiredScopes.filter((scope) => {
+			if (hubScopes.some((leaseScope) => covers(leaseScope, scope))) {
+				return false;
+			}
+			if (
+				scope.depth === "self" &&
+				scope.facets !== WILDCARD_FACET &&
+				scope.facets.length > 0
+			) {
+				return !scope.facets.every((facet) =>
+					hubScopes.some((leaseScope) =>
+						covers(leaseScope, { ...scope, facets: [facet] }),
+					),
+				);
+			}
+			return true;
+		});
+		if (uncoveredScopes.length === 0) return verification;
+		const firstToken = verification.tokens[0] as {
+			claimId: string;
+			epoch: number;
+		};
+		return {
+			valid: false,
+			reason: "coverage",
+			message: "Presented lease tokens do not cover the requested write scope",
+			token: firstToken,
+			tokens: verification.tokens,
+			leases: verification.leases,
+			uncoveredScopes,
+		};
+	}
+
+	private leaseToHubScope(lease: {
+		space: string;
+		path: readonly string[];
+		depth: "self" | "subtree";
+		facets: ScopeFacets;
+		metadata: Record<string, unknown> | null;
+		scope: Scope;
+	}): Scope {
+		const metadata = lease.metadata;
+		const metaPath =
+			metadata && typeof metadata.path === "string"
+				? metadata.path
+				: null;
+		if (metaPath === null) return lease.scope;
+		let relPath: string;
+		try {
+			relPath = normalizeRelativePath(metaPath);
+		} catch {
+			return lease.scope;
+		}
+		const properties =
+			lease.facets === WILDCARD_FACET
+				? [WILDCARD_PROPERTY]
+				: [...lease.facets];
+		const { canonicalScope } = buildStoredOccupancyScope(
+			lease.space,
+			relPath,
+			this.pathIndex.getNodeByPath(lease.space, relPath),
+			metadata?.scope,
+			properties,
+		);
+		return canonicalScope;
 	}
 
 	private listSpaceClaims(
@@ -881,7 +1354,7 @@ export class PathOccupancyService {
 			.query<NodePathRow, [string, string]>(
 				`SELECT content FROM nodes WHERE table_id = ? AND id = ? LIMIT 1`,
 			)
-			.get(space.tableId, nodeId);
+			.get(this.canonicalSpaceKey(space), nodeId);
 		const path = row ? row.content : null;
 		caches.pathByNodeId.set(nodeId, path);
 		return path;
@@ -905,6 +1378,7 @@ export class PathOccupancyService {
 		claim: WorkspaceClaimRecord,
 		caches: LookupCaches,
 	): OccupancyEntry | null {
+		const spaceKey = this.canonicalSpaceKey(space);
 		let path: string | null = null;
 		const metaPath = claim.metadata?.path;
 		if (typeof metaPath === "string") {
@@ -919,31 +1393,28 @@ export class PathOccupancyService {
 		}
 		if (path === null) return null;
 
-		const metaScope = claim.metadata?.scope;
-		let scope: PathOccupancyScope;
-		if (metaScope === "node" || metaScope === "subtree") {
-			scope = metaScope;
-		} else {
-			scope = resolveOccupancyScope(
-				this.getNode(space, path, caches),
-				undefined,
-			);
-		}
-		if (scope === "subtree") {
-			const node = this.getNode(space, path, caches);
-			if (node?.kind === "file") scope = "node";
-		}
+		const properties = normalizePropertyScope(claim.properties);
+		const { scopeKind, canonicalScope } = buildStoredOccupancyScope(
+			spaceKey,
+			path,
+			this.getNode(space, path, caches),
+			claim.metadata?.scope,
+			properties,
+		);
+		const lease = this.leaseStore.getLease(claim.claimId);
 
 		return {
 			kind: "workspace-claim",
 			tableId: claim.tableId,
 			nodeId: claim.nodeId,
 			holderId: claim.agentId,
+			holderSubjectId: lease?.holderSubjectId ?? null,
 			holderClaimId: claim.claimId,
 			holderPlanId: claim.planId,
 			path,
-			scope,
-			properties: normalizePropertyScope(claim.properties),
+			scope: scopeKind,
+			canonicalScope,
+			properties,
 			notice: claim.notice,
 			expiresAt: claim.expiresAt,
 		};
@@ -956,16 +1427,26 @@ export class PathOccupancyService {
 	): OccupancyEntry | null {
 		const path = this.resolveNodePath(space, lock.nodeId, caches);
 		if (path === null) return null;
+		const spaceKey = this.canonicalSpaceKey(space);
+		const properties = [WILDCARD_PROPERTY];
 		return {
 			kind: "row-lock",
 			tableId: lock.tableId,
 			nodeId: lock.nodeId,
 			holderId: lock.ownerId,
+			holderSubjectId: null,
 			holderClaimId: null,
 			holderPlanId: null,
 			path,
 			scope: "subtree",
-			properties: [WILDCARD_PROPERTY],
+			canonicalScope: createCanonicalScope(
+				spaceKey,
+				path,
+				"subtree",
+				properties,
+				false,
+			),
+			properties,
 			notice: lock.note,
 			expiresAt: lock.expiresAt,
 		};
@@ -1009,6 +1490,7 @@ export class PathOccupancyService {
 					continue;
 				}
 				owningClaim.scope = "subtree";
+				owningClaim.canonicalScope = lockEntry.canonicalScope;
 				owningClaim.properties = [WILDCARD_PROPERTY];
 				continue;
 			}
@@ -1018,7 +1500,7 @@ export class PathOccupancyService {
 	}
 
 	private findOverlaps(
-		targets: readonly OverlapSubject[],
+		targets: readonly OverlapTarget[],
 		entries: readonly OccupancyEntry[],
 	): PathOccupancyViolation[] {
 		const violations: PathOccupancyViolation[] = [];
@@ -1028,11 +1510,19 @@ export class PathOccupancyService {
 				overlappingProperties: string[];
 			}> = [];
 			for (const entry of entries) {
-				const { overlaps, overlappingProperties } = overlapWithSubject(
-					target,
-					entry,
+				if (
+					target.holderId === entry.holderId &&
+					holderSubjectMatches(entry.holderSubjectId, target.subjectId)
+				) {
+					continue;
+				}
+				if (!overlaps(target.canonicalScope, entry.canonicalScope)) {
+					continue;
+				}
+				const overlappingProperties = overlappingFacets(
+					target.canonicalScope.facets,
+					entry.canonicalScope.facets,
 				);
-				if (!overlaps) continue;
 				matching.push({ entry, overlappingProperties });
 			}
 			const claimKeys = new Set<string>();
@@ -1161,7 +1651,13 @@ export class PathOccupancyService {
 		space: HubSpaceRecord,
 		register: CrdtRegisterRecord,
 		caches: LookupCaches,
-	): { path: string; scope: PathOccupancyScope } | null {
+	): {
+		path: string;
+		scope: PathOccupancyScope;
+		canonicalScope: Scope;
+		properties: string[];
+	} | null {
+		const spaceKey = this.canonicalSpaceKey(space);
 		const value = register.value;
 		let path: string | null = null;
 		if (value && typeof value.path === "string") {
@@ -1175,21 +1671,20 @@ export class PathOccupancyService {
 			path = this.resolveNodePath(space, register.nodeId, caches);
 		}
 		if (path === null) return null;
-		const metaScope = value?.scope;
-		let scope: PathOccupancyScope;
-		if (metaScope === "node" || metaScope === "subtree") {
-			scope = metaScope;
-		} else {
-			scope = resolveOccupancyScope(
-				this.getNode(space, path, caches),
-				undefined,
-			);
-		}
-		if (scope === "subtree") {
-			const node = this.getNode(space, path, caches);
-			if (node?.kind === "file") scope = "node";
-		}
-		return { path, scope };
+		const properties = normalizePropertyScope(register.targetProperties);
+		const { scopeKind, canonicalScope } = buildStoredOccupancyScope(
+			spaceKey,
+			path,
+			this.getNode(space, path, caches),
+			value?.scope,
+			properties,
+		);
+		return {
+			path,
+			scope: scopeKind,
+			canonicalScope,
+			properties,
+		};
 	}
 
 	private hasIndexedDescendants(tableId: string, relPath: string): boolean {
@@ -1220,6 +1715,17 @@ export class PathOccupancyService {
 		const requestedScope = parseOptionalScope(input.scope);
 		const ttlMs = resolvePathTtlMs(input.ttlMs, DEFAULT_PLAN_TTL_MS);
 		const properties = normalizeInputProperties(input.properties, input.anchors);
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		const epoch = normalizeOptionalEpoch(input.epoch);
+		if (epoch !== undefined && leaseTokens.length === 0) {
+			throw new HubValidationError(
+				"epoch requires leaseTokens or leaseToken",
+			);
+		}
 		const notice = readOptionalString(input.notice, "notice");
 		const planId =
 			input.planId !== undefined
@@ -1230,6 +1736,13 @@ export class PathOccupancyService {
 
 		return this.events.atomically(() =>
 			this.db.transaction(() => {
+				this.assertPresentedTokens({
+					tokens: leaseTokens,
+					nowIso: now.nowIso,
+					agentId,
+					subjectId,
+				});
+				const spaceKey = this.canonicalSpaceKey(space);
 				const caches = createCaches();
 				const entries = this.collectOccupancyEntries(
 					space,
@@ -1237,10 +1750,16 @@ export class PathOccupancyService {
 					caches,
 				);
 				const plans: CrdtRegisterRecord[] = [];
-				const targets: OverlapSubject[] = [];
+				const targets: OverlapTarget[] = [];
 				for (const path of paths) {
 					const existingNode = this.pathIndex.getNodeByPath(space.tableId, path);
-					const scope = resolveOccupancyScope(existingNode, requestedScope);
+					const { scopeKind, canonicalScope } = resolveInputScope(
+						spaceKey,
+						path,
+						existingNode,
+						requestedScope,
+						properties,
+					);
 					const node = this.pathIndex.ensurePendingNode(space.tableId, path);
 					const plan = this.workspace.announcePlan({
 						tableId: space.tableId,
@@ -1250,11 +1769,24 @@ export class PathOccupancyService {
 						properties,
 						ttlMs,
 						notice,
-						metadata: { scope, path },
+						metadata: {
+							scope: scopeKind,
+							path,
+							...(subjectId !== undefined && subjectId !== null
+								? { subjectId }
+								: {}),
+						},
 						nowIso: now.nowIso,
 					});
 					plans.push(plan);
-					targets.push({ holderId: agentId, path, scope, properties });
+					targets.push({
+						holderId: agentId,
+						subjectId,
+						path,
+						scope: scopeKind,
+						canonicalScope,
+						properties,
+					});
 				}
 				const overlappingClaims = this.findOverlaps(targets, entries);
 				return { space, plans, overlappingClaims };
@@ -1267,6 +1799,17 @@ export class PathOccupancyService {
 		const agentId = requireNonEmptyString(input.agentId, "agentId");
 		const requestedScope = parseOptionalScope(input.scope);
 		const properties = normalizeInputProperties(input.properties, input.anchors);
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		const epoch = normalizeOptionalEpoch(input.epoch);
+		if (epoch !== undefined && leaseTokens.length === 0) {
+			throw new HubValidationError(
+				"epoch requires leaseTokens or leaseToken",
+			);
+		}
 		const anchorSnapshots = normalizeAnchorSnapshotsInput(input.anchorSnapshots);
 		const anchorSnapshotsByPath = normalizeAnchorSnapshotsByPathInput(
 			input.anchorSnapshotsByPath,
@@ -1282,21 +1825,36 @@ export class PathOccupancyService {
 
 		return this.events.atomically(() =>
 			this.db.transaction(() => {
+				this.assertPresentedTokens({
+					tokens: leaseTokens,
+					nowIso: now.nowIso,
+					agentId,
+					subjectId,
+				});
+				const spaceKey = this.canonicalSpaceKey(space);
 				const caches = createCaches();
 				const entries = this.collectOccupancyEntries(
 					space,
 					now.nowIso,
 					caches,
 				);
-				const targets: OverlapSubject[] = [];
+				const targets: OverlapTarget[] = [];
 				const conflicts: PathClaimConflict[] = [];
 				for (const path of paths) {
 					const existingNode = this.pathIndex.getNodeByPath(space.tableId, path);
-					const scope = resolveOccupancyScope(existingNode, requestedScope);
-					const target: OverlapSubject = {
-						holderId: agentId,
+					const { scopeKind, canonicalScope } = resolveInputScope(
+						spaceKey,
 						path,
-						scope,
+						existingNode,
+						requestedScope,
+						properties,
+					);
+					const target: OverlapTarget = {
+						holderId: agentId,
+						subjectId,
+						path,
+						scope: scopeKind,
+						canonicalScope,
 						properties,
 					};
 					targets.push(target);
@@ -1310,13 +1868,19 @@ export class PathOccupancyService {
 				}
 
 				const claims: WorkspaceClaimRecord[] = [];
-				const claimedTargets: OverlapSubject[] = [];
+				const claimedTargets: OverlapTarget[] = [];
 				for (const target of targets) {
 					const node = this.pathIndex.ensurePendingNode(
 						space.tableId,
 						target.path,
 					);
-					const scope = resolveOccupancyScope(node, requestedScope);
+					const { scopeKind, canonicalScope } = resolveInputScope(
+						spaceKey,
+						target.path,
+						node,
+						requestedScope,
+						properties,
+					);
 					// Same-agent occupancies are never path conflicts, but the
 					// workspace layer keeps one active claim per plan/node and
 					// rejects overlapping claims from another plan of the same
@@ -1327,7 +1891,11 @@ export class PathOccupancyService {
 							nodeId: node.id,
 							nowIso: now.nowIso,
 						})
-						.filter((claim) => claim.agentId === agentId);
+						.filter(
+							(claim) =>
+								claim.agentId === agentId &&
+								this.claimSubjectMatches(claim, subjectId),
+						);
 					for (const ownClaim of ownClaims) {
 						if (ownClaim.planId === planId) continue;
 						if (
@@ -1341,6 +1909,7 @@ export class PathOccupancyService {
 						this.workspace.abortWorkspace({
 							claimId: ownClaim.claimId,
 							agentId,
+							...(subjectId !== undefined ? { subjectId } : {}),
 							reason: "Superseded by path claim",
 							nowIso: now.nowIso,
 						});
@@ -1362,7 +1931,7 @@ export class PathOccupancyService {
 						}
 					}
 					const claimMetadata: Record<string, unknown> = {
-						scope,
+						scope: scopeKind,
 						path: target.path,
 					};
 					if (
@@ -1380,13 +1949,17 @@ export class PathOccupancyService {
 						ttlMs,
 						notice,
 						metadata: claimMetadata,
+						...(subjectId !== undefined ? { subjectId } : {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
 						nowIso: now.nowIso,
 					});
 					claims.push(result.claim);
 					claimedTargets.push({
 						holderId: agentId,
+						subjectId,
 						path: target.path,
-						scope,
+						scope: scopeKind,
+						canonicalScope,
 						properties,
 					});
 				}
@@ -1399,16 +1972,18 @@ export class PathOccupancyService {
 					if (register.agentId === agentId) continue;
 					const described = this.describePlan(space, register, caches);
 					if (!described) continue;
-					const planSubject: OverlapSubject = {
+					const planSubject: OverlapTarget = {
 						holderId: register.agentId,
 						path: described.path,
 						scope: described.scope,
-						properties: normalizePropertyScope(register.targetProperties),
+						canonicalScope: described.canonicalScope,
+						properties: described.properties,
 					};
-					const overlaps = claimedTargets.some(
-						(target) => overlapWithSubject(target, planSubject).overlaps,
+					const hasOverlap = claimedTargets.some(
+						(target) =>
+							overlaps(target.canonicalScope, planSubject.canonicalScope),
 					);
-					if (overlaps) overlappingPlans.push(register);
+					if (hasOverlap) overlappingPlans.push(register);
 				}
 				overlappingPlans.sort(
 					(a, b) =>
@@ -1426,6 +2001,12 @@ export class PathOccupancyService {
 		const agentId = requireNonEmptyString(input.agentId, "agentId");
 		const claimIds = normalizeIdList(input.claimIds, "claimIds");
 		const ttlMs = resolvePathTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		const epoch = normalizeOptionalEpoch(input.epoch);
 		const now = resolveNow(input.nowIso);
 
 		return this.events.atomically(() =>
@@ -1435,6 +2016,9 @@ export class PathOccupancyService {
 						claimId,
 						agentId,
 						ttlMs,
+						...(subjectId !== undefined ? { subjectId } : {}),
+						...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
 						nowIso: now.nowIso,
 					}),
 				);
@@ -1474,6 +2058,12 @@ export class PathOccupancyService {
 		}
 		const metadata =
 			changedPaths !== undefined ? { changedPaths } : undefined;
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		const epoch = normalizeOptionalEpoch(input.epoch);
 		const now = resolveNow(input.nowIso);
 
 		return this.events.atomically(() =>
@@ -1485,6 +2075,9 @@ export class PathOccupancyService {
 							agentId,
 							handoffSummary,
 							metadata,
+							...(subjectId !== undefined ? { subjectId } : {}),
+							...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+							...(epoch !== undefined ? { epoch } : {}),
 							nowIso: now.nowIso,
 						}).claim,
 				);
@@ -1496,18 +2089,35 @@ export class PathOccupancyService {
 	abort(input: HubAbortInput): HubAbortResult {
 		const agentId = requireNonEmptyString(input.agentId, "agentId");
 		const reason = readOptionalString(input.reason, "reason");
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		const epoch = normalizeOptionalEpoch(input.epoch);
 		const now = resolveNow(input.nowIso);
 		if (input.all !== undefined && typeof input.all !== "boolean") {
 			throw new HubValidationError("all must be a boolean");
 		}
 
 		if (input.all === true) {
+			if (epoch !== undefined && leaseTokens.length === 0) {
+				throw new HubValidationError(
+					"epoch requires claimIds or leaseTokens",
+				);
+			}
 			let space: HubSpaceRecord | undefined;
 			if (input.space !== undefined) {
 				space = this.resolveSpace(input.space);
 			}
 			return this.events.atomically(() =>
 				this.db.transaction(() => {
+					this.assertPresentedTokens({
+						tokens: leaseTokens,
+						nowIso: now.nowIso,
+						agentId,
+						subjectId,
+					});
 					const seen = new Set<string>();
 					const targets: WorkspaceClaimRecord[] = [];
 					const spaces = space ? [space] : this.pathIndex.listSpaces();
@@ -1516,7 +2126,11 @@ export class PathOccupancyService {
 							includeReleased: false,
 							nowIso: now.nowIso,
 						})) {
-							if (claim.agentId !== agentId || seen.has(claim.claimId)) {
+							if (
+								claim.agentId !== agentId ||
+								!this.claimSubjectMatches(claim, subjectId) ||
+								seen.has(claim.claimId)
+							) {
 								continue;
 							}
 							seen.add(claim.claimId);
@@ -1528,6 +2142,7 @@ export class PathOccupancyService {
 							this.workspace.abortWorkspace({
 								claimId: claim.claimId,
 								agentId,
+								...(subjectId !== undefined ? { subjectId } : {}),
 								reason,
 								nowIso: now.nowIso,
 							}).claim,
@@ -1545,6 +2160,9 @@ export class PathOccupancyService {
 						this.workspace.abortWorkspace({
 							claimId,
 							agentId,
+							...(subjectId !== undefined ? { subjectId } : {}),
+							...(leaseTokens.length > 0 ? { leaseTokens } : {}),
+							...(epoch !== undefined ? { epoch } : {}),
 							reason,
 							nowIso: now.nowIso,
 						}).claim,
@@ -1567,6 +2185,65 @@ export class PathOccupancyService {
 			throw new HubValidationError("mode must be one of: advisory, enforce");
 		}
 		if (
+			input.allowOverwrite !== undefined &&
+			typeof input.allowOverwrite !== "boolean"
+		) {
+			throw new HubValidationError("allowOverwrite must be a boolean");
+		}
+		if (
+			input.structural !== undefined &&
+			typeof input.structural !== "boolean"
+		) {
+			throw new HubValidationError("structural must be a boolean");
+		}
+		const anchorEditRaw = input.anchorEdit;
+		if (
+			anchorEditRaw !== undefined &&
+			typeof anchorEditRaw !== "boolean" &&
+			!Array.isArray(anchorEditRaw) &&
+			(anchorEditRaw === null ||
+				typeof anchorEditRaw !== "object")
+		) {
+			throw new HubValidationError(
+				"anchorEdit must be a boolean or an object",
+			);
+		}
+		let structural = input.structural === true;
+		let anchors = input.anchors;
+		if (Array.isArray(anchorEditRaw)) {
+			const list = anchorEditRaw as readonly unknown[];
+			if (list.some((item) => typeof item !== "string")) {
+				throw new HubValidationError(
+					"anchorEdit must contain anchor name strings",
+				);
+			}
+			anchors =
+				input.anchors !== undefined
+					? [...input.anchors, ...(list as readonly string[])]
+					: (list as readonly string[]);
+		} else if (
+			anchorEditRaw !== undefined &&
+			typeof anchorEditRaw === "object" &&
+			anchorEditRaw !== null
+		) {
+			const anchorEdit = anchorEditRaw as HubAnchorEditInput;
+			if (
+				anchorEdit.structural !== undefined &&
+				typeof anchorEdit.structural !== "boolean"
+			) {
+				throw new HubValidationError(
+					"anchorEdit.structural must be a boolean",
+				);
+			}
+			if (anchorEdit.structural === true) structural = true;
+			if (anchorEdit.anchors !== undefined) {
+				anchors =
+					input.anchors !== undefined
+						? [...input.anchors, ...anchorEdit.anchors]
+						: anchorEdit.anchors;
+			}
+		}
+		if (
 			input.recordTelemetry !== undefined &&
 			typeof input.recordTelemetry !== "boolean"
 		) {
@@ -1583,7 +2260,17 @@ export class PathOccupancyService {
 				"telemetrySurface must be one of: rest, mcp, service",
 			);
 		}
-		const properties = normalizeInputProperties(input.properties, input.anchors);
+		const requestedScope = parseOptionalScope(input.scope);
+		const subjectId = normalizeOptionalSubject(input);
+		const leaseTokens = normalizeLeaseTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
+		normalizeOptionalEpoch(input.epoch);
+		let properties = normalizeInputProperties(input.properties, anchors);
+		if (structural) {
+			properties = ["content"];
+		}
 		const now = resolveNow(input.nowIso);
 
 		let space: HubSpaceRecord | null =
@@ -1610,45 +2297,285 @@ export class PathOccupancyService {
 				);
 			}
 			relPath = normalizeRelativePath(relative);
-		} else if (input.path !== undefined) {
+		} else if (input.path !== undefined || input.toPath !== undefined) {
 			if (!space) {
 				throw new HubValidationError("space is required when path is provided");
 			}
-			relPath = normalizeRelativePath(input.path);
+			const rawTargetPath = input.path ?? input.toPath;
+			if (typeof rawTargetPath !== "string") {
+				throw new HubValidationError("path must be a string");
+			}
+			relPath = normalizeRelativePath(rawTargetPath);
 		} else {
 			throw new HubValidationError("absPath or path is required");
 		}
 
+		let fromRelPath: string | undefined;
+		const rawFromPath = input.fromPath ?? input.from;
+		if (rawFromPath !== undefined) {
+			if (typeof rawFromPath !== "string") {
+				throw new HubValidationError("fromPath must be a string");
+			}
+			fromRelPath = normalizeRelativePath(rawFromPath);
+		} else if (input.fromAbsPath !== undefined) {
+			if (typeof input.fromAbsPath !== "string") {
+				throw new HubValidationError("fromAbsPath must be a string");
+			}
+			if (!isAbsolutePathString(input.fromAbsPath)) {
+				throw new HubValidationError("fromAbsPath must be an absolute path");
+			}
+			const relative = this.pathIndex.resolveRelativePath(
+				space,
+				input.fromAbsPath,
+			);
+			if (relative === null) {
+				throw new PathOutsideSpaceError(
+					`Path '${input.fromAbsPath}' is outside space root '${space.rootPath}'`,
+				);
+			}
+			fromRelPath = normalizeRelativePath(relative);
+		}
+
+		const effectiveMode = resolveOccupancyMode(
+			resolveOccupancyMode(
+				this.pathIndex.getEffectiveMode(space),
+				this.concurrency.getOccupancyMode(),
+			),
+			input.mode,
+		);
+		const spaceKey = this.canonicalSpaceKey(space);
 		const caches = createCaches();
 		const entries = this.collectOccupancyEntries(space, now.nowIso, caches);
 		const targetNode = this.getNode(space, relPath, caches);
-		let targetScope: PathOccupancyScope = "node";
-		if (targetNode?.kind === "dir") {
-			targetScope = "subtree";
-		} else if (
-			(input.op === "delete" || input.op === "move") &&
-			this.hasIndexedDescendants(space.tableId, relPath)
-		) {
-			targetScope = "subtree";
+		let targetScopeKind: PathOccupancyScope = "node";
+		let reportProperties = properties;
+		let requiredScopes: Scope[];
+		let targets: OverlapTarget[];
+
+		const destinationExists =
+			targetNode !== null && targetNode.kind !== "pending";
+		const destinationHasLease = entries.some(
+			(entry) => entry.path === relPath,
+		);
+		const overwrite = destinationExists || destinationHasLease;
+
+		if (input.op === "move" && fromRelPath !== undefined) {
+			if (overwrite && input.allowOverwrite !== true) {
+				return this.buildCheckDenial({
+					space,
+					path: relPath,
+					op: input.op,
+					reason: "OVERWRITE_NOT_ALLOWED",
+					mode: effectiveMode,
+					properties: reportProperties,
+					requiredScopes: [],
+					recordTelemetry,
+					telemetrySurface,
+				});
+			}
+			const moveScopes = buildMoveWriteScopes({
+				space: spaceKey,
+				fromPath: fromRelPath,
+				toPath: relPath,
+				destinationExists,
+				destinationHasPendingLease: destinationHasLease,
+				allowOverwrite: input.allowOverwrite === true,
+			});
+			requiredScopes = moveScopes.requiredScopes;
+			targets = requiredScopes.map((scope) => ({
+				holderId: agentId,
+				subjectId,
+				path: scopePathString(scope),
+				scope: scope.depth === "subtree" ? "subtree" : "node",
+				canonicalScope: scope,
+				properties: facetsToScopeProperties(scope.facets),
+			}));
+			targetScopeKind =
+				moveScopes.target !== undefined ? "subtree" : targetScopeKind;
+		} else {
+			if (input.op === "move" && overwrite && input.allowOverwrite !== true) {
+				return this.buildCheckDenial({
+					space,
+					path: relPath,
+					op: input.op,
+					reason: "OVERWRITE_NOT_ALLOWED",
+					mode: effectiveMode,
+					properties: reportProperties,
+					requiredScopes: [],
+					recordTelemetry,
+					telemetrySurface,
+				});
+			}
+			if (requestedScope !== undefined) {
+				targetScopeKind = resolveOccupancyScope(targetNode, requestedScope);
+			} else if (targetNode?.kind === "dir") {
+				targetScopeKind = "subtree";
+			} else if (
+				(input.op === "delete" || input.op === "move") &&
+				this.hasIndexedDescendants(space.tableId, relPath)
+			) {
+				targetScopeKind = "subtree";
+			}
+			const moveOverwriteTarget =
+				input.op === "move" &&
+				overwrite &&
+				input.allowOverwrite === true;
+			if (moveOverwriteTarget) {
+				targetScopeKind = "subtree";
+			}
+			if (structural) {
+				reportProperties = ["content"];
+				const requiredScope = normalizeScope({
+					space: spaceKey,
+					path: pathSegments(relPath),
+					depth:
+						targetScopeKind === "subtree" ? "subtree" : "self",
+					facets:
+						targetScopeKind === "subtree"
+							? WILDCARD_FACET
+							: ["content"],
+				});
+				const overlapScope = createCanonicalScope(
+					spaceKey,
+					relPath,
+					targetScopeKind,
+					[WILDCARD_PROPERTY],
+					true,
+				);
+				requiredScopes = [requiredScope];
+				targets = [
+					{
+						holderId: agentId,
+						subjectId,
+						path: relPath,
+						scope: targetScopeKind,
+						canonicalScope: overlapScope,
+						properties: facetsToScopeProperties(overlapScope.facets),
+					},
+				];
+			} else if (moveOverwriteTarget) {
+				const overwriteScope = createCanonicalScope(
+					spaceKey,
+					relPath,
+					"subtree",
+					[WILDCARD_PROPERTY],
+					true,
+				);
+				requiredScopes = [overwriteScope];
+				targets = [
+					{
+						holderId: agentId,
+						subjectId,
+						path: relPath,
+						scope: "subtree",
+						canonicalScope: overwriteScope,
+						properties: [WILDCARD_PROPERTY],
+					},
+				];
+			} else {
+				const canonicalScope = createCanonicalScope(
+					spaceKey,
+					relPath,
+					targetScopeKind,
+					properties,
+					true,
+				);
+				requiredScopes = [canonicalScope];
+				targets = [
+					{
+						holderId: agentId,
+						subjectId,
+						path: relPath,
+						scope: targetScopeKind,
+						canonicalScope,
+						properties,
+					},
+				];
+			}
 		}
-		const violations = this.findOverlaps(
-			[{ holderId: agentId, path: relPath, scope: targetScope, properties }],
+
+		if (leaseTokens.length > 0) {
+			const verification = this.verifyCheckTokens({
+				tokens: leaseTokens,
+				nowIso: now.nowIso,
+				agentId,
+				subjectId,
+				requiredScopes,
+			});
+			if (!verification.valid) {
+				const reason: HubCheckReason =
+					verification.reason === "coverage"
+						? "LEASE_REQUIRED"
+						: "LEASE_TOKEN_INVALID";
+				const leaseTokenError: HubLeaseTokenError | undefined =
+					verification.reason === "coverage"
+						? undefined
+						: {
+								reason: verification.reason,
+								claimId: verification.token.claimId,
+								epoch: verification.token.epoch,
+								message: verification.message,
+							};
+				const report: PathOccupancyReport = {
+					...buildOccupancyReport({
+						mode: effectiveMode,
+						dryRun: true,
+						properties: reportProperties,
+						violations: [],
+						allowed: false,
+					}),
+					decision: "deny",
+					reason,
+					...(leaseTokenError !== undefined ? { leaseTokenError } : {}),
+					...(verification.reason === "coverage" &&
+					verification.uncoveredScopes !== undefined
+						? { uncoveredScopes: verification.uncoveredScopes }
+						: {}),
+					violations: [],
+				};
+				const telemetryEvent: HubCheckDecisionTelemetry = {
+					decision: "deny",
+					op: input.op,
+					mode: effectiveMode,
+					reason:
+						reason === "LEASE_REQUIRED"
+							? "LEASE_REQUIRED"
+							: "OCCUPANCY_CONFLICT",
+					surface: telemetrySurface,
+				};
+				if (recordTelemetry) {
+					this.telemetry?.onCheckDecision?.("deny", telemetryEvent);
+					this.telemetry?.onCheck?.(telemetryEvent);
+				}
+				return {
+					space,
+					path: relPath,
+					op: input.op,
+					decision: "deny",
+					reason,
+					...(leaseTokenError !== undefined ? { leaseTokenError } : {}),
+					requiredScopes,
+					report,
+				};
+			}
+		}
+
+		const violations = this.findOverlaps(targets, entries);
+		const hasOwnCoverage = this.hasOwnCoveringScopes(
 			entries,
+			agentId,
+			subjectId,
+			requiredScopes,
 		);
-		const serverMode = resolveOccupancyMode(
-			this.pathIndex.getEffectiveMode(space),
-			this.concurrency.getOccupancyMode(),
-		);
-		const effectiveMode = resolveOccupancyMode(serverMode, input.mode);
-		let finalViolations = violations;
-		let leaseRequired = false;
-		if (
+		const structuralLeaseRequired =
+			structural && violations.length === 0 && !hasOwnCoverage;
+		const leaseRequired =
 			violations.length === 0 &&
-			effectiveMode === "enforce" &&
-			space.requireLease === true &&
-			!this.hasOwnCoveringLease(entries, agentId, relPath, properties)
-		) {
-			leaseRequired = true;
+			!hasOwnCoverage &&
+			(structuralLeaseRequired ||
+				(effectiveMode === "enforce" && space.requireLease === true));
+		let finalViolations = violations;
+		if (leaseRequired) {
 			finalViolations = [
 				{
 					kind: "workspace-claim",
@@ -1659,9 +2586,11 @@ export class PathOccupancyService {
 					holderPlanId: null,
 					path: relPath,
 					requestedPath: relPath,
-					scope: targetScope,
-					overlappingProperties: properties,
-					notice: "Space requires an active lease before writing",
+					scope: targetScopeKind,
+					overlappingProperties: reportProperties,
+					notice: structuralLeaseRequired
+						? "Structural edit requires a content or wildcard lease"
+						: "Space requires an active lease before writing",
 					expiresAt: "",
 				},
 			];
@@ -1669,9 +2598,13 @@ export class PathOccupancyService {
 		const decision: HubCheckDecision =
 			finalViolations.length === 0
 				? "allow"
-				: effectiveMode === "advisory"
-					? "warn"
-					: "deny";
+				: leaseRequired
+					? structuralLeaseRequired || effectiveMode === "enforce"
+						? "deny"
+						: "warn"
+					: effectiveMode === "advisory"
+						? "warn"
+						: "deny";
 		const reason: HubCheckTelemetryReason = leaseRequired
 			? "LEASE_REQUIRED"
 			: finalViolations.length > 0
@@ -1691,8 +2624,9 @@ export class PathOccupancyService {
 		const report = buildOccupancyReport({
 			mode: effectiveMode,
 			dryRun: true,
-			properties,
+			properties: reportProperties,
 			violations: finalViolations,
+			allowed: decision !== "deny",
 		});
 		return {
 			space,
@@ -1700,43 +2634,89 @@ export class PathOccupancyService {
 			op: input.op,
 			decision,
 			...(leaseRequired ? { reason: "LEASE_REQUIRED" as const } : {}),
+			requiredScopes,
 			report: {
 				...report,
+				decision,
 				...(leaseRequired ? { reason: "LEASE_REQUIRED" as const } : {}),
 				violations: finalViolations,
 			},
 		};
 	}
 
-	private hasOwnCoveringLease(
+	private buildCheckDenial(params: {
+		space: HubSpaceRecord;
+		path: string;
+		op: HubCheckOp;
+		reason: HubCheckReason;
+		mode: OccupancyMode;
+		properties: readonly string[];
+		requiredScopes: Scope[];
+		recordTelemetry: boolean;
+		telemetrySurface: HubCheckTelemetrySurface;
+	}): HubCheckResult {
+		const telemetryEvent: HubCheckDecisionTelemetry = {
+			decision: "deny",
+			op: params.op,
+			mode: params.mode,
+			reason: "OCCUPANCY_CONFLICT",
+			surface: params.telemetrySurface,
+		};
+		if (params.recordTelemetry) {
+			this.telemetry?.onCheckDecision?.("deny", telemetryEvent);
+			this.telemetry?.onCheck?.(telemetryEvent);
+		}
+		const report: PathOccupancyReport = {
+			...buildOccupancyReport({
+				mode: params.mode,
+				dryRun: true,
+				properties: [...params.properties],
+				violations: [],
+				allowed: false,
+			}),
+			decision: "deny",
+			reason: params.reason,
+			violations: [],
+		};
+		return {
+			space: params.space,
+			path: params.path,
+			op: params.op,
+			decision: "deny",
+			reason: params.reason,
+			requiredScopes: params.requiredScopes,
+			report,
+		};
+	}
+
+	private hasOwnCoveringScopes(
 		entries: readonly OccupancyEntry[],
 		agentId: string,
-		relPath: string,
-		requestedProperties: readonly string[],
+		subjectId: string | null | undefined,
+		requiredScopes: readonly Scope[],
 	): boolean {
-		for (const entry of entries) {
-			if (entry.holderId !== agentId) continue;
-			if (entry.path === relPath) {
-				if (entry.properties.includes(WILDCARD_PROPERTY)) return true;
-				if (requestedProperties.includes(WILDCARD_PROPERTY)) continue;
-				if (
-					requestedProperties.length > 0 &&
-					requestedProperties.every((property) =>
-						entry.properties.includes(property),
-					)
-				) {
-					return true;
-				}
-				continue;
-			}
-			if (
-				entry.scope === "subtree" &&
-				isDescendantOrSelf(entry.path, relPath)
-			) {
+		const ownEntries = entries.filter(
+			(entry) =>
+				entry.holderId === agentId &&
+				holderSubjectMatches(entry.holderSubjectId, subjectId),
+		);
+		return requiredScopes.every((scope) => {
+			if (ownEntries.some((entry) => covers(entry.canonicalScope, scope))) {
 				return true;
 			}
-		}
-		return false;
+			if (
+				scope.depth === "self" &&
+				scope.facets !== WILDCARD_FACET &&
+				scope.facets.length > 0
+			) {
+				return scope.facets.every((facet) =>
+					ownEntries.some((entry) =>
+						covers(entry.canonicalScope, { ...scope, facets: [facet] }),
+					),
+				);
+			}
+			return false;
+		});
 	}
 
 	/** Lists live anchor-scoped (non-wildcard) claims on one space path. */
