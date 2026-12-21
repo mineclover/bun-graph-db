@@ -72,5 +72,5 @@ bindings:
 ### Implemented By
 
 - JsonlBackupService (REQ-BAK-001) → src/domain/services/JsonlBackupService.ts:62
-- createPortableGraphNode (REQ-PORT-001) → src/infrastructure/container/PortableBootstrap.ts:79
+- createPortableGraphNode (REQ-PORT-001) → src/infrastructure/container/PortableBootstrap.ts:99
 

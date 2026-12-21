@@ -88,10 +88,11 @@ bindings:
 - [[ProjectOverview]] → managed/README.md:16
 - [[ProductIntent]] → managed/design/01-product-intent.md:9
 - [[SystemImplementation]] → managed/engineering/01-system-implementation.md:11
+- [[WorkspaceMcpToolsSpec]] → managed/specs/07-workspace-mcp-tools-spec.md:9
 
 ### Implemented By
 
-- McpToolRegistry (REQ-MCP-001) → src/application/services/McpToolRegistry.ts:80
+- McpToolRegistry (REQ-MCP-001) → src/application/services/McpToolRegistry.ts:94
 - startMcpStdioServer (REQ-MCP-002) → src/mcp/stdio/McpStdioServer.ts:151
-- startStandaloneServer (REQ-HTTP-001) → src/presentation/http/StandaloneServer.ts:115
+- startStandaloneServer (REQ-HTTP-001) → src/presentation/http/StandaloneServer.ts:202
 

@@ -96,6 +96,6 @@ bindings:
 
 - ForeignKeyIntegrityService (REQ-FK-001) → src/application/services/ForeignKeyIntegrityService.ts:60
 - exportSchemaToGraphology (REQ-GRAPH-001) → src/application/services/GraphologyExporter.ts:88
-- createGraphViewPlugin (REQ-GRAPH-001) → src/presentation/ui/views/GraphViewPlugin.ts:61
-- createQueryComposerViewPlugin (REQ-QUERY-001) → src/presentation/ui/views/QueryComposerViewPlugin.ts:24
+- extractSvgIntrinsicWidth (REQ-GRAPH-001) → src/presentation/ui/views/GraphViewPlugin.ts:77
+- createQueryComposerViewPlugin (REQ-QUERY-001) → src/presentation/ui/views/QueryComposerViewPlugin.ts:29
 

@@ -6,7 +6,7 @@ track: design
 
 # [[ProductIntent]]
 
-> 상위 허브: [[ProjectOverview]] · 정형 명세: [[ArchitectureSpec]], [[StudioSelfDocSpec]], [[SchemaFkGraphologySpec]], [[McpAndApiSpec]], [[PersistenceAndOpsSpec]] · 구현 안내: [[SystemImplementation]]
+> 상위 허브: [[ProjectOverview]] · 정형 명세: [[ArchitectureSpec]], [[StudioSelfDocSpec]], [[SchemaFkGraphologySpec]], [[McpAndApiSpec]], [[PersistenceAndOpsSpec]], [[WorkspaceCrdtSpec]], [[WorkspaceMcpToolsSpec]], [[WorkspaceVisualizerQaSpec]], [[AgentHubOccupancySpec]] · 구현 안내: [[SystemImplementation]]
 
 ## 1. 핵심 목적과 사용자 가치
 
@@ -24,6 +24,7 @@ Bun Graph DB는 초보자부터 개발자·AI 에이전트까지 누구나 **직
 3. **API 코드 없는 간편 입력**: 스키마 정의만으로 입력 폼과 조회 템플릿이 자동 완성되어 그래프 문법을 몰라도 안전하게 저장·조회할 수 있습니다([[SchemaFkGraphologySpec]]).
 4. **전체 연결 구조 시각화**: 표 간 외래 키 의존성과 노드 관계를 인터랙티브 관계 지도로 파악합니다.
 5. **휴대 가능한 AI 에이전트 메모리**: 로컬, 브라우저 오프라인 환경, 단일 엣지 환경 어디서나 동일한 의미 모델, AI 도구 연동, 스냅샷 복구, 5-신호 메모리 회상을 유지합니다([[ArchitectureSpec]], [[McpAndApiSpec]], [[PersistenceAndOpsSpec]]).
+6. **다중 에이전트 경로·행 조율**: 여러 에이전트가 같은 저장소 경로와 표 행을 동시에 다룰 때 계획·점유·인계·충돌 판정과 실시간 이벤트를 공유해 작업 충돌을 사전에 줄입니다([[WorkspaceCrdtSpec]], [[WorkspaceMcpToolsSpec]], [[WorkspaceVisualizerQaSpec]], [[AgentHubOccupancySpec]]).
 
 ---
 
@@ -38,4 +39,6 @@ Bun Graph DB는 초보자부터 개발자·AI 에이전트까지 누구나 **직
 - [[SchemaFkGraphologySpec]] → managed/specs/03-schema-fk-graphology-spec.md:9
 - [[McpAndApiSpec]] → managed/specs/04-mcp-and-api-spec.md:9
 - [[PersistenceAndOpsSpec]] → managed/specs/05-persistence-and-ops-spec.md:9
+- [[WorkspaceCrdtSpec]] → managed/specs/06-workspace-crdt-spec.md:9
+- [[AgentHubOccupancySpec]] → managed/specs/09-agent-hub-and-occupancy-v1-spec.md:9
 

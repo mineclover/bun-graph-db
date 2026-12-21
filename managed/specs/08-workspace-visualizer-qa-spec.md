@@ -62,7 +62,9 @@ invariants:
 id: REQ-WVIS-003
 ttscReqId: REQ-WVIS-003
 status: implemented
-requires: REQ-WVIS-001, REQ-WS-003
+requires:
+  - REQ-WVIS-001
+  - REQ-WS-003
 layer: external-consumer
 responsibility: preview-html.ts에 선택형 SSE 스트림 구독을 추가해 변경 발생 즉시 뷰어 상태를 갱신하고 SSE 미지원 서버에서는 기존 폴링으로 안전 폴백
 invariants:
@@ -73,8 +75,8 @@ invariants:
 
 **구현 현황**:
 
-- 완료 (`tfg-toolkit` `66eb75e`): `packages/template-table-bridge/src/preview-html.ts`에 `TablePreviewHtmlOptions.liveSse?: boolean`, `liveEventsPath?: string`, 150ms 디바운스 갱신, `1s -> 15s` 지수 백오프 재연결, 폴링 폴백, `Pause/Resume` 연동 완료 (`vitest` 60/60).
-- 완료 (`identifier-matrix` `f688fff`): `serve-visualizer.mjs`에 `streamWorkspaceEvents` 기반 `GET /api/workspace/events` SSE 라우트(POST `405`, 인프로세스 이벤트 버스 공유, `liveSse: true`) 연결 및 브라우저 `Live SSE CRDT` 연동 확인.
+- 완료 (`tfg-toolkit`): `packages/template-table-bridge/src/preview-html.ts`에 `TablePreviewHtmlOptions.liveSse?: boolean`, `liveEventsPath?: string`, 150ms 디바운스 갱신, `1s -> 15s` 지수 백오프 재연결, 폴링 폴백, `Pause/Resume` 연동 완료 (`vitest` 60/60).
+- 완료 (`identifier-matrix`): `serve-visualizer.mjs`에 `streamWorkspaceEvents` 기반 `GET /api/workspace/events` SSE 라우트(POST `405`, 인프로세스 이벤트 버스 공유, `liveSse: true`) 연결 및 브라우저 `Live SSE CRDT` 연동 확인.
 
 ### REQ-WVIS-004 — 생태계 거버넌스·의존성 잔여 정렬
 
@@ -94,7 +96,7 @@ invariants:
 
 | 항목 | 현재 상태 | 완료 조건 |
 | --- | --- | --- |
-| `OFL-1..11` Gate 2/3 등록 | 완료 (`spec-management-platform` `95401ba`, `google-tools` `3ccd4702`) | 공식 21종/통합 33종 반영 및 parity 테스트 `4/4 pass` 완료 |
+| `OFL-1..11` Gate 2/3 등록 | 완료 (`spec-management-platform`, `google-tools`) | 공식 21종/통합 33종 반영 및 parity 테스트 통과 완료 |
 | Tier 0-5 권위 슬러그 및 교차 표기 | 완료 (옵션 A `<authority>:<id>`, `ReferenceScheme` `'authority'`) | `AUTHORITY_REF_REGEX` 반영 및 `document-path` 30/30 통과 |
 | `identifier-matrix` 정합화 및 잔여 항목 | 완료 (`245/245 verified`, `0 pending-decision`, `0 needs-audit`, `0 pending-gate2`) — Google Sheet `MR-*`/`MC-*`/`CM-*` 실측(`140`/`77`/`217`), Space `STS-005` `rev 30`(`10/25`, `b3:60c10db9...`) 재투영, `local-ref/v1` `[A-Za-z0-9_-]+` 및 88건 일관성 규칙 확정 완료 | 완료 |
 | `bun-graph-db/package.json` `file:` 경로 | 해소됨 (`"@oa-sdk/openapi-projection-contract": "0.2.0"`) | 완료 |
@@ -106,4 +108,7 @@ invariants:
 ### Referenced By
 
 - [[ProjectOverview]] → managed/README.md:20
-- [[WorkspaceCrdtSpec]] → managed/specs/06-workspace-crdt-spec.md:112
+- [[ProductIntent]] → managed/design/01-product-intent.md:9
+- [[SystemImplementation]] → managed/engineering/01-system-implementation.md:11
+- [[AgentHubOccupancySpec]] → managed/specs/09-agent-hub-and-occupancy-v1-spec.md:9
+
