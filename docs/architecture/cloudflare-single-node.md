@@ -79,7 +79,7 @@ DO SQLite(`new_sqlite_classes`) 기준으로 식별했던 5가지 포팅 블로�
 
 1. **Phase 1 — 런타임 중립 코어 · DO SQLite 포팅 계층 (구현·엄격 모의 검증 완료)**:
    - Node 26 `node:sqlite`와 DO `ctx.storage.sql` 양쪽을 지원하는 `ISqliteDatabase`/`DoSqliteDatabase`, `<= 90` 파라미터 청킹, 정적 `embedded-assets.ts`, `ISnapshotStoragePort`/`R2BucketSnapshotStorage`, `PortableBootstrap`(`/graphql`, `/api/*`, `/mcp`, `/sub/:tableId/mcp`, `/health`, `AccessControl`), `CloudflareSingleNodeWorker` 구현 완료.
-   - [cloudflare-do-sqlite-portability.test.ts](../../tests/unit/cloudflare-do-sqlite-portability.test.ts)의 `StrictMockCloudflareDoStorage`(쿼리당 100개 파라미터 하드 상한, 명명 파라미터 금지, 미지원 PRAGMA 차단, 동기 `transactionSync` 강제)로 마이그레이션 v1..v16, 220노드·220엣지 배치·검색·순회, GraphQL(계층·탐색·분석)·REST·루트/테이블 MCP(`2026-07-28`)·인증 E2E를 검증한다.
+   - [cloudflare-do-sqlite-portability.test.ts](../../tests/unit/cloudflare-do-sqlite-portability.test.ts)의 `StrictMockCloudflareDoStorage`(쿼리당 100개 파라미터 하드 상한, 명명 파라미터 금지, 미지원 PRAGMA 차단, 동기 `transactionSync` 강제)로 마이그레이션 v1..v17, 220노드·220엣지 배치·검색·순회, GraphQL(계층·탐색·분석)·REST·루트/테이블 MCP(`2026-07-28`)·인증 E2E를 검증한다.
 2. **Phase 2 — 실제 Cloudflare Worker + SQLite DO 프로토타입 배포 (다음 단계)**:
    - `wrangler.jsonc` (`new_sqlite_classes` + `R2` 바인딩)와 `DurableObject` 클래스를 연결해 실제 `workerd` 환경에서 기동하고, DO Alarm 기반 R2 JSONL 스냅샷 주기 백업을 연결한다. (주의: 일부 선택적 레거시 백업/엑셀 리졸버는 여전히 동적/지연 `node:fs` 경로를 가지므로 Worker 전용 프로파일에서는 제외하거나 `ISnapshotStoragePort`로 치환한다.)
 3. **Phase 3 — 멀티 워크스페이스 DO 확장 & 엣지 보안 결합 (다음 단계)**:

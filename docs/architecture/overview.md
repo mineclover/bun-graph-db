@@ -97,7 +97,7 @@ MCP는 GraphQL을 대체하는 두 번째 데이터 모델이 아니다. 루트 
 
 ## 데이터, 검색, 백업
 
-SQLite는 테이블, 노드, 속성, 관계, 임베딩, 템플릿과 운영 상태를 보관한다. 시작 시 `schema_migrations` 원장과 순방향 마이그레이션(현재 버전 `1..16`)을 적용한다. 주요 단계는 기본 스키마, 노드 메타데이터, 노드·속성 FTS5(`node_search_fts`, `node_attribute_search_fts`), 표 동기화 설정·이벤트·작업, EAV 수치 투영 컬럼(`value_num` 및 부분 B-Tree 인덱스), 관계 탐색 복합 인덱스, 영속 `Float32Array` 노드 임베딩(`node_embeddings`, `node_embedding_revisions`), EAV·쓰기 트리거 최적화(`v14`), 통합 점유 lease 저장소(`v15` `unified-lease-store`), 영속 워크스페이스 이벤트 원장(`v16` `durable-workspace-events`)이다. 각 마이그레이션의 DDL과 원장 기록은 하나의 SQLite 트랜잭션으로 커밋한다.
+SQLite는 테이블, 노드, 속성, 관계, 임베딩, 템플릿과 운영 상태를 보관한다. 시작 시 `schema_migrations` 원장과 순방향 마이그레이션(현재 버전 `1..17`)을 적용한다. 주요 단계는 기본 스키마, 노드 메타데이터, 노드·속성 FTS5(`node_search_fts`, `node_attribute_search_fts`), 표 동기화 설정·이벤트·작업, EAV 수치 투영 컬럼(`value_num` 및 부분 B-Tree 인덱스), 관계 탐색 복합 인덱스, 영속 `Float32Array` 노드 임베딩(`node_embeddings`, `node_embedding_revisions`), EAV·쓰기 트리거 최적화(`v14`), 통합 점유 lease 저장소(`v15` `unified-lease-store`), 영속 워크스페이스 이벤트 원장(`v16` `durable-workspace-events`), 레거시 점유 테이블 퇴역(`v17` `retire-legacy-occupancy-tables`)이다. 각 마이그레이션의 DDL과 원장 기록은 하나의 SQLite 트랜잭션으로 커밋한다.
 
 데이터베이스에 이 바이너리가 알 수 없는 더 새 버전이 있거나, 적용된 버전과 이름이 현재 정의와 다르거나, DDL이 실패하면 연결을 닫고 기동을 실패시킨다. 따라서 서버는 부분 적용된 스키마를 정상 상태로 취급하지 않는다. 마이그레이션은 forward-only이므로, 운영자는 배포 전 백업과 복원 검증을 수행하고 롤백은 이전 바이너리 재기동이 아니라 복구 절차로 계획해야 한다.
 

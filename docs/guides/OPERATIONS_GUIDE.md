@@ -327,11 +327,11 @@ pnpm run benchmark:hotpaths:enforce
 
 ---
 
-## 3. 스키마 마이그레이션(`v1..v16`) 및 동적 스키마 감사
+## 3. 스키마 마이그레이션(`v1..v17`) 및 동적 스키마 감사
 
 ### 순방향 마이그레이션 운영 원칙
 
-서버 기동 시 `DatabaseMigrationRunner`가 `schema_migrations` 원장을 확인하고 미적용 마이그레이션(`v1..v16`)을 각 버전별 단일 트랜잭션으로 적용한다.
+서버 기동 시 `DatabaseMigrationRunner`가 `schema_migrations` 원장을 확인하고 미적용 마이그레이션(`v1..v17`)을 각 버전별 단일 트랜잭션으로 적용한다.
 
 - 주요 최신 마이그레이션:
   - `v11` (`node-attributes-numeric-projection`): `node_attributes.value_num` 수치·날짜 투영 컬럼 및 부분 B-Tree 인덱스
@@ -340,6 +340,7 @@ pnpm run benchmark:hotpaths:enforce
   - `v14` (`optimize-eav-indexes-and-write-triggers`): `node_attributes` 커버링 복합 인덱스 및 `node_embeddings` 테이블 변경 시에만 갱신되는 조건부 개정 트리거
   - `v15` (`unified-lease-store`): 통합 `leases` 테이블 스키마 생성 및 기존 claim·행 락 멱등 이관(세부 계약은 [점유 프로토콜 v1](../architecture/occupancy-protocol.md))
   - `v16` (`durable-workspace-events`): 영속 `workspace_events`·`workspace_event_seq` 원장 생성 및 SSE `Last-Event-ID` 재개 지원
+  - `v17` (`retire-legacy-occupancy-tables`): pre-`v15` 레거시 점유 행을 `leases`로 이관한 뒤 `agent_workspace_claims`·`node_locks` 테이블 드롭
 - **Fail-Closed 보호**: 데이터베이스에 현재 바이너리가 알 수 없는 상위 버전이 기록되어 있거나 기존 버전 이름이 불일치하면 즉시 연결을 닫고 기동을 중단한다. 업그레이드 전에는 반드시 SQLite 파일 또는 JSONL 백업을 먼저 확보한다.
 
 ### 동적 테이블 스키마 정합성 감사

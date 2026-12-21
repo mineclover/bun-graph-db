@@ -89,7 +89,7 @@ tests:
 | `G5` | MCP · Hook · Git 규약 | `pnpm run check:mcp-spec` · `bin/agent-hub-hook` · `scripts/hub-pre-commit` 테스트 | `enforce` 차단 및 `holderId` 사유 출력, 오프라인 fail-open 100%, `tools/list` 스키마/annotation 완전성 |
 | `G6` | UI 가상화 · 성능 기준선 | `scripts/benchmark-hub-scan.ts` · `scripts/benchmark-hub-watch.ts` · `scripts/benchmark-hub-board.ts` · `pnpm run benchmark:hotpaths:enforce` · `agent-hub-m4.test.ts` + 실브라우저 `/studio/hub` 점검 (+ `QA-08`) | 접힌 디렉터리 하위 충돌 롤업 표시, 1만 경로 DOM 행 ≤ 80, 콘솔 오류 0건, 기준선 비교 실패 0건, `SLI-01..SLI-12` 실패 0건 |
 
-교차 플랫폼 검증(`QA-13`, `PARTIAL`)은 [.github/workflows/cross-platform.yml](../../.github/workflows/cross-platform.yml)의 Ubuntu·macOS·Windows 매트릭스에서 `check:docs`, `typecheck`, 훅 구문 검사, `cross-platform-paths`·허브·관측성 테스트를 실행하고, [tests/unit/cross-platform-paths.test.ts](../../tests/unit/cross-platform-paths.test.ts)가 Windows 드라이브/UNC 경로와 훅·`pre-commit` 서브프로세스를 검증한다. 로컬 macOS 검증까지 완료된 상태이며, 원격 GitHub Actions의 Ubuntu/Windows 실행 결과는 푸시 후 확인한다.
+교차 플랫폼 검증(`QA-13`, `IMPLEMENTED`)은 [.github/workflows/cross-platform.yml](../../.github/workflows/cross-platform.yml)의 Ubuntu·macOS·Windows 매트릭스에서 `check:docs`, `typecheck`, 훅 구문 검사, 번들 빌드, `cross-platform-paths`·허브·관측성 테스트를 실행해 3개 OS 모두 통과하고, [tests/unit/cross-platform-paths.test.ts](../../tests/unit/cross-platform-paths.test.ts)가 Windows 드라이브/UNC 경로와 훅·`pre-commit` 서브프로세스를 검증한다.
 
 ---
 

@@ -1,7 +1,7 @@
 # Bun Graph DB - Architecture Overview
 
 > [!NOTE] 정본 문서 안내
-> 현재 Node.js 26(`node:sqlite`) 기준 아키텍처, 보안 경계, Migration `v1..v16`, MCP/검색 동작의 정본 설명은 [docs/architecture/overview.md](./overview.md)와 [managed/specs/01-architecture-spec.md](../../managed/specs/01-architecture-spec.md)를 확인하세요.
+> 현재 Node.js 26(`node:sqlite`) 기준 아키텍처, 보안 경계, Migration `v1..v17`, MCP/검색 동작의 정본 설명은 [docs/architecture/overview.md](./overview.md)와 [managed/specs/01-architecture-spec.md](../../managed/specs/01-architecture-spec.md)를 확인하세요.
 
 ## 🎯 Project Vision
 

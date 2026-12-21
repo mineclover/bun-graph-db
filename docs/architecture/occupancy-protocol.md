@@ -621,7 +621,7 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | **WP9 뷰어 트리 통합** | `/studio/hub`·`/studio/occupancy`에 `WP2` 경계 판정, `epoch` 표시, `eventCursor`/`Last-Event-ID`/`resync`/`Q13` 이중 읽기, 인라인 SVG favicon | `HubTreeState.ts`, `hub-entry.ts`, `OccupancyBoardState.ts`, `EventStreamClient.ts`, `occupancy-entry.ts`, `HubViewerHtml.ts`, `OccupancyViewerHtml.ts`, `embedded-assets.ts` | `tests/unit/occupancy-tree-view.test.ts`, `tests/unit/agent-hub-m4.test.ts`, `scripts/qa-hub-browser.ts` | 구현됨 |
 
 - **전송·권한·보존**: 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)이 pre-`v15` 레거시 행을 `leases`로 이관한 뒤 구 테이블(`agent_workspace_claims`, `node_locks`)을 드롭한다. 신규 쓰기는 `leases`에만 기록하며 `Q11`/`Q13` 전환 기간 호환(토큰 없는 `claimId` 단독 수명주기 허용, 구 `"node" | "subtree"` 문자열과 `scope: Scope` 객체 이중 읽기)은 유지한다.
-- **별도 후속 범위**: `QA-13`(Windows 경로·감시 매트릭스)은 별도 유지보수 작업으로 관리한다. 구 테이블 `DROP`은 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)에서 수행한다.
+- **후속 범위 상태**: 구 테이블 `DROP`은 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)에서 수행한다. `QA-13`(Ubuntu/macOS/Windows 경로·감시 매트릭스)은 원격 CI 3개 OS 통과로 구현 완료됐다.
 
 ## 13. 확정 결정(`Q1`–`Q18`, Checkpoint A 승인)
 
