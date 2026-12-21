@@ -7,11 +7,18 @@ import {
 	type ScopeFacets,
 } from "@/application/occupancy/core/index.js";
 import {
+	generateClaimId,
 	isActiveLeaseStatus,
 	LeaseStore,
 	type LeaseRecord,
+	type LeaseToken,
+	type LeaseTokenInput,
+	normalizeLeaseTokenList,
+	tryFormatLeaseToken,
 } from "@/application/occupancy/store/index.js";
 import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
 	normalizePropertyScope,
 	type OccupancyInspector,
 	type OccupancyMode,
@@ -220,6 +227,8 @@ export interface WorkspaceClaimRecord {
 	expiresAt: string;
 	updatedAt: string;
 	releasedAt: string | null;
+	epoch: number;
+	leaseToken: string;
 }
 
 export interface CrdtSnapshot {
@@ -291,6 +300,8 @@ export interface ClaimWorkspaceInput {
 	ttlMs?: number;
 	notice?: string;
 	metadata?: Record<string, unknown>;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
 	nowIso?: string;
 }
 
@@ -299,6 +310,9 @@ export interface ClaimWorkspaceResult {
 	lamportClock: number;
 	rowLockAcquired: boolean;
 	overlappingPlans: CrdtRegisterRecord[];
+	claimId: string;
+	epoch: number;
+	leaseToken: string;
 }
 
 export interface UpdateWorkspaceInput {
@@ -312,6 +326,9 @@ export interface UpdateWorkspaceInput {
 	op?: string;
 	commitRevision?: boolean;
 	ttlMs?: number;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -326,6 +343,9 @@ export interface CompleteWorkspaceInput {
 	metadata?: Record<string, unknown>;
 	expectedVersion?: number;
 	commitRevision?: boolean;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -333,6 +353,9 @@ export interface AbortWorkspaceInput {
 	claimId: string;
 	agentId: string;
 	reason?: string;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	nowIso?: string;
 }
 
@@ -390,6 +413,7 @@ interface WorkspaceClaimRow {
 	expires_at: string;
 	updated_at: string;
 	released_at: string | null;
+	epoch: number | bigint;
 }
 
 interface ClockRow {
@@ -533,6 +557,7 @@ function toClaimRecord(
 	row: WorkspaceClaimRow,
 	nowMs?: number,
 ): WorkspaceClaimRecord {
+	const epoch = Number(row.epoch ?? 1);
 	return {
 		claimId: row.claim_id,
 		tableId: row.table_id,
@@ -554,6 +579,10 @@ function toClaimRecord(
 		expiresAt: row.expires_at,
 		updatedAt: row.updated_at,
 		releasedAt: row.released_at,
+		epoch,
+		leaseToken:
+			tryFormatLeaseToken({ claimId: row.claim_id, epoch }) ??
+			`${row.claim_id}:${epoch}`,
 	};
 }
 
@@ -579,6 +608,7 @@ function leaseToClaimRow(lease: LeaseRecord): WorkspaceClaimRow {
 		expires_at: lease.expiresAt,
 		updated_at: lease.updatedAt,
 		released_at: lease.releasedAt,
+		epoch: lease.epoch,
 	};
 }
 
@@ -633,24 +663,6 @@ export function compareCrdtVersions(
 		return 0;
 	}
 	return a > b ? 1 : -1;
-}
-
-/**
- * Generates an unguessable claim identifier. Uses Web Crypto (`globalThis.crypto`),
- * available in Node, browsers, and Cloudflare Workers, so no `node:crypto` import
- * is needed.
- */
-function generateClaimId(): string {
-	const webCrypto = (globalThis as { crypto?: { randomUUID?: () => string } })
-		.crypto;
-	if (webCrypto?.randomUUID) {
-		return `clm-${webCrypto.randomUUID()}`;
-	}
-	const rand = () =>
-		Math.floor(Math.random() * 0x100000000)
-			.toString(16)
-			.padStart(8, "0");
-	return `clm-${rand()}${rand()}-${rand()}${rand()}`;
 }
 
 /** Validates one untrusted register from a remote snapshot and canonicalizes it. */
@@ -1057,6 +1069,55 @@ export class AgentWorkspaceCrdtService {
 		return row;
 	}
 
+	private assertPresentedClaimTokens(params: {
+		claimId: string;
+		agentId: string;
+		nowIso: string;
+		leaseToken?: LeaseTokenInput;
+		leaseTokens?: readonly LeaseTokenInput[];
+		epoch?: number;
+	}): void {
+		const raw: unknown[] = [];
+		if (params.leaseToken !== undefined) raw.push(params.leaseToken);
+		if (params.leaseTokens !== undefined) raw.push(...params.leaseTokens);
+		if (params.epoch !== undefined) {
+			raw.push({ claimId: params.claimId, epoch: params.epoch });
+		}
+		if (raw.length === 0) return;
+		const tokens = normalizeLeaseTokenList(raw);
+		const verification = this.leaseStore.verifyLeaseTokens(tokens, {
+			nowIso: params.nowIso,
+			holderAgentId: params.agentId,
+		});
+		if (!verification.valid) {
+			if (verification.reason === "coverage") {
+				throw new LeaseRequiredError({
+					scopes: verification.uncoveredScopes ?? [],
+					message: verification.message,
+				});
+			}
+			throw new LeaseTokenInvalidError({
+				reason: verification.reason,
+				claimId: verification.token.claimId,
+				epoch: verification.token.epoch,
+				message: verification.message,
+			});
+		}
+		if (
+			!verification.tokens.some(
+				(token) => token.claimId === params.claimId,
+			)
+		) {
+			const token = verification.tokens[0] as LeaseToken;
+			throw new LeaseTokenInvalidError({
+				reason: "unknown",
+				claimId: token.claimId,
+				epoch: token.epoch,
+				message: `Lease token '${token.claimId}:${token.epoch}' does not match claim '${params.claimId}'`,
+			});
+		}
+	}
+
 	/**
 	 * Releases explicit row locks owned by this agent for the node and reports
 	 * whether a whole-node claim's implicit lock was also surrendered.
@@ -1179,6 +1240,34 @@ export class AgentWorkspaceCrdtService {
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
 		return this.publishing(this.db.transaction(() => {
+			const presentedTokens: unknown[] = [];
+			if (input.leaseToken !== undefined) {
+				presentedTokens.push(input.leaseToken);
+			}
+			if (input.leaseTokens !== undefined) {
+				presentedTokens.push(...input.leaseTokens);
+			}
+			if (presentedTokens.length > 0) {
+				const tokens = normalizeLeaseTokenList(presentedTokens);
+				const verification = this.leaseStore.verifyLeaseTokens(tokens, {
+					nowIso,
+					holderAgentId: agentId,
+				});
+				if (!verification.valid) {
+					if (verification.reason === "coverage") {
+						throw new LeaseRequiredError({
+							scopes: verification.uncoveredScopes ?? [],
+							message: verification.message,
+						});
+					}
+					throw new LeaseTokenInvalidError({
+						reason: verification.reason,
+						claimId: verification.token.claimId,
+						epoch: verification.token.epoch,
+						message: verification.message,
+					});
+				}
+			}
 			const activeLeases = this.leaseStore
 				.listLeases({
 					space: tableId,
@@ -1262,15 +1351,17 @@ export class AgentWorkspaceCrdtService {
 						left.leaseId.localeCompare(right.leaseId)
 					);
 				});
+			const supersededOwnLeases: LeaseRecord[] = [];
 			for (const lease of overlapping) {
-				if (lease.kind === "lock" && lease.holderAgentId === agentId) {
-					continue;
-				}
 				const overlap = overlappingFacets(
 					claimScope.facets,
 					lease.scope.facets,
 				);
 				if (overlap.length === 0) {
+					continue;
+				}
+				if (lease.holderAgentId === agentId) {
+					supersededOwnLeases.push(lease);
 					continue;
 				}
 				if (lease.kind === "claim") {
@@ -1295,6 +1386,34 @@ export class AgentWorkspaceCrdtService {
 					overlappingProperties: overlap,
 					holderNotice: lease.notice,
 					expiresAt: lease.expiresAt,
+				});
+			}
+
+			const epoch = this.leaseStore.allocateEpoch();
+			for (const lease of supersededOwnLeases) {
+				if (lease.kind === "claim") {
+					this.publishLocalRegister({
+						tableId: lease.space,
+						nodeId: lease.path[0] ?? nodeId,
+						agentId: lease.holderAgentId,
+						planId: lease.planId ?? "",
+						phase: "aborted",
+						targetProperties: facetsToProperties(lease.facets),
+						notice: `Superseded by claim '${claimId}'`,
+						value: {
+							claimId: lease.leaseId,
+							reason: "superseded",
+							supersededByClaimId: claimId,
+						},
+						hlcTs: nowIso,
+						expiresAt: null,
+						deleted: true,
+					});
+				}
+				this.leaseStore.markLeaseSuperseded(lease.leaseId, {
+					supersededByClaimId: claimId,
+					supersededByEpoch: epoch,
+					nowIso,
 				});
 			}
 
@@ -1348,7 +1467,7 @@ export class AgentWorkspaceCrdtService {
 				acquiredAt: samePlanLease?.acquiredAt ?? nowIso,
 				updatedAt: nowIso,
 				releasedAt: samePlanLease?.releasedAt ?? null,
-				epoch: samePlanLease?.epoch ?? 1,
+				epoch,
 				notice,
 				metadata,
 				handoffSummary: samePlanLease?.handoffSummary ?? null,
@@ -1377,11 +1496,15 @@ export class AgentWorkspaceCrdtService {
 						),
 				);
 
+			const claim = toClaimRecord(this.loadClaimRow(claimId));
 			return {
-				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				claim,
 				lamportClock: register.lamport,
 				rowLockAcquired,
 				overlappingPlans,
+				claimId: claim.claimId,
+				epoch: claim.epoch,
+				leaseToken: claim.leaseToken,
 			};
 		}), (result) => [claimEvent(result.claim)]);
 	}
@@ -1390,6 +1513,9 @@ export class AgentWorkspaceCrdtService {
 		claimId: string;
 		agentId: string;
 		ttlMs?: number;
+		leaseToken?: LeaseTokenInput;
+		leaseTokens?: readonly LeaseTokenInput[];
+		epoch?: number;
 		nowIso?: string;
 	}): WorkspaceClaimRecord {
 		this.ensureSchema();
@@ -1400,6 +1526,14 @@ export class AgentWorkspaceCrdtService {
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
 		return this.publishing(this.db.transaction(() => {
+			this.assertPresentedClaimTokens({
+				claimId,
+				agentId,
+				nowIso,
+				leaseToken: input.leaseToken,
+				leaseTokens: input.leaseTokens,
+				epoch: input.epoch,
+			});
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			if (parseStringArray(row.properties_json).includes(WILDCARD_PROPERTY)) {
 				this.events.publish({
@@ -1486,6 +1620,9 @@ export class AgentWorkspaceCrdtService {
 		version: number | null;
 		seq: number | null;
 		lamportClock: number;
+		claimId: string;
+		epoch: number;
+		leaseToken: string;
 		/** Occupancy report of the revision commit; `null` without `commitRevision`. */
 		occupancy: OccupancyReport | null;
 	} {
@@ -1499,6 +1636,14 @@ export class AgentWorkspaceCrdtService {
 				: undefined;
 
 		return this.publishing(this.db.transaction(() => {
+			this.assertPresentedClaimTokens({
+				claimId,
+				agentId,
+				nowIso,
+				leaseToken: input.leaseToken,
+				leaseTokens: input.leaseTokens,
+				epoch: input.epoch,
+			});
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const props = parseStringArray(row.properties_json);
 			const isWholeNode = props.includes(WILDCARD_PROPERTY);
@@ -1591,11 +1736,15 @@ export class AgentWorkspaceCrdtService {
 				updatedAt: nowIso,
 			});
 
+			const claim = toClaimRecord(this.loadClaimRow(claimId));
 			return {
-				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				claim,
 				version,
 				seq,
 				lamportClock: register.lamport,
+				claimId: claim.claimId,
+				epoch: claim.epoch,
+				leaseToken: claim.leaseToken,
 				occupancy,
 			};
 		}), (result) => [claimEvent(result.claim)]);
@@ -1612,6 +1761,9 @@ export class AgentWorkspaceCrdtService {
 		seq: number | null;
 		lamportClock: number;
 		rowLockReleased: boolean;
+		claimId: string;
+		epoch: number;
+		leaseToken: string;
 		/** Occupancy report of the revision commit; `null` without `commitRevision`. */
 		occupancy: OccupancyReport | null;
 	} {
@@ -1625,6 +1777,14 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 
 		return this.publishing(this.db.transaction(() => {
+			this.assertPresentedClaimTokens({
+				claimId,
+				agentId,
+				nowIso,
+				leaseToken: input.leaseToken,
+				leaseTokens: input.leaseTokens,
+				epoch: input.epoch,
+			});
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
 			const claimedProps = parseStringArray(row.properties_json);
 			const updatedProps = input.updatedProperties
@@ -1702,12 +1862,16 @@ export class AgentWorkspaceCrdtService {
 					)
 				: false;
 
+			const claim = toClaimRecord(this.loadClaimRow(claimId));
 			return {
-				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				claim,
 				version,
 				seq,
 				lamportClock: register.lamport,
 				rowLockReleased,
+				claimId: claim.claimId,
+				epoch: claim.epoch,
+				leaseToken: claim.leaseToken,
 				occupancy,
 			};
 		}), (result) => [claimEvent(result.claim)]);
@@ -1722,6 +1886,9 @@ export class AgentWorkspaceCrdtService {
 		claim: WorkspaceClaimRecord;
 		lamportClock: number;
 		rowLockReleased: boolean;
+		claimId: string;
+		epoch: number;
+		leaseToken: string;
 	} {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
@@ -1729,6 +1896,14 @@ export class AgentWorkspaceCrdtService {
 		const { nowIso } = resolveNow(input.nowIso);
 
 		return this.publishing(this.db.transaction(() => {
+			this.assertPresentedClaimTokens({
+				claimId,
+				agentId,
+				nowIso,
+				leaseToken: input.leaseToken,
+				leaseTokens: input.leaseTokens,
+				epoch: input.epoch,
+			});
 			const row = this.readClaimRow(claimId);
 			if (!row) {
 				throw new WorkspaceClaimNotFoundError(claimId);
@@ -1781,10 +1956,14 @@ export class AgentWorkspaceCrdtService {
 					)
 				: false;
 
+			const claim = toClaimRecord(this.loadClaimRow(claimId));
 			return {
-				claim: toClaimRecord(this.loadClaimRow(claimId)),
+				claim,
 				lamportClock: register.lamport,
 				rowLockReleased,
+				claimId: claim.claimId,
+				epoch: claim.epoch,
+				leaseToken: claim.leaseToken,
 			};
 		}), (result) => [claimEvent(result.claim)]);
 	}

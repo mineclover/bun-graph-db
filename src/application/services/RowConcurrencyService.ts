@@ -5,16 +5,27 @@ import {
 	type Scope,
 } from "@/application/occupancy/core/index.js";
 import {
-	createLockLeaseId,
+	formatLeaseToken,
+	generateClaimId,
 	isLeaseExpired,
 	isActiveLeaseStatus,
+	type LeaseRecord,
 	LeaseStore,
+	type LeaseToken,
+	type LeaseTokenInput,
+	normalizeLeaseTokenList,
+	type LeaseTokenSetVerification,
+	tryFormatLeaseToken,
 } from "@/application/occupancy/store/index.js";
 import {
+	buildOccupancyCheckReport,
 	buildOccupancyReport,
 	DEFAULT_OCCUPANCY_MODE,
 	isOccupancyMode,
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
 	normalizePropertyScope,
+	type OccupancyCheckReport,
 	type OccupancyInspector,
 	type OccupancyMode,
 	type OccupancyReport,
@@ -159,6 +170,9 @@ export interface RowLockRecord {
 	acquiredAt: string;
 	expiresAt: string;
 	note: string | null;
+	claimId: string;
+	epoch: number;
+	leaseToken: string;
 }
 
 export interface NodeChangeEntry {
@@ -186,6 +200,8 @@ export interface ClaimLockInput extends OccupancyControls {
 	ownerId: string;
 	ttlMs?: number;
 	note?: string;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
 	nowIso?: string;
 }
 
@@ -196,9 +212,15 @@ export interface ClaimLockResult extends RowLockRecord {
 export interface CheckOccupancyInput {
 	nodeId: string;
 	tableId: string;
-	actorId?: string;
+	actorId?: string | null;
 	properties?: string[];
 	occupancy?: OccupancyMode;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	/** Additional scopes the presented tokens must cover (for example table root rows). */
+	requiredScopes?: readonly Scope[];
+	/** Full token coverage scopes; overrides `coreScope` + `requiredScopes`. */
+	tokenScopes?: readonly Scope[];
 	nowIso?: string;
 }
 
@@ -219,6 +241,9 @@ export interface TableLockRecord {
 	acquiredAt: string;
 	expiresAt: string;
 	note: string | null;
+	claimId: string;
+	epoch: number;
+	leaseToken: string;
 }
 
 export interface ClaimTableLockInput extends OccupancyControls {
@@ -226,6 +251,8 @@ export interface ClaimTableLockInput extends OccupancyControls {
 	ownerId: string;
 	ttlMs?: number;
 	note?: string;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
 	nowIso?: string;
 }
 
@@ -236,6 +263,10 @@ export interface ClaimTableLockResult extends TableLockRecord {
 export interface HeartbeatLockInput {
 	nodeId: string;
 	ownerId: string;
+	claimId?: string;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
+	epoch?: number;
 	ttlMs?: number;
 	nowIso?: string;
 }
@@ -254,6 +285,8 @@ export interface CommitWithVersionCheckInput<T> extends OccupancyControls {
 	op?: string;
 	summary?: Record<string, unknown>;
 	requireLockByOwner?: string;
+	leaseToken?: LeaseTokenInput;
+	leaseTokens?: readonly LeaseTokenInput[];
 	nowIso?: string;
 	mutate?: () => T;
 }
@@ -371,6 +404,56 @@ function toChangeEntry(row: NodeChangeLogRow): NodeChangeEntry {
 		changedAt: row.changed_at,
 		summary: parseSummaryJson(row.summary_json),
 	};
+}
+
+function attachHiddenLeaseFields<T extends object>(
+	target: T,
+	fields: { claimId: string; epoch: number; leaseToken: string },
+): T {
+	for (const [key, value] of Object.entries(fields)) {
+		Object.defineProperty(target, key, {
+			value,
+			enumerable: false,
+			configurable: true,
+			writable: true,
+		});
+	}
+	return target;
+}
+
+function leaseTokenFailureError(
+	failure: Extract<LeaseTokenSetVerification, { valid: false }>,
+): LeaseTokenInvalidError | LeaseRequiredError {
+	if (failure.reason === "coverage") {
+		return new LeaseRequiredError({
+			scopes: failure.uncoveredScopes ?? [],
+			message: failure.message,
+		});
+	}
+	return new LeaseTokenInvalidError({
+		reason: failure.reason,
+		claimId: failure.token.claimId,
+		epoch: failure.token.epoch,
+		message: failure.message,
+	});
+}
+
+function collectTokenInputs(
+	leaseToken: LeaseTokenInput | undefined,
+	leaseTokens: readonly LeaseTokenInput[] | undefined,
+	epochToken?: { claimId?: string; epoch?: number },
+): LeaseToken[] {
+	const raw: unknown[] = [];
+	if (leaseToken !== undefined) raw.push(leaseToken);
+	if (leaseTokens !== undefined) raw.push(...leaseTokens);
+	if (
+		epochToken?.epoch !== undefined &&
+		epochToken.claimId !== undefined &&
+		epochToken.claimId.length > 0
+	) {
+		raw.push({ claimId: epochToken.claimId, epoch: epochToken.epoch });
+	}
+	return normalizeLeaseTokenList(raw);
 }
 
 /**
@@ -605,12 +688,24 @@ export class RowConcurrencyService {
 		dryRun: boolean,
 		properties: string[],
 		violations: OccupancyViolation[],
+		extras: {
+			allowed?: boolean;
+			decision?: OccupancyCheckReport["decision"];
+			reason?: OccupancyCheckReport["reason"];
+			leaseTokenError?: OccupancyCheckReport["leaseTokenError"];
+			uncoveredScopes?: Scope[];
+		} = {},
 	): OccupancyReport {
 		const report = buildOccupancyReport({
 			mode: resolveOccupancyMode(this.occupancyMode, requested),
 			dryRun,
 			properties,
 			violations,
+			allowed: extras.allowed,
+			decision: extras.decision,
+			reason: extras.reason,
+			leaseTokenError: extras.leaseTokenError,
+			uncoveredScopes: extras.uncoveredScopes,
 		});
 		if (!report.allowed) {
 			throw new OccupancyViolationError(report);
@@ -618,41 +713,277 @@ export class RowConcurrencyService {
 		return report;
 	}
 
+	private evaluatePresentedLeaseTokens(
+		tokenInputs: LeaseToken[],
+		params: {
+			nowIso: string;
+			actorId?: string | null;
+			fallbackOwner?: string | null;
+			requiredScopes?: readonly Scope[];
+		},
+	): {
+		presented: boolean;
+		tokens: LeaseToken[];
+		leases: LeaseRecord[];
+		actorId: string | null;
+		tokenError?: {
+			reason: Exclude<
+				Extract<LeaseTokenSetVerification, { valid: false }>["reason"],
+				"coverage"
+			>;
+			claimId: string;
+			epoch: number;
+			message: string;
+		};
+		uncoveredScopes?: Scope[];
+	} {
+		if (tokenInputs.length === 0) {
+			return {
+				presented: false,
+				tokens: [],
+				leases: [],
+				actorId: params.actorId ?? params.fallbackOwner ?? null,
+			};
+		}
+		let expectedHolder: string | null | undefined;
+		if (params.actorId !== undefined) {
+			expectedHolder = params.actorId;
+		} else if (params.fallbackOwner !== undefined) {
+			expectedHolder = params.fallbackOwner;
+		}
+		const verification = this.leaseStore.verifyLeaseTokens(tokenInputs, {
+			nowIso: params.nowIso,
+			...(expectedHolder !== undefined
+				? { holderAgentId: expectedHolder }
+				: {}),
+			...(params.requiredScopes !== undefined
+				? { requiredScopes: params.requiredScopes }
+				: {}),
+		});
+		if (!verification.valid) {
+			if (verification.reason === "coverage") {
+				return {
+					presented: true,
+					tokens: verification.tokens ?? tokenInputs,
+					leases: verification.leases ?? [],
+					actorId:
+						expectedHolder === undefined ? null : expectedHolder,
+					uncoveredScopes: verification.uncoveredScopes ?? [],
+				};
+			}
+			return {
+				presented: true,
+				tokens: tokenInputs,
+				leases: [],
+				actorId: expectedHolder === undefined ? null : expectedHolder,
+				tokenError: {
+					reason: verification.reason as Exclude<
+						Extract<LeaseTokenSetVerification, { valid: false }>["reason"],
+						"coverage"
+					>,
+					claimId: verification.token.claimId,
+					epoch: verification.token.epoch,
+					message: verification.message,
+				},
+			};
+		}
+		let actorId: string | null;
+		if (expectedHolder !== undefined) {
+			actorId = expectedHolder;
+		} else {
+			const holders = new Set(
+				verification.leases.map((lease) => lease.holderAgentId),
+			);
+			if (holders.size > 1) {
+				const firstToken = tokenInputs[0] as LeaseToken;
+				return {
+					presented: true,
+					tokens: tokenInputs,
+					leases: verification.leases,
+					actorId: null,
+					tokenError: {
+						reason: "owner_mismatch",
+						claimId: firstToken.claimId,
+						epoch: firstToken.epoch,
+						message:
+							"Presented lease tokens belong to different owners",
+					},
+				};
+			}
+			actorId = verification.leases[0]?.holderAgentId ?? null;
+		}
+		return {
+			presented: true,
+			tokens: verification.tokens,
+			leases: verification.leases,
+			actorId,
+		};
+	}
+
+	private verifyPresentedLeaseTokens(
+		tokenInputs: LeaseToken[],
+		params: {
+			nowIso: string;
+			actorId?: string | null;
+			fallbackOwner?: string | null;
+			requiredScopes?: readonly Scope[];
+		},
+	): { presented: boolean; actorId: string | null; leases: LeaseRecord[] } {
+		const evaluated = this.evaluatePresentedLeaseTokens(tokenInputs, params);
+		if (evaluated.tokenError) {
+			throw new LeaseTokenInvalidError({
+				reason: evaluated.tokenError.reason,
+				claimId: evaluated.tokenError.claimId,
+				epoch: evaluated.tokenError.epoch,
+				message: evaluated.tokenError.message,
+			});
+		}
+		if (
+			evaluated.uncoveredScopes !== undefined &&
+			evaluated.uncoveredScopes.length > 0
+		) {
+			throw new LeaseRequiredError({
+				scopes: evaluated.uncoveredScopes,
+			});
+		}
+		return {
+			presented: evaluated.presented,
+			actorId: evaluated.actorId,
+			leases: evaluated.leases,
+		};
+	}
+
 	/**
 	 * Preflight for any write: reports the occupancy a write by `actorId` over
 	 * `properties` would run into, and whether the effective mode allows it.
 	 * Never throws for violations and never writes.
 	 */
-	checkOccupancy(input: CheckOccupancyInput): OccupancyReport {
+	checkOccupancy(input: CheckOccupancyInput): OccupancyCheckReport {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const tableId = this.tableKeys.resolve(
 			requireIdentifier(input.tableId, "tableId"),
 		);
 		const actorId =
-			input.actorId !== undefined
+			input.actorId !== undefined && input.actorId !== null
 				? requireIdentifier(input.actorId, "actorId")
 				: null;
 		const properties = normalizePropertyScope(input.properties);
 		const coreScope = createTableRowScope(tableId, nodeId, properties);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
-		return buildOccupancyReport({
-			mode: resolveOccupancyMode(this.occupancyMode, input.occupancy),
-			dryRun: true,
-			properties,
-			violations: this.collectViolations(
+		const tokens = collectTokenInputs(input.leaseToken, input.leaseTokens);
+		const requiredScopes =
+			input.tokenScopes ?? [coreScope, ...(input.requiredScopes ?? [])];
+		return this.db.transaction(() => {
+			const evaluated = this.evaluatePresentedLeaseTokens(tokens, {
+				nowIso,
+				actorId: input.actorId,
+				...(tokens.length > 0 ? { requiredScopes } : {}),
+			});
+			const mode = resolveOccupancyMode(
+				this.occupancyMode,
+				input.occupancy,
+			);
+			if (evaluated.tokenError) {
+				return buildOccupancyCheckReport({
+					mode,
+					dryRun: true,
+					properties,
+					violations: [],
+					allowed: false,
+					decision: "deny",
+					reason: "LEASE_TOKEN_INVALID",
+					leaseTokenError: evaluated.tokenError,
+				});
+			}
+			if (
+				evaluated.uncoveredScopes !== undefined &&
+				evaluated.uncoveredScopes.length > 0
+			) {
+				return buildOccupancyCheckReport({
+					mode,
+					dryRun: true,
+					properties,
+					violations: [],
+					allowed: false,
+					decision: "deny",
+					reason: "LEASE_REQUIRED",
+					uncoveredScopes: evaluated.uncoveredScopes,
+				});
+			}
+			const violations = this.collectViolations(
 				{
 					tableId,
 					nodeId,
-					actorId,
+					actorId: evaluated.presented ? evaluated.actorId : actorId,
 					properties,
 					coreScope,
 					nowIso,
 					nowMs,
 				},
 				true,
-			),
-		});
+			);
+			if (!evaluated.presented) {
+				return buildOccupancyCheckReport({
+					mode,
+					dryRun: true,
+					properties,
+					violations,
+				});
+			}
+			return buildOccupancyCheckReport({
+				mode,
+				dryRun: true,
+				properties,
+				violations,
+				decision:
+					violations.length === 0
+						? "allow"
+						: mode === "enforce"
+							? "deny"
+							: "warn",
+				reason: violations.length > 0 ? "OCCUPANCY_CONFLICT" : "NONE",
+			});
+		})();
+	}
+
+	/** Token-only preflight used when no concrete node scope is available yet. */
+	verifyLeaseTokens(input: {
+		leaseTokens: readonly LeaseTokenInput[];
+		actorId?: string | null;
+		nowIso?: string;
+	}): OccupancyCheckReport {
+		this.ensureSchema();
+		const { nowIso } = resolveNow(input.nowIso);
+		const tokens = collectTokenInputs(undefined, input.leaseTokens);
+		return this.db.transaction(() => {
+			const mode = this.occupancyMode;
+			const evaluated = this.evaluatePresentedLeaseTokens(tokens, {
+				nowIso,
+				actorId: input.actorId,
+			});
+			if (evaluated.tokenError) {
+				return buildOccupancyCheckReport({
+					mode,
+					dryRun: true,
+					properties: [],
+					violations: [],
+					allowed: false,
+					decision: "deny",
+					reason: "LEASE_TOKEN_INVALID",
+					leaseTokenError: evaluated.tokenError,
+				});
+			}
+			return buildOccupancyCheckReport({
+				mode,
+				dryRun: true,
+				properties: [],
+				violations: [],
+				allowed: true,
+				decision: "allow",
+				reason: "NONE",
+			});
+		})();
 	}
 
 	getNodeRevision(nodeId: string): NodeRevisionRecord | null {
@@ -723,54 +1054,62 @@ export class RowConcurrencyService {
 		const dryRun = input.dryRun === true;
 		const properties = [WILDCARD_PROPERTY];
 		const coreScope = createTableLockScope(tableId, [nodeId]);
-		const lockId = createLockLeaseId(tableId, [nodeId]);
+		const tokenInputs = collectTokenInputs(input.leaseToken, input.leaseTokens);
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existingLease = this.leaseStore.getLease(lockId);
-			const existing =
-				existingLease && existingLease.kind === "lock"
-					? existingLease
-					: null;
-
-			if (
-				existing &&
-				isActiveLeaseStatus(existing.status) &&
-				!isLeaseExpired(existing.expiresAt, nowMs) &&
-				existing.holderAgentId !== ownerId
-			) {
-				throw new RowLockConflictError(
-					nodeId,
-					existing.holderAgentId,
-					existing.expiresAt,
-				);
+			if (tokenInputs.length > 0) {
+				this.verifyPresentedLeaseTokens(tokenInputs, {
+					nowIso,
+					actorId: ownerId,
+				});
 			}
-			const overlappingLocks = this.leaseStore.findOverlappingLeases(
-				coreScope,
-				{ nowIso, kinds: ["lock"] },
-			);
-			for (const lease of overlappingLocks) {
-				if (lease.leaseId === lockId) continue;
-				if (lease.holderAgentId === ownerId) continue;
-				throw new RowLockConflictError(
-					nodeId,
-					lease.holderAgentId,
-					lease.expiresAt,
-				);
+			for (const stale of this.leaseStore
+				.findOverlappingLeases(coreScope, {
+					nowIso,
+					includeExpired: true,
+				})
+				.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
+				this.leaseStore.updateLease(stale.leaseId, {
+					status: "expired",
+					releasedAt: nowIso,
+					updatedAt: nowIso,
+				});
 			}
-			const wholeNodeClaim = this.leaseStore
-				.findOverlappingLeases(coreScope, { nowIso, kinds: ["claim"] })
-				.find(
-					(lease) =>
-						lease.holderAgentId !== ownerId &&
-						lease.depth === "self" &&
-						lease.facets === "*",
-				);
-			if (wholeNodeClaim) {
-				throw new RowLockConflictError(
-					nodeId,
-					wholeNodeClaim.holderAgentId,
-					wholeNodeClaim.expiresAt,
-				);
+			const overlapping = this.leaseStore.findOverlappingLeases(coreScope, {
+				nowIso,
+			});
+			const ownOverlapping: LeaseRecord[] = [];
+			let previousOwnLock: LeaseRecord | null = null;
+			for (const lease of overlapping) {
+				if (lease.holderAgentId === ownerId) {
+					ownOverlapping.push(lease);
+					if (
+						lease.kind === "lock" &&
+						lease.path.length === 1 &&
+						lease.path[0] === nodeId
+					) {
+						previousOwnLock = lease;
+					}
+					continue;
+				}
+				if (lease.kind === "lock") {
+					throw new RowLockConflictError(
+						nodeId,
+						lease.holderAgentId,
+						lease.expiresAt,
+					);
+				}
+				if (
+					lease.kind === "claim" &&
+					lease.depth === "self" &&
+					lease.facets === "*"
+				) {
+					throw new RowLockConflictError(
+						nodeId,
+						lease.holderAgentId,
+						lease.expiresAt,
+					);
+				}
 			}
 
 			const occupancy = this.applyOccupancyPolicy(
@@ -794,33 +1133,44 @@ export class RowConcurrencyService {
 			const note =
 				input.note !== undefined
 					? input.note
-					: existing &&
-						  isActiveLeaseStatus(existing.status) &&
-						  existing.holderAgentId === ownerId
-						? existing.notice
-						: null;
-
-			const lock: ClaimLockResult = {
-				nodeId,
-				tableId,
-				ownerId,
-				acquiredAt: nowIso,
-				expiresAt,
-				note,
-				occupancy,
-			};
+					: previousOwnLock?.notice ?? null;
+			const claimId = generateClaimId();
+			const epoch = dryRun
+				? this.leaseStore.peekNextEpoch()
+				: this.leaseStore.allocateEpoch();
+			const leaseToken = formatLeaseToken({ claimId, epoch });
+			const lock = attachHiddenLeaseFields(
+				{
+					nodeId,
+					tableId,
+					ownerId,
+					acquiredAt: nowIso,
+					expiresAt,
+					note,
+					occupancy,
+				},
+				{ claimId, epoch, leaseToken },
+			) as ClaimLockResult;
 			if (dryRun) {
 				return lock;
 			}
 
+			for (const lease of ownOverlapping) {
+				this.leaseStore.markLeaseSuperseded(lease.leaseId, {
+					supersededByClaimId: claimId,
+					supersededByEpoch: epoch,
+					nowIso,
+				});
+			}
+
 			this.leaseStore.saveLease({
-				leaseId: lockId,
+				leaseId: claimId,
 				kind: "lock",
 				space: tableId,
 				path: [nodeId],
 				depth: "subtree",
 				facets: "*",
-				holderSubjectId: existing?.holderSubjectId ?? null,
+				holderSubjectId: previousOwnLock?.holderSubjectId ?? null,
 				holderAgentId: ownerId,
 				planId: null,
 				status: "claimed",
@@ -828,7 +1178,7 @@ export class RowConcurrencyService {
 				acquiredAt: nowIso,
 				updatedAt: nowIso,
 				releasedAt: null,
-				epoch: existing?.epoch ?? 1,
+				epoch,
 				notice: note,
 				metadata: null,
 				handoffSummary: null,
@@ -853,16 +1203,47 @@ export class RowConcurrencyService {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
+		const requestedClaimId =
+			input.claimId === undefined
+				? undefined
+				: requireIdentifier(input.claimId, "claimId");
 		const ttlMs = resolveTtlMs(input.ttlMs);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
+		const tokenInputs = collectTokenInputs(input.leaseToken, input.leaseTokens, {
+			claimId: requestedClaimId,
+			epoch: input.epoch,
+		});
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.leaseStore.listLeases({
-				kind: "lock",
-				statuses: ["claimed", "updating"],
-				nodeId,
-			})[0];
+			if (tokenInputs.length > 0) {
+				const verification = this.leaseStore.verifyLeaseTokens(tokenInputs, {
+					nowIso,
+					holderAgentId: ownerId,
+				});
+				if (!verification.valid) {
+					throw leaseTokenFailureError(verification);
+				}
+			}
+			const existing =
+				requestedClaimId !== undefined
+					? (() => {
+							const lease = this.leaseStore.getLease(requestedClaimId);
+							return lease && lease.kind === "lock" ? lease : undefined;
+						})()
+					: (() => {
+							const candidates = this.leaseStore.listLeases({
+								kind: "lock",
+								statuses: ["claimed", "updating"],
+								nodeId,
+							});
+							return (
+								candidates.find(
+									(lease) =>
+										!isLeaseExpired(lease.expiresAt, nowMs),
+								) ?? candidates[0]
+							);
+						})();
 
 			if (
 				!existing ||
@@ -870,6 +1251,18 @@ export class RowConcurrencyService {
 				isLeaseExpired(existing.expiresAt, nowMs)
 			) {
 				throw new RowLockNotOwnedError(nodeId, ownerId);
+			}
+			if (
+				tokenInputs.length > 0 &&
+				!tokenInputs.some((token) => token.claimId === existing.leaseId)
+			) {
+				const token = tokenInputs[0] as LeaseToken;
+				throw new LeaseTokenInvalidError({
+					reason: "unknown",
+					claimId: token.claimId,
+					epoch: token.epoch,
+					message: `Lease token '${token.claimId}:${token.epoch}' does not match lock '${existing.leaseId}'`,
+				});
 			}
 
 			this.leaseStore.updateLease(existing.leaseId, {
@@ -894,28 +1287,74 @@ export class RowConcurrencyService {
 				acquiredAt: existing.acquiredAt,
 				expiresAt,
 				note: existing.notice,
+				claimId: existing.leaseId,
+				epoch: existing.epoch,
+				leaseToken:
+					tryFormatLeaseToken({
+						claimId: existing.leaseId,
+						epoch: existing.epoch,
+					}) ?? `${existing.leaseId}:${existing.epoch}`,
 			};
 		}));
 	}
 
-	releaseLock(input: { nodeId: string; ownerId: string }): {
+	releaseLock(input: {
+		nodeId: string;
+		ownerId: string;
+		claimId?: string;
+		leaseToken?: LeaseTokenInput;
+		leaseTokens?: readonly LeaseTokenInput[];
+	}): {
 		released: boolean;
+		claimId?: string;
+		epoch?: number;
+		leaseToken?: string;
 	} {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
+		const tokenInputs = collectTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.leaseStore.listLeases({
+			const candidates = this.leaseStore.listLeases({
 				kind: "lock",
 				statuses: ["claimed", "updating"],
 				nodeId,
-			})[0];
+			});
+			const ownerCandidates = candidates.filter(
+				(lease) => lease.holderAgentId === ownerId,
+			);
+			const existing =
+				ownerCandidates[ownerCandidates.length - 1] ??
+				candidates[candidates.length - 1];
+			if (tokenInputs.length > 0) {
+				const verification = this.leaseStore.verifyLeaseTokens(tokenInputs, {
+					holderAgentId: ownerId,
+				});
+				if (!verification.valid) {
+					throw leaseTokenFailureError(verification);
+				}
+			}
 			if (!existing) {
 				return { released: false };
 			}
 			if (existing.holderAgentId !== ownerId) {
 				throw new RowLockNotOwnedError(nodeId, ownerId);
+			}
+			if (
+				tokenInputs.length > 0 &&
+				!tokenInputs.some((token) => token.claimId === existing.leaseId)
+			) {
+				const token = tokenInputs[0] as LeaseToken;
+				throw new LeaseTokenInvalidError({
+					reason: "unknown",
+					claimId: token.claimId,
+					epoch: token.epoch,
+					message: `Lease token '${token.claimId}:${token.epoch}' does not match lock '${existing.leaseId}'`,
+				});
 			}
 			const releasedAt = new Date().toISOString();
 			this.leaseStore.updateLease(existing.leaseId, {
@@ -932,7 +1371,18 @@ export class RowConcurrencyService {
 				expiresAt: null,
 				...this.lockEventPathExtras(existing.space, nodeId),
 			});
-			return { released: true };
+			return attachHiddenLeaseFields(
+				{ released: true },
+				{
+					claimId: existing.leaseId,
+					epoch: existing.epoch,
+					leaseToken:
+						tryFormatLeaseToken({
+							claimId: existing.leaseId,
+							epoch: existing.epoch,
+						}) ?? `${existing.leaseId}:${existing.epoch}`,
+				},
+			);
 		}));
 	}
 
@@ -980,6 +1430,13 @@ export class RowConcurrencyService {
 				acquiredAt: lease.acquiredAt,
 				expiresAt: lease.expiresAt,
 				note: lease.notice,
+				claimId: lease.leaseId,
+				epoch: lease.epoch,
+				leaseToken:
+					tryFormatLeaseToken({
+						claimId: lease.leaseId,
+						epoch: lease.epoch,
+					}) ?? `${lease.leaseId}:${lease.epoch}`,
 			});
 		}
 		for (const lease of claimLeases) {
@@ -996,6 +1453,13 @@ export class RowConcurrencyService {
 				note:
 					lease.notice ??
 					(lease.planId ? `plan:${lease.planId}` : null),
+				claimId: lease.leaseId,
+				epoch: lease.epoch,
+				leaseToken:
+					tryFormatLeaseToken({
+						claimId: lease.leaseId,
+						epoch: lease.epoch,
+					}) ?? `${lease.leaseId}:${lease.epoch}`,
 			});
 		}
 		return [...byNode.values()].sort(
@@ -1020,39 +1484,44 @@ export class RowConcurrencyService {
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 		const dryRun = input.dryRun === true;
 		const tableScope = createTableLockScope(tableId, []);
-		const lockId = createLockLeaseId(tableId, []);
+		const tokenInputs = collectTokenInputs(input.leaseToken, input.leaseTokens);
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existingLease = this.leaseStore.getLease(lockId);
-			const existing =
-				existingLease && existingLease.kind === "lock"
-					? existingLease
-					: null;
+			if (tokenInputs.length > 0) {
+				this.verifyPresentedLeaseTokens(tokenInputs, {
+					nowIso,
+					actorId: ownerId,
+				});
+			}
+			for (const stale of this.leaseStore
+				.findOverlappingLeases(tableScope, {
+					nowIso,
+					includeExpired: true,
+				})
+				.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
+				this.leaseStore.updateLease(stale.leaseId, {
+					status: "expired",
+					releasedAt: nowIso,
+					updatedAt: nowIso,
+				});
+			}
 			const overlapping = this.leaseStore.findOverlappingLeases(tableScope, {
 				nowIso,
 			});
+			const ownOverlapping: LeaseRecord[] = [];
+			let previousOwnTableLock: LeaseRecord | null = null;
 			for (const lease of overlapping) {
-				if (lease.leaseId === lockId && lease.holderAgentId === ownerId) {
+				if (lease.holderAgentId === ownerId) {
+					ownOverlapping.push(lease);
+					if (lease.kind === "lock" && lease.path.length === 0) {
+						previousOwnTableLock = lease;
+					}
 					continue;
 				}
-				if (lease.leaseId === lockId) continue;
-				if (lease.holderAgentId === ownerId) continue;
 				throw new RowLockConflictError(
 					tableId,
 					lease.holderAgentId,
 					lease.expiresAt,
-				);
-			}
-			if (
-				existing &&
-				isActiveLeaseStatus(existing.status) &&
-				!isLeaseExpired(existing.expiresAt, nowMs) &&
-				existing.holderAgentId !== ownerId
-			) {
-				throw new RowLockConflictError(
-					tableId,
-					existing.holderAgentId,
-					existing.expiresAt,
 				);
 			}
 			const occupancy = this.applyOccupancyPolicy(
@@ -1064,11 +1533,12 @@ export class RowConcurrencyService {
 			const note =
 				input.note !== undefined
 					? input.note
-					: existing &&
-						  isActiveLeaseStatus(existing.status) &&
-						  existing.holderAgentId === ownerId
-						? existing.notice
-						: null;
+					: previousOwnTableLock?.notice ?? null;
+			const claimId = generateClaimId();
+			const epoch = dryRun
+				? this.leaseStore.peekNextEpoch()
+				: this.leaseStore.allocateEpoch();
+			const leaseToken = formatLeaseToken({ claimId, epoch });
 			const lock: ClaimTableLockResult = {
 				tableId,
 				ownerId,
@@ -1076,18 +1546,30 @@ export class RowConcurrencyService {
 				expiresAt,
 				note,
 				occupancy,
+				claimId,
+				epoch,
+				leaseToken,
 			};
 			if (dryRun) {
 				return lock;
 			}
+
+			for (const lease of ownOverlapping) {
+				this.leaseStore.markLeaseSuperseded(lease.leaseId, {
+					supersededByClaimId: claimId,
+					supersededByEpoch: epoch,
+					nowIso,
+				});
+			}
+
 			this.leaseStore.saveLease({
-				leaseId: lockId,
+				leaseId: claimId,
 				kind: "lock",
 				space: tableId,
 				path: [],
 				depth: "subtree",
 				facets: "*",
-				holderSubjectId: existing?.holderSubjectId ?? null,
+				holderSubjectId: previousOwnTableLock?.holderSubjectId ?? null,
 				holderAgentId: ownerId,
 				planId: null,
 				status: "claimed",
@@ -1095,7 +1577,7 @@ export class RowConcurrencyService {
 				acquiredAt: nowIso,
 				updatedAt: nowIso,
 				releasedAt: null,
-				epoch: existing?.epoch ?? 1,
+				epoch,
 				notice: note,
 				metadata: null,
 				handoffSummary: null,
@@ -1115,17 +1597,48 @@ export class RowConcurrencyService {
 	}
 
 	/** Releases a table-wide lock owned by `ownerId`. */
-	releaseTableLock(input: { tableId: string; ownerId: string }): {
+	releaseTableLock(input: {
+		tableId: string;
+		ownerId: string;
+		leaseToken?: LeaseTokenInput;
+		leaseTokens?: readonly LeaseTokenInput[];
+	}): {
 		released: boolean;
+		claimId?: string;
+		epoch?: number;
+		leaseToken?: string;
 	} {
 		this.ensureSchema();
 		const tableId = this.tableKeys.resolve(
 			requireIdentifier(input.tableId, "tableId"),
 		);
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
-		const lockId = createLockLeaseId(tableId, []);
+		const tokenInputs = collectTokenInputs(
+			input.leaseToken,
+			input.leaseTokens,
+		);
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.leaseStore.getLease(lockId);
+			const tableLockCandidates = this.leaseStore
+				.listLeases({
+					space: tableId,
+					kind: "lock",
+					statuses: ["claimed", "updating"],
+				})
+				.filter((lease) => lease.path.length === 0);
+			const ownerTableLocks = tableLockCandidates.filter(
+				(lease) => lease.holderAgentId === ownerId,
+			);
+			const existing =
+				ownerTableLocks[ownerTableLocks.length - 1] ??
+				tableLockCandidates[tableLockCandidates.length - 1];
+			if (tokenInputs.length > 0) {
+				const verification = this.leaseStore.verifyLeaseTokens(tokenInputs, {
+					holderAgentId: ownerId,
+				});
+				if (!verification.valid) {
+					throw leaseTokenFailureError(verification);
+				}
+			}
 			if (
 				existing?.kind !== "lock" ||
 				!isActiveLeaseStatus(existing?.status ?? "")
@@ -1135,8 +1648,20 @@ export class RowConcurrencyService {
 			if (existing.holderAgentId !== ownerId) {
 				throw new RowLockNotOwnedError(tableId, ownerId);
 			}
+			if (
+				tokenInputs.length > 0 &&
+				!tokenInputs.some((token) => token.claimId === existing.leaseId)
+			) {
+				const token = tokenInputs[0] as LeaseToken;
+				throw new LeaseTokenInvalidError({
+					reason: "unknown",
+					claimId: token.claimId,
+					epoch: token.epoch,
+					message: `Lease token '${token.claimId}:${token.epoch}' does not match lock '${existing.leaseId}'`,
+				});
+			}
 			const releasedAt = new Date().toISOString();
-			this.leaseStore.updateLease(lockId, {
+			this.leaseStore.updateLease(existing.leaseId, {
 				status: "released",
 				releasedAt,
 				updatedAt: releasedAt,
@@ -1149,7 +1674,18 @@ export class RowConcurrencyService {
 				ownerId,
 				expiresAt: null,
 			});
-			return { released: true };
+			return attachHiddenLeaseFields(
+				{ released: true },
+				{
+					claimId: existing.leaseId,
+					epoch: existing.epoch,
+					leaseToken:
+						tryFormatLeaseToken({
+							claimId: existing.leaseId,
+							epoch: existing.epoch,
+						}) ?? `${existing.leaseId}:${existing.epoch}`,
+				},
+			);
 		}));
 	}
 
@@ -1177,7 +1713,21 @@ export class RowConcurrencyService {
 			acquiredAt: lease.acquiredAt,
 			expiresAt: lease.expiresAt,
 			note: lease.notice,
+			claimId: lease.leaseId,
+			epoch: lease.epoch,
+			leaseToken:
+				tryFormatLeaseToken({
+					claimId: lease.leaseId,
+					epoch: lease.epoch,
+				}) ?? `${lease.leaseId}:${lease.epoch}`,
 		}));
+	}
+
+	/** Alias for {@link commitWithVersionCheck}. */
+	commit<T>(
+		input: CommitWithVersionCheckInput<T>,
+	): CommitWithVersionCheckResult<T> {
+		return this.commitWithVersionCheck(input);
 	}
 
 	commitWithVersionCheck<T>(
@@ -1212,6 +1762,7 @@ export class RowConcurrencyService {
 				? input.op.trim()
 				: DEFAULT_CHANGE_OP;
 		const actorId = input.actorId ?? null;
+		const tokenInputs = collectTokenInputs(input.leaseToken, input.leaseTokens);
 		const properties = normalizePropertyScope(input.properties);
 		const coreScope = createTableRowScope(tableId, nodeId, properties);
 		const dryRun = input.dryRun === true;
@@ -1222,6 +1773,20 @@ export class RowConcurrencyService {
 		}
 
 		return this.events.atomically(this.db.transaction(() => {
+			let effectiveActorId = actorId ?? requireLockByOwner ?? null;
+			let tokensPresented = false;
+			if (tokenInputs.length > 0) {
+				const verified = this.verifyPresentedLeaseTokens(tokenInputs, {
+					nowIso,
+					actorId: input.actorId,
+					fallbackOwner: requireLockByOwner,
+					requiredScopes: [coreScope],
+				});
+				tokensPresented = verified.presented;
+				if (input.actorId === undefined && verified.actorId !== null) {
+					effectiveActorId = verified.actorId;
+				}
+			}
 			if (requireLockByOwner !== undefined) {
 				const lockScope = createTableRowScope(tableId, nodeId, [
 					WILDCARD_PROPERTY,
@@ -1241,22 +1806,41 @@ export class RowConcurrencyService {
 				}
 			}
 
+			const effectiveMode = resolveOccupancyMode(
+				this.occupancyMode,
+				input.occupancy,
+			);
+			const violations = this.collectViolations(
+				{
+					tableId,
+					nodeId,
+					actorId: effectiveActorId,
+					properties,
+					coreScope,
+					nowIso,
+					nowMs,
+				},
+				true,
+			);
 			const occupancy = this.applyOccupancyPolicy(
 				input.occupancy,
 				dryRun,
 				properties,
-				this.collectViolations(
-					{
-						tableId,
-						nodeId,
-						actorId: actorId ?? requireLockByOwner ?? null,
-						properties,
-						coreScope,
-						nowIso,
-						nowMs,
-					},
-					true,
-				),
+				violations,
+				tokensPresented
+					? {
+							decision:
+								violations.length === 0
+									? "allow"
+									: effectiveMode === "enforce"
+										? "deny"
+										: "warn",
+							reason:
+								violations.length > 0
+									? "OCCUPANCY_CONFLICT"
+									: "NONE",
+						}
+					: {},
 			);
 
 			const revisionRow = this.db
@@ -1300,7 +1884,7 @@ export class RowConcurrencyService {
 					version = excluded.version,
 					updated_by = excluded.updated_by,
 					updated_at = excluded.updated_at`,
-				[nodeId, tableId, nextVersion, actorId, nowIso],
+				[nodeId, tableId, nextVersion, effectiveActorId, nowIso],
 			);
 			for (const property of properties) {
 				this.db.run(
@@ -1319,7 +1903,15 @@ export class RowConcurrencyService {
 				`INSERT INTO node_change_log (
 					table_id, node_id, op, version, actor_id, changed_at, summary_json
 				 ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
-				[tableId, nodeId, op, nextVersion, actorId, nowIso, summaryJson],
+				[
+					tableId,
+					nodeId,
+					op,
+					nextVersion,
+					effectiveActorId,
+					nowIso,
+					summaryJson,
+				],
 			);
 			const seq = Number(logResult.lastInsertRowid);
 			this.events.publish({
@@ -1329,7 +1921,7 @@ export class RowConcurrencyService {
 				nodeId,
 				op,
 				version: nextVersion,
-				actorId,
+				actorId: effectiveActorId,
 				properties,
 			});
 

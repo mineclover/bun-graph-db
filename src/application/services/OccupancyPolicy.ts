@@ -14,6 +14,7 @@ import {
 	type Scope,
 	WILDCARD_FACET,
 } from "@/application/occupancy/core/index.js";
+import type { LeaseTokenInvalidReason } from "@/application/occupancy/store/index.js";
 import {
 	BaseException,
 	ErrorCode,
@@ -154,16 +155,76 @@ export interface OccupancyReport {
 	violations: OccupancyViolation[];
 }
 
+/** Additive check/dry-run fields returned when a request presents lease tokens. */
+export interface OccupancyCheckReport extends OccupancyReport {
+	/** Present on check/dry-run reports that evaluated presented lease tokens. */
+	decision?: OccupancyCheckDecision;
+	reason?: OccupancyReportReason;
+	leaseTokenError?: OccupancyLeaseTokenError;
+	/** Write scopes left uncovered by valid presented tokens. */
+	uncoveredScopes?: Scope[];
+}
+
+export type OccupancyCheckDecision = "allow" | "warn" | "deny";
+
+export type OccupancyReportReason =
+	| "NONE"
+	| "OCCUPANCY_CONFLICT"
+	| "LEASE_REQUIRED"
+	| "LEASE_TOKEN_INVALID";
+
+export interface OccupancyLeaseTokenError {
+	reason: LeaseTokenInvalidReason;
+	claimId: string;
+	epoch: number;
+	message: string;
+}
+
 export function buildOccupancyReport(params: {
 	mode: OccupancyMode;
 	dryRun: boolean;
 	properties: string[];
 	violations: OccupancyViolation[];
+	allowed?: boolean;
+	decision?: OccupancyCheckDecision;
+	reason?: OccupancyReportReason;
+	leaseTokenError?: OccupancyLeaseTokenError;
+	uncoveredScopes?: Scope[];
 }): OccupancyReport {
-	return {
-		...params,
-		allowed: params.mode === "advisory" || params.violations.length === 0,
+	const report: OccupancyReport = {
+		mode: params.mode,
+		dryRun: params.dryRun,
+		allowed:
+			params.allowed ??
+			(params.mode === "advisory" || params.violations.length === 0),
+		properties: params.properties,
+		violations: params.violations,
 	};
+	const extras = report as OccupancyCheckReport;
+	if (params.decision !== undefined) extras.decision = params.decision;
+	if (params.reason !== undefined) extras.reason = params.reason;
+	if (params.leaseTokenError !== undefined) {
+		extras.leaseTokenError = params.leaseTokenError;
+	}
+	if (params.uncoveredScopes !== undefined) {
+		extras.uncoveredScopes = params.uncoveredScopes;
+	}
+	return report;
+}
+
+/** Builds a report that may carry the additive token check fields. */
+export function buildOccupancyCheckReport(params: {
+	mode: OccupancyMode;
+	dryRun: boolean;
+	properties: string[];
+	violations: OccupancyViolation[];
+	allowed?: boolean;
+	decision?: OccupancyCheckDecision;
+	reason?: OccupancyReportReason;
+	leaseTokenError?: OccupancyLeaseTokenError;
+	uncoveredScopes?: Scope[];
+}): OccupancyCheckReport {
+	return buildOccupancyReport(params) as OccupancyCheckReport;
 }
 
 export class OccupancyViolationError extends BaseException {
@@ -182,5 +243,82 @@ export class OccupancyViolationError extends BaseException {
 			occupancy: report,
 		});
 		this.report = report;
+	}
+}
+
+export interface LeaseTokenInvalidErrorParams {
+	reason: LeaseTokenInvalidReason;
+	claimId: string;
+	epoch: number;
+	message?: string;
+	details?: Record<string, unknown>;
+}
+
+export interface LeaseTokenInvalidDetails extends Record<string, unknown> {
+	reason: LeaseTokenInvalidReason;
+	claimId: string;
+	epoch: number;
+}
+
+/** A presented lease fencing token failed verification (409). */
+export class LeaseTokenInvalidError extends BaseException {
+	readonly code = ErrorCode.LEASE_TOKEN_INVALID;
+	readonly statusCode = 409;
+	readonly reason: LeaseTokenInvalidReason;
+	readonly claimId: string;
+	readonly epoch: number;
+	readonly details: LeaseTokenInvalidDetails;
+
+	constructor(params: LeaseTokenInvalidErrorParams) {
+		const details: LeaseTokenInvalidDetails = {
+			...(params.details ?? {}),
+			reason: params.reason,
+			claimId: params.claimId,
+			epoch: params.epoch,
+		};
+		super(
+			params.message ??
+				`Lease token '${params.claimId}:${params.epoch}' is invalid: ${params.reason}`,
+			details,
+		);
+		this.name = "LeaseTokenInvalidError";
+		this.reason = params.reason;
+		this.claimId = params.claimId;
+		this.epoch = params.epoch;
+		this.details = details;
+	}
+}
+
+export interface LeaseRequiredErrorParams {
+	scopes?: readonly Scope[];
+	scope?: Scope;
+	message?: string;
+	details?: Record<string, unknown>;
+}
+
+/** Presented tokens are valid but do not cover the write scope (409). */
+export class LeaseRequiredError extends BaseException {
+	readonly code = "LEASE_REQUIRED" as unknown as ErrorCode;
+	readonly statusCode = 409;
+	readonly details: Record<string, unknown>;
+
+	constructor(params: LeaseRequiredErrorParams) {
+		const scopes = params.scopes ?? (params.scope ? [params.scope] : []);
+		const details: Record<string, unknown> = {
+			...(params.details ?? {}),
+			...(params.scope !== undefined
+				? { scope: params.scope }
+				: scopes.length === 1
+					? { scope: scopes[0] }
+					: {}),
+			...(scopes.length > 0 ? { scopes } : {}),
+		};
+		super(
+			params.message ??
+				"Presented lease tokens do not cover the write scope",
+			details,
+		);
+		this.name = "LeaseRequiredError";
+		this.details = details;
 	}
 }

@@ -12,7 +12,15 @@
 
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
+	createTableRootScope,
+	type Scope,
+} from "@/application/occupancy/core/index.js";
+import type { LeaseToken } from "@/application/occupancy/store/index.js";
+import {
 	buildOccupancyReport,
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+	type OccupancyCheckReport,
 	type OccupancyMode,
 	type OccupancyReport,
 	type OccupancyViolation,
@@ -32,6 +40,8 @@ export interface NodeWriteContext {
 	actorId: string | null;
 	/** Requested mode; can only tighten the service mode. */
 	occupancy: OccupancyMode | undefined;
+	/** Presented lease tokens to verify for this request, when any. */
+	leaseTokens?: readonly LeaseToken[];
 	/** Every check that found occupancy, allowed or blocked, in request order. */
 	readonly reports: OccupancyReport[];
 }
@@ -49,7 +59,12 @@ export const UNSCOPED_NODE_WRITES: NodeWriteContextSource = {
 };
 
 export interface NodeOccupancyChecker {
-	checkOccupancy(input: CheckOccupancyInput): OccupancyReport;
+	checkOccupancy(input: CheckOccupancyInput): OccupancyCheckReport;
+	verifyLeaseTokens?(input: {
+		leaseTokens: readonly LeaseToken[];
+		actorId?: string | null;
+		nowIso?: string;
+	}): OccupancyCheckReport;
 }
 
 /** Node columns a write can change, named as occupancy properties. */
@@ -101,7 +116,7 @@ export interface NodeWriteEntry {
 	tableIdentifier: string | null;
 	properties: string[];
 	/** `null` when the write ran outside a request context and was not checked. */
-	report: OccupancyReport | null;
+	report: OccupancyCheckReport | null;
 }
 
 /** What a check saw; handed back after the write lands to report it. */
@@ -176,7 +191,7 @@ export class NodeWriteOccupancyGuard {
 		for (const nodeId of nodeIds) {
 			addScope(scopes, nodeId, [WILDCARD_PROPERTY]);
 		}
-		return this.checkScopes(scopes);
+		return this.checkScopes(scopes, { includeTableRootRows: true });
 	}
 
 	/** Deleting every node of a table. */
@@ -185,7 +200,57 @@ export class NodeWriteOccupancyGuard {
 		const rows = this.db
 			.query<NodeIdRow, [string]>(`SELECT id FROM nodes WHERE table_id = ?`)
 			.all(tableId);
-		return this.checkWholeNodes(rows.map((row) => String(row.id)));
+		const nodeIds = rows.map((row) => String(row.id));
+		if (nodeIds.length === 0) {
+			const context = this.contexts.current();
+			if (!context?.leaseTokens || context.leaseTokens.length === 0) {
+				return null;
+			}
+			const report = this.checker.checkOccupancy({
+				tableId,
+				nodeId: tableId,
+				actorId: context.actorId,
+				properties: [WILDCARD_PROPERTY],
+				occupancy: context.occupancy,
+				leaseTokens: context.leaseTokens,
+				tokenScopes: [createTableRootScope(tableId)],
+			});
+			if (!report.allowed) {
+				context.reports.push(report);
+				if (report.leaseTokenError) {
+					throw new LeaseTokenInvalidError({
+						reason: report.leaseTokenError.reason,
+						claimId: report.leaseTokenError.claimId,
+						epoch: report.leaseTokenError.epoch,
+						message: report.leaseTokenError.message,
+					});
+				}
+				if (report.reason === "LEASE_REQUIRED") {
+					throw new LeaseRequiredError({
+						scopes: report.uncoveredScopes ?? [],
+					});
+				}
+				throw new OccupancyViolationError(report);
+			}
+			return {
+				actorId: context.actorId,
+				entries: [
+					{
+						nodeId: tableId,
+						tableId,
+						tableIdentifier: null,
+						properties: [WILDCARD_PROPERTY],
+						report,
+					},
+				],
+			};
+		}
+		if (!this.observing()) return null;
+		const scopes = new Map<string, Set<string>>();
+		for (const nodeId of nodeIds) {
+			addScope(scopes, nodeId, [WILDCARD_PROPERTY]);
+		}
+		return this.checkScopes(scopes, { includeTableRootRows: true });
 	}
 
 	/** Attribute values set or removed; each attribute counts by its identifier. */
@@ -256,9 +321,13 @@ export class NodeWriteOccupancyGuard {
 	 */
 	private checkScopes(
 		scopes: ReadonlyMap<string, ReadonlySet<string>>,
+		options: { includeTableRootRows?: boolean } = {},
 	): NodeWriteReceipt | null {
-		if (scopes.size === 0) return null;
 		const context = this.contexts.current();
+		if (scopes.size === 0) {
+			this.validateUnscopedTokens(context);
+			return null;
+		}
 		const receipt: NodeWriteReceipt = {
 			actorId: context?.actorId ?? null,
 			entries: [],
@@ -275,19 +344,42 @@ export class NodeWriteOccupancyGuard {
 			// A node that does not exist yet has no occupancy and nothing to show.
 			if (!table) continue;
 			const properties = [...scope];
+			const requiredScopes: Scope[] = [];
+			if (options.includeTableRootRows) {
+				requiredScopes.push(
+					createTableRootScope(String(table.table_id)),
+				);
+			}
 			const entry: NodeWriteEntry = {
 				nodeId,
 				tableId: String(table.table_id),
 				tableIdentifier: table.identifier,
 				properties,
-				report: context ? this.checkNode(context, nodeId, table, properties) : null,
+				report: context
+					? this.checkNode(
+							context,
+							nodeId,
+							table,
+							properties,
+							requiredScopes,
+						)
+					: null,
 			};
 			receipt.entries.push(entry);
-			if (!context || !entry.report || entry.report.violations.length === 0) {
+			if (!context || !entry.report) {
 				continue;
 			}
-			context.reports.push(entry.report);
-			if (!entry.report.allowed) blocked.push(entry);
+			const report = entry.report;
+			if (
+				report.violations.length === 0 &&
+				report.allowed &&
+				report.leaseTokenError === undefined &&
+				report.reason !== "LEASE_REQUIRED"
+			) {
+				continue;
+			}
+			context.reports.push(report);
+			if (!report.allowed) blocked.push(entry);
 		}
 		if (blocked.length > 0) {
 			if (this.events.hasListeners()) {
@@ -295,11 +387,64 @@ export class NodeWriteOccupancyGuard {
 					this.publishWrite(receipt.actorId, entry, "blocked");
 				}
 			}
+			const tokenEntry = blocked.find(
+				(entry) => entry.report?.leaseTokenError !== undefined,
+			);
+			if (tokenEntry?.report?.leaseTokenError) {
+				const failure = tokenEntry.report.leaseTokenError;
+				throw new LeaseTokenInvalidError({
+					reason: failure.reason,
+					claimId: failure.claimId,
+					epoch: failure.epoch,
+					message: failure.message,
+				});
+			}
+			const leaseRequired = blocked.find(
+				(entry) => entry.report?.reason === "LEASE_REQUIRED",
+			);
+			if (leaseRequired?.report) {
+				throw new LeaseRequiredError({
+					scopes: leaseRequired.report.uncoveredScopes ?? [],
+				});
+			}
 			throw new OccupancyViolationError(
 				mergeReports(blocked.map((entry) => entry.report as OccupancyReport)),
 			);
 		}
+		if (receipt.entries.length === 0) {
+			this.validateUnscopedTokens(context);
+		}
 		return receipt;
+	}
+
+	private validateUnscopedTokens(context: NodeWriteContext | undefined): void {
+		if (
+			!context?.leaseTokens ||
+			context.leaseTokens.length === 0 ||
+			typeof this.checker.verifyLeaseTokens !== "function"
+		) {
+			return;
+		}
+		const report = this.checker.verifyLeaseTokens({
+			leaseTokens: context.leaseTokens,
+			actorId: context.actorId,
+		});
+		if (report.allowed) return;
+		context.reports.push(report);
+		if (report.leaseTokenError) {
+			throw new LeaseTokenInvalidError({
+				reason: report.leaseTokenError.reason,
+				claimId: report.leaseTokenError.claimId,
+				epoch: report.leaseTokenError.epoch,
+				message: report.leaseTokenError.message,
+			});
+		}
+		if (report.reason === "LEASE_REQUIRED") {
+			throw new LeaseRequiredError({
+				scopes: report.uncoveredScopes ?? [],
+			});
+		}
+		throw new OccupancyViolationError(report);
 	}
 
 	private checkNode(
@@ -307,13 +452,18 @@ export class NodeWriteOccupancyGuard {
 		nodeId: string,
 		table: NodeTableRow,
 		properties: string[],
+		requiredScopes: readonly Scope[] = [],
 	): OccupancyReport {
 		return this.checker.checkOccupancy({
 			tableId: String(table.table_id),
 			nodeId,
-			actorId: context.actorId ?? undefined,
+			actorId: context.actorId,
 			properties,
 			occupancy: context.occupancy,
+			...(context.leaseTokens !== undefined
+				? { leaseTokens: context.leaseTokens }
+				: {}),
+			...(requiredScopes.length > 0 ? { requiredScopes } : {}),
 		});
 	}
 
