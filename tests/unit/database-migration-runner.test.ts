@@ -59,8 +59,10 @@ describe('DatabaseMigrationRunner', () => {
     const appliedVersions = database.query<{ version: number }, []>('SELECT version FROM schema_migrations ORDER BY version').all()
     const jobColumns = database.query<{ name: string }, []>('PRAGMA table_info(tabular_sync_jobs)').all()
 
-    expect(appliedVersions.map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    expect(appliedVersions.map((migration) => migration.version)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16])
     expect(database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'leases'").get()).toBeTruthy()
+    expect(database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_events'").get()).toBeTruthy()
+    expect(database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_event_seq'").get()).toBeTruthy()
     expect(database.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_leases_space_status_expires'").get()).toBeTruthy()
     expect(jobColumns.some((column) => column.name === 'revision')).toBe(true)
     expect(database.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'node_search_fts'").get()).toBeTruthy()

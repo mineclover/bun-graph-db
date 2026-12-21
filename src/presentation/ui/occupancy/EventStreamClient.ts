@@ -4,7 +4,19 @@
  * (an `Authorization` bearer token) that `EventSource` cannot send.
  * Reconnects after the server's `retry` delay; stops on 401/403, where
  * retrying with the same credentials cannot succeed.
+ *
+ * Tracks the last received SSE event `id` and sends it as `Last-Event-ID` on
+ * reconnect (seeded by an optional board snapshot `eventCursor`). Resync
+ * frames are surfaced to `onResync`, and workspace event frames dual-read Q13
+ * scope shapes (structured `Scope` object or legacy `"node" | "subtree"`).
  */
+
+import type { Scope } from "@/application/occupancy/core/index.js";
+import {
+	normalizeEventDepth,
+	normalizeEventScope,
+	type WorkspaceEventDepth,
+} from "@/application/services/WorkspaceEvents.js";
 
 export interface StreamMessage {
 	id: string | null;
@@ -21,6 +33,13 @@ export interface EventStreamHandlers {
 	onOpen?: () => void;
 	onMessage: (message: StreamMessage) => void;
 	onFailure?: (failure: StreamFailure) => void;
+	/** A `resync` frame arrived; the caller should reload its snapshot. */
+	onResync?: (event: Record<string, unknown>, message: StreamMessage) => void;
+	/**
+	 * Parsed workspace event frame with additive Q13 fields (`depth`,
+	 * `protocolScope`, `eventSchemaVersion`) merged without changing `scope`.
+	 */
+	onEvent?: (event: Record<string, unknown>, message: StreamMessage) => void;
 }
 
 export interface EventStreamOptions {
@@ -30,10 +49,92 @@ export interface EventStreamOptions {
 	/** Longest delay between attempts while the server stays unreachable. */
 	maxRetryMs?: number;
 	fetch?: typeof fetch;
+	/** Resume cursor from a board snapshot (`eventCursor`). */
+	initialCursor?: number | string | null;
+	/** Alias for {@link initialCursor}. */
+	eventCursor?: number | string | null;
+	/** Alias for {@link initialCursor}. */
+	lastEventId?: number | string | null;
+	/** Alias for {@link initialCursor}. */
+	initialLastEventId?: number | string | null;
+	/** Alias for {@link initialCursor}. */
+	initialEventCursor?: number | string | null;
+	/** Alias for {@link initialCursor}. */
+	cursor?: number | string | null;
 }
 
 const DEFAULT_RETRY_MS = 3_000;
 const DEFAULT_MAX_RETRY_MS = 30_000;
+
+const WORKSPACE_EVENT_NAMES: ReadonlySet<string> = new Set([
+	"plan",
+	"claim",
+	"lock",
+	"change",
+	"write",
+	"path",
+	"untracked",
+	"resync",
+]);
+
+/** Normalizes a board snapshot cursor / explicit Last-Event-ID for sending. */
+export function normalizeEventStreamCursor(value: unknown): string | null {
+	if (typeof value === "number") {
+		if (!Number.isSafeInteger(value) || value < 0) return null;
+		return String(value);
+	}
+	if (typeof value === "string") {
+		const trimmed = value.trim();
+		return trimmed.length > 0 ? trimmed : null;
+	}
+	return null;
+}
+
+/** Q13 dual-read: structured `scope: Scope` or legacy string + `depth`. */
+export function readStreamEventScope(raw: unknown): {
+	scope: Scope | null;
+	depth: WorkspaceEventDepth | null;
+} {
+	if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+		return { scope: null, depth: null };
+	}
+	const record = raw as Record<string, unknown>;
+	return {
+		scope: normalizeEventScope(record),
+		depth: normalizeEventDepth(record),
+	};
+}
+
+function normalizeQ13EventFields(
+	record: Record<string, unknown>,
+): Record<string, unknown> {
+	const fields: Record<string, unknown> = {};
+	const depth = normalizeEventDepth(record);
+	if (depth !== null && record.depth === undefined) fields.depth = depth;
+	const scope = normalizeEventScope(record);
+	if (scope !== null && record.protocolScope === undefined) {
+		fields.protocolScope = scope;
+	}
+	if (
+		record.eventSchemaVersion === undefined &&
+		(record.scope !== undefined || scope !== null)
+	) {
+		fields.eventSchemaVersion = 1;
+	}
+	return fields;
+}
+
+function setHeaderIgnoreCase(
+	headers: Record<string, string>,
+	name: string,
+	value: string,
+): void {
+	const target = name.toLowerCase();
+	for (const existing of Object.keys(headers)) {
+		if (existing.toLowerCase() === target) delete headers[existing];
+	}
+	headers[name] = value;
+}
 
 /**
  * Splits an SSE byte stream into messages. Feed decoded text in any chunking;
@@ -104,6 +205,7 @@ export class EventStreamClient {
 	private retryMs: number;
 	private failures = 0;
 	private closed = true;
+	private lastEventIdValue: string | null = null;
 	private readonly fetchImpl: typeof fetch;
 
 	constructor(
@@ -113,9 +215,38 @@ export class EventStreamClient {
 	) {
 		this.retryMs = options.initialRetryMs ?? DEFAULT_RETRY_MS;
 		this.fetchImpl = options.fetch ?? ((input, init) => fetch(input, init));
+		this.lastEventIdValue = normalizeEventStreamCursor(
+			options.initialCursor ??
+				options.eventCursor ??
+				options.lastEventId ??
+				options.initialLastEventId ??
+				options.initialEventCursor ??
+				options.cursor,
+		);
 	}
 
-	open(): void {
+	/** Last SSE event id seen (or seeded initial cursor), or `null`. */
+	getLastEventId(): string | null {
+		return this.lastEventIdValue;
+	}
+
+	/** Sets the resume cursor (e.g. from a board snapshot `eventCursor`). */
+	setLastEventId(cursor: number | string | null | undefined): void {
+		this.lastEventIdValue = normalizeEventStreamCursor(cursor);
+	}
+
+	/** Alias for {@link setLastEventId}. */
+	setCursor(cursor: number | string | null | undefined): void {
+		this.setLastEventId(cursor);
+	}
+
+	/** Alias for {@link setLastEventId}. */
+	setEventCursor(cursor: number | string | null | undefined): void {
+		this.setLastEventId(cursor);
+	}
+
+	open(cursor?: number | string | null): void {
+		if (cursor !== undefined) this.setLastEventId(cursor);
 		this.close();
 		this.closed = false;
 		void this.run();
@@ -129,13 +260,71 @@ export class EventStreamClient {
 		this.abort = null;
 	}
 
+	private handleMessage(message: StreamMessage): void {
+		if (message.id !== null && message.id.length > 0) {
+			this.lastEventIdValue = message.id;
+		}
+		this.handlers.onMessage(message);
+		let parsed: Record<string, unknown> | null = null;
+		const trimmed = message.data.trim();
+		if (trimmed.length > 0) {
+			try {
+				const value = JSON.parse(trimmed) as unknown;
+				if (
+					value !== null &&
+					typeof value === "object" &&
+					!Array.isArray(value)
+				) {
+					parsed = value as Record<string, unknown>;
+				}
+			} catch {
+				parsed = null;
+			}
+		}
+		if (
+			parsed !== null &&
+			message.event === "resync" &&
+			(message.id === null || message.id.length === 0)
+		) {
+			// Synthetic resync may omit the SSE id line; advance to its headId
+			// when present, otherwise drop the stale cursor so reconnects resume
+			// from the live head instead of replaying an expired cursor forever.
+			const resyncHead = parsed.id ?? parsed.headId;
+			const normalizedHead = normalizeEventStreamCursor(resyncHead);
+			this.lastEventIdValue = normalizedHead;
+		}
+		try {
+			if (parsed !== null && message.event === "resync") {
+				this.handlers.onResync?.(
+					{ ...parsed, ...normalizeQ13EventFields(parsed) },
+					message,
+				);
+			}
+			if (parsed !== null && WORKSPACE_EVENT_NAMES.has(message.event)) {
+				this.handlers.onEvent?.(
+					{ ...parsed, ...normalizeQ13EventFields(parsed) },
+					message,
+				);
+			}
+		} catch {
+			// An optional handler must not tear down the stream.
+		}
+	}
+
 	private async run(): Promise<void> {
 		const abort = new AbortController();
 		this.abort = abort;
 		let status: number | null = null;
 		try {
+			const headers: Record<string, string> = {
+				Accept: "text/event-stream",
+				...this.options.headers?.(),
+			};
+			if (this.lastEventIdValue !== null) {
+				setHeaderIgnoreCase(headers, "Last-Event-ID", this.lastEventIdValue);
+			}
 			const response = await this.fetchImpl(this.url, {
-				headers: { Accept: "text/event-stream", ...this.options.headers?.() },
+				headers,
 				cache: "no-store",
 				signal: abort.signal,
 			});
@@ -154,7 +343,7 @@ export class EventStreamClient {
 			this.failures = 0;
 			this.handlers.onOpen?.();
 			const parser = new SseParser(
-				(message) => this.handlers.onMessage(message),
+				(message) => this.handleMessage(message),
 				(ms) => {
 					this.retryMs = ms;
 				},
