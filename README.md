@@ -70,10 +70,10 @@ pnpm run demo:all   # 6개 역할 데모 일괄 검증
 - `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js`·`dist/feedback/index.js` 도달 번들 그래프 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개와 `@oa-sdk/openapi-projection-contract` 번들 포함, `dist/index.js` 투영 계약 번들, 전체 exports/bin/`.d.ts` 계약) 통과
 - `pnpm run check:mcp-spec` (`@modelcontextprotocol/server` 공식 스키마 기반 LTS `2025-11-25` & Modern `2026-07-28`, `memory-stats`, `/sub/:tableId/mcp` 적합성 검증) 통과
 - `pnpm run test:golden` (핵심 10대 기능군 골든 데이터셋 3-런타임 교차 검증) 통과 ([GOLDEN_DATASET.md](docs/development/GOLDEN_DATASET.md))
-- `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 174개 테스트 파일 감사) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과
+- `pnpm run test:lanes:audit` (Vitest 5 기반 4개 레인 전체 186개 테스트 파일 감사: `parallel-safe` 134 / `serial-only` 37 / `e2e` 5 / `stress` 10) 및 주요 UI·워크플로우·키 발급·보안·MCP 스위트 통과
 - 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 8대 뷰 · Self-Documentation 허브(`설명서`) · 선언적 외래 키 무결성 `ColumnConfig.reference` · Schema Builder · 자동 완성 GraphQL Query Composer · Graphology Interactive/JSON · `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지 · CORS · `memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - `pnpm run projection:check` (`oa-sdk` OpenAPI 3.2 스키마 투영 계약) 통과
-- `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
+- `pnpm run benchmark:hotpaths:enforce`, `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
 - 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 6종 실전 데모 제공
 
 운영 배포·권한·백업·마이그레이션 기준은 [운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)를, 초기 평가 이력(역사적 스냅샷)은 [초기 시스템 평가(2026-03-30)](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를 참고하세요.

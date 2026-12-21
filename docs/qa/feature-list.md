@@ -90,8 +90,8 @@ tests:
 
 | ID | 기능명 | 상태 | 우선순위 | 현재 위치 / 제안 위치 | 상세 명세 |
 | --- | --- | --- | --- | --- | --- |
-| `QA-01` | 4-레인 테스트 분류 감사 및 실행기 | `IMPLEMENTED` | P0 | `scripts/test-lanes.ts` | `parallel-safe`, `serial-only`, `e2e`, `stress` 4개 레인의 중복/누락 자동 감사(`pnpm run test:lanes:audit`). 현재 총 180개 파일(128 / 37 / 5 / 10). |
-| `QA-02` | 에이전트 허브 M1~M5 기능·통합 단위 테스트 | `IMPLEMENTED` | P0 | `tests/unit/agent-hub-m1..m5.test.ts` | 실제 SQLite(`createTestContainer()`)·임시 디렉터리·로컬 HTTP 서버·실제 훅/pre-commit 서브프로세스 기반 총 98개 케이스(M1 24, M2 18, M3 19, M4 14, M5 23). |
+| `QA-01` | 4-레인 테스트 분류 감사 및 실행기 | `IMPLEMENTED` | P0 | `scripts/test-lanes.ts` | `parallel-safe`, `serial-only`, `e2e`, `stress` 4개 레인의 중복/누락 자동 감사(`pnpm run test:lanes:audit`). 현재 총 186개 파일(134 / 37 / 5 / 10). |
+| `QA-02` | 에이전트 허브 M1~M5 기능·통합 단위 테스트 | `IMPLEMENTED` | P0 | `tests/unit/agent-hub-m1..m5.test.ts` | 실제 SQLite(`createTestContainer()`)·임시 디렉터리·로컬 HTTP 서버·실제 훅/pre-commit 서브프로세스 기반 총 122개 케이스(M1 30, M2 20, M3 30, M4 17, M5 25). |
 | `QA-03` | 정적·번들·문서·MCP 규약 통합 게이트 | `IMPLEMENTED` | P0 | `package.json`, `scripts/check-docs.ts`, `scripts/check-release-artifacts.ts` | `check:static`, `release:check`(포터블 번들 `node:*` import 0개), `check:mcp-spec`(ToolAnnotations/outputSchema/structuredContent). |
 | `QA-04` | 10만 경로 초기 스캔 벤치마크 | `IMPLEMENTED` | P0 | `scripts/benchmark-hub-scan.ts` | 기본 200 dirs × 500 files(총 100,000 파일) 실제 생성 후 스캔을 측정한다. `--db-mode memory|file-wal`(실제 임시 SQLite 파일 + WAL, `finally` 정리), `--dirs`/`--files-per-dir`, `--baseline`/`--enforce`/`--write-baseline`을 지원하고 `dbMode`·`comparison`을 포함한 단일 JSON 라인을 출력한다. |
 | `QA-05` | 1만 경로 `HubTreeState` 상태 성능 테스트 | `IMPLEMENTED` | P1 | `scripts/benchmark-hub-board.ts`, `tests/unit/agent-hub-m4.test.ts` | `createTestContainer()`의 실제 SQLite에 10,000개 파일(100 dirs × 100 files)을 `PathIndexService`로 등록하고 활성 claims/plans/locks를 구성한다. 실제 `handleHubRoute` `GET /api/hub/board` 응답 시간·페이로드 크기, JSON 파싱, `HubTreeState.loadSnapshot`, `expandAll`+`visibleRows`, `collapseAll`, `search`, 200회 혼합 라이브 이벤트 갱신을 측정하며 `--baseline`/`--enforce`/`--write-baseline`을 지원한다. 인메모리 상한 단언은 `agent-hub-m4.test.ts`가 유지한다. |

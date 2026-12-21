@@ -2,7 +2,7 @@
 docType: navigation
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-09"
+lastVerified: "2026-12-21"
 ---
 
 # Bun Graph DB 문서
@@ -14,8 +14,8 @@ lastVerified: "2026-12-09"
 | 계층 / 영역 | 정본 (SSOT) 문서 | 역할 및 독자 | 검증 기준 |
 | --- | --- | --- | --- |
 | **사용자 온보딩 · 용어** | [README.md](../README.md) · [GETTING_STARTED.md](../GETTING_STARTED.md) · [GLOSSARY.md](../GLOSSARY.md) | 5분 Web Studio 실습, CLI/서버 기동, 용어 사전 | 수동 점검 · 링크 검사 |
-| **4-Layer 실행형 명세 (`managed/`)** | [managed/README.md](../managed/README.md) (`specs/01~05`) · [DOCUMENTATION-GUIDE.md](../managed/DOCUMENTATION-GUIDE.md) | 코드 AST 심볼과 1:1 결속(`SpecGraph`)된 기획/명세/구현 SSOT | `ttsc-doc sync --check` · `route graph-lint` |
-| **정본 가이드 · 계약 (`docs/`, 19종)** | [PLATFORM_UI_AND_WORKSPACE.md](./guides/PLATFORM_UI_AND_WORKSPACE.md) · [EASY_USE_CASES_DOCS_AND_NOTES.md](./guides/EASY_USE_CASES_DOCS_AND_NOTES.md) · [SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md](./guides/SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md) · [SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md](./guides/SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md) · [KEY_DESIGN_AND_ISSUANCE_GUIDE.md](./guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md) · [visualization-contract.md](./architecture/visualization-contract.md) · [OPERATIONS_GUIDE.md](./guides/OPERATIONS_GUIDE.md) · [USE_CASES_AND_CAPABILITIES.md](./guides/USE_CASES_AND_CAPABILITIES.md) · [MCP 참조](./mcp/README.md) | UI/시각화 계약, 쉬운 사내 문서·노트 입문 사례, 가독성 스프레드시트·양방향 문서 게이트웨이, 시퀀스 원장·워크플로우·`.tsp` 양방향 코덱, 키 설계·단조 발급 시스템, 운영·보안·백업, 활용 매트릭스, MCP 규약 | `pnpm run check:docs` · `check-docs.test.ts` |
+| **4-Layer 실행형 명세 (`managed/`)** | [managed/README.md](../managed/README.md) (`specs/01~08`) · [DOCUMENTATION-GUIDE.md](../managed/DOCUMENTATION-GUIDE.md) | 코드 AST 심볼과 1:1 결속(`SpecGraph`)된 기획/명세/구현 SSOT | `ttsc-doc sync --check` · `route graph-lint` |
+| **정본 가이드 · 계약 (`docs/`, 24종)** | [PLATFORM_UI_AND_WORKSPACE.md](./guides/PLATFORM_UI_AND_WORKSPACE.md) · [EASY_USE_CASES_DOCS_AND_NOTES.md](./guides/EASY_USE_CASES_DOCS_AND_NOTES.md) · [SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md](./guides/SPREADSHEET_GATEWAY_AND_READABLE_SHEETS.md) · [SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md](./guides/SEQUENCE_LEDGER_AND_WORKFLOW_FRAMEWORK.md) · [KEY_DESIGN_AND_ISSUANCE_GUIDE.md](./guides/KEY_DESIGN_AND_ISSUANCE_GUIDE.md) · [visualization-contract.md](./architecture/visualization-contract.md) · [occupancy-protocol.md](./architecture/occupancy-protocol.md) · [OPERATIONS_GUIDE.md](./guides/OPERATIONS_GUIDE.md) · [USE_CASES_AND_CAPABILITIES.md](./guides/USE_CASES_AND_CAPABILITIES.md) · [성능 모니터링·QA](./qa/README.md) · [MCP 참조](./mcp/README.md) | UI/시각화 계약, 사내 문서·노트 입문 사례, 가독성 스프레드시트·양방향 문서 게이트웨이, 시퀀스 원장·워크플로우·`.tsp` 양방향 코덱, 키 설계·단조 발급 시스템, 점유 프로토콜 v1, 운영·보안·백업, 활용 매트릭스, 성능 모니터링/QA, MCP 규약 | `pnpm run check:docs` · `check-docs.test.ts` |
 | **실행 데모 (`examples/`)** | [examples/README.md](../examples/README.md) (Role 1~6) | MCP · Spec Lineage · WASM Studio · Cloudflare DO · GraphiForge · 사내 문서/노트 데모 | `pnpm run demo:all` · `check:docs` |
 | **아카이브 (`docs/archive/`)** | [docs/archive/README.md](./archive/README.md) (21종) | 완료된 과거 마일스톤, 구형 로드맵, 초기 스냅샷 평가 분리 보관 | 링크 무결성 유지 |
 
@@ -29,7 +29,7 @@ lastVerified: "2026-12-09"
 ## ttsc-doc 4계층 SSOT 명세 그래프 (`managed/`)
 
 - [4-Layer SSOT 인덱스 (`managed/README.md`)](../managed/README.md) · [작성 가이드북 (`DOCUMENTATION-GUIDE.md`)](../managed/DOCUMENTATION-GUIDE.md)
-- [기획 의도 (`design`)](../managed/design/01-product-intent.md) · [핵심 아키텍처 명세](../managed/specs/01-architecture-spec.md) · [자기 설명 허브 명세](../managed/specs/02-studio-self-doc-spec.md) · [FK · 간편 입력 · 그래프 명세](../managed/specs/03-schema-fk-graphology-spec.md) · [MCP · HTTP API 명세](../managed/specs/04-mcp-and-api-spec.md) · [이식성 · 백업 명세](../managed/specs/05-persistence-and-ops-spec.md)
+- [기획 의도 (`design`)](../managed/design/01-product-intent.md) · [핵심 아키텍처 명세](../managed/specs/01-architecture-spec.md) · [자기 설명 허브 명세](../managed/specs/02-studio-self-doc-spec.md) · [FK · 간편 입력 · 그래프 명세](../managed/specs/03-schema-fk-graphology-spec.md) · [MCP · HTTP API 명세](../managed/specs/04-mcp-and-api-spec.md) · [이식성 · 백업 명세](../managed/specs/05-persistence-and-ops-spec.md) · [워크스페이스 CRDT v2 명세](../managed/specs/06-workspace-crdt-spec.md) · [워크스페이스 MCP 명세](../managed/specs/07-workspace-mcp-tools-spec.md) · [워크스페이스 시각화·QA 명세](../managed/specs/08-workspace-visualizer-qa-spec.md)
 
 ## 운영과 개발
 

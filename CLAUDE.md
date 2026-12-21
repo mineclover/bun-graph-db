@@ -65,10 +65,10 @@ pnpm run dev
 pnpm run dev                   # 개발 서버 실행 (포트 4141)
 pnpm run check:static          # check:embedded + check:docs + ci:versions + check:biome + typecheck + check:codegen + build
 pnpm run test:golden           # 핵심 기능 골든 데이터셋 3-런타임 검증
-pnpm run test                  # Vitest 5 전체 4개 레인 테스트 (174개 테스트 파일)
+pnpm run test                  # Vitest 5 전체 4개 레인 테스트 (186개 테스트 파일)
 pnpm run test:lanes:audit      # 테스트 레인 분류 정합성 감사
 pnpm run projection:check      # oa-sdk OpenAPI 3.2 투영 계약 검증
-pnpm run benchmark:hotpaths:ci # 핫패스 성능 회귀 게이트
+pnpm run benchmark:hotpaths:enforce # 핫패스 성능 기준선(--enforce) 회귀 게이트
 pnpm run codegen               # GraphQL 타입 및 schema.json 재생성
 ttsc-doc sync --check --cwd .  # 4-layer managed/ SpecGraph & Backlinks 검증
 ttsc-doc route graph-lint      # AST 심볼 바인딩 & import 순환 검증
