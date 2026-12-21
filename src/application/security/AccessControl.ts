@@ -33,6 +33,13 @@ export interface AccessPrincipal {
 	role: AccessRole;
 	tableIds: readonly string[];
 	expiresAt?: string | number;
+	/** Explicit allowlist of agent ids this principal may act as. */
+	agentIds?: readonly string[];
+	/**
+	 * Allows session-scoped agent ids of the form
+	 * `<subjectId>:<nonEmptySessionSuffix>` for this principal.
+	 */
+	allowSessionAgents?: boolean;
 }
 
 export interface AccessRequirement {
@@ -63,16 +70,130 @@ export interface DeniedAccessDecision {
 		| "not_found"
 		| "rate_limited"
 		| "request_too_large"
-		| "query_too_complex";
+		| "query_too_complex"
+		| "AGENT_ID_FORBIDDEN";
+	error?: string;
+	details?: AgentIdForbiddenDetails;
 }
 
 export type AccessDecision = AllowedAccessDecision | DeniedAccessDecision;
 
-interface AccessTokenDefinition {
+export interface AgentIdForbiddenDetails {
+	agentId: string | null;
+	subjectId: string;
+}
+
+export type AgentIdAuthorizationContext =
+	| {
+			endpoint: string;
+			action?: AccessAction;
+	  }
+	| string;
+
+export type AgentIdAuthorizationResult =
+	| { allowed: true; agentId: string; subjectId?: string }
+	| {
+			allowed: false;
+			status: 403;
+			code: "AGENT_ID_FORBIDDEN";
+			error: string;
+			details: AgentIdForbiddenDetails;
+	  };
+
+export interface RequestAccessState {
+	control: AccessControl;
+	principal?: AccessPrincipal;
+	authenticationEnabled: boolean;
+}
+
+const requestAccessStates = new WeakMap<Request, RequestAccessState>();
+
+export function getRequestAccessState(
+	request: Request,
+): RequestAccessState | undefined {
+	return requestAccessStates.get(request);
+}
+
+function trimAgentId(value: unknown): string | undefined {
+	if (typeof value !== "string") return undefined;
+	const trimmed = value.trim();
+	return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function normalizeAgentIdAllowlist(
+	values: readonly string[] | undefined,
+): string[] {
+	if (!values) return [];
+	return values
+		.map((value) => (typeof value === "string" ? value.trim() : ""))
+		.filter((value) => value.length > 0);
+}
+
+function computeDefaultAgentId(principal: AccessPrincipal): string {
+	const agentIds = normalizeAgentIdAllowlist(principal.agentIds);
+	if (agentIds.length === 1) {
+		const only = agentIds[0] as string;
+		if (!only.includes("*")) return only;
+	}
+	return principal.id;
+}
+
+function isAgentIdPermitted(
+	principal: AccessPrincipal,
+	agentId: string,
+): boolean {
+	const candidate = trimAgentId(agentId);
+	if (!candidate) return false;
+	if (candidate === principal.id) return true;
+	const subjectHasSeparator = principal.id.includes(":");
+	const namespacePrefix = `${principal.id}:`;
+	for (const entry of normalizeAgentIdAllowlist(principal.agentIds)) {
+		if (!entry.includes("*")) {
+			if (entry === candidate) return true;
+			continue;
+		}
+		// Session patterns are namespace-scoped to the authenticated subject.
+		if (!entry.endsWith("*")) continue;
+		const prefix = entry.slice(0, -1);
+		if (prefix.includes("*")) continue;
+		if (subjectHasSeparator) continue;
+		if (!prefix.startsWith(namespacePrefix)) continue;
+		if (
+			candidate.startsWith(prefix) &&
+			candidate.length > namespacePrefix.length
+		) {
+			return true;
+		}
+	}
+	if (principal.allowSessionAgents === true && !subjectHasSeparator) {
+		if (
+			candidate.startsWith(namespacePrefix) &&
+			candidate.length > namespacePrefix.length
+		) {
+			return true;
+		}
+	}
+	return false;
+}
+
+export function resolveDefaultAgentId(principal: AccessPrincipal): string {
+	return computeDefaultAgentId(principal);
+}
+
+export function isAgentIdAllowed(
+	principal: AccessPrincipal,
+	agentId: string,
+): boolean {
+	return isAgentIdPermitted(principal, agentId);
+}
+
+export interface AccessTokenDefinition {
 	id?: string;
 	role?: AccessRole;
 	tableIds?: string[];
 	expiresAt?: string | number;
+	agentIds?: string[];
+	allowSessionAgents?: boolean;
 }
 
 export interface ExternalResourceAccessResolver {
@@ -190,6 +311,19 @@ function parseAccessTokens(
 			) {
 				throw new Error("Access token tableIds must be an array of strings.");
 			}
+			if (
+				typed.agentIds !== undefined &&
+				(!Array.isArray(typed.agentIds) ||
+					typed.agentIds.some((value) => typeof value !== "string"))
+			) {
+				throw new Error("Access token agentIds must be an array of strings.");
+			}
+			if (
+				typed.allowSessionAgents !== undefined &&
+				typeof typed.allowSessionAgents !== "boolean"
+			) {
+				throw new Error("Access token allowSessionAgents must be a boolean.");
+			}
 
 			if (typed.expiresAt !== undefined) {
 				const expMs =
@@ -203,6 +337,12 @@ function parseAccessTokens(
 				}
 			}
 
+			const agentIds =
+				typed.agentIds !== undefined
+					? typed.agentIds
+							.map((value) => value.trim())
+							.filter(Boolean)
+					: undefined;
 			tokens.set(token, {
 				id: typed.id?.trim() || `token-${tokens.size + 1}`,
 				role,
@@ -211,6 +351,10 @@ function parseAccessTokens(
 					.filter(Boolean) ?? ["*"],
 				...(typed.expiresAt !== undefined
 					? { expiresAt: typed.expiresAt }
+					: {}),
+				...(agentIds !== undefined ? { agentIds } : {}),
+				...(typed.allowSessionAgents !== undefined
+					? { allowSessionAgents: typed.allowSessionAgents }
 					: {}),
 			});
 		}
@@ -284,6 +428,7 @@ export class AccessControl {
 		AccessPrincipal | null
 	>();
 	private readonly auditLog: SecurityAuditLog;
+	private warnedInsecureDevMode = false;
 
 	constructor(private readonly options: AccessControlOptions) {
 		this.compiledTokens = Array.from(options.tokens.entries()).map(
@@ -349,6 +494,11 @@ export class AccessControl {
 			preResolvedPrincipal !== undefined
 				? preResolvedPrincipal
 				: this.principalFor(request);
+		requestAccessStates.set(request, {
+			control: this,
+			principal,
+			authenticationEnabled: this.options.enabled,
+		});
 		if (this.options.enabled && !principal) {
 			const credential = credentialFrom(request);
 			return this.denied(
@@ -378,8 +528,18 @@ export class AccessControl {
 		}
 
 		if (!this.options.enabled) {
+			this.warnInsecureDevMode();
 			this.audit("allowed", requirement, undefined);
 			return { allowed: true };
+		}
+
+		const headerAgentId = trimAgentId(request.headers.get("X-Agent-Id"));
+		if (headerAgentId !== undefined) {
+			const agentDecision = this.authorizeAgentId(principal, headerAgentId, {
+				endpoint: requirement.endpoint,
+				action: requirement.action,
+			});
+			if (!agentDecision.allowed) return agentDecision;
 		}
 
 		if (
@@ -415,9 +575,18 @@ export class AccessControl {
 	responseFor(decision: DeniedAccessDecision): Response {
 		const status = decision.status;
 		const body =
-			decision.code === "not_found"
-				? { error: "Not Found" }
-				: { error: decision.code };
+			decision.code === "AGENT_ID_FORBIDDEN"
+				? {
+						success: false,
+						error:
+							decision.error ??
+							"Agent id is not allowed for the authenticated principal.",
+						code: decision.code,
+						details: decision.details,
+					}
+				: decision.code === "not_found"
+					? { error: "Not Found" }
+					: { error: decision.code };
 		return new Response(JSON.stringify(body), {
 			status,
 			headers: {
@@ -440,6 +609,52 @@ export class AccessControl {
 		return this.options.enabled;
 	}
 
+	resolveDefaultAgentId(principal: AccessPrincipal): string {
+		return computeDefaultAgentId(principal);
+	}
+
+	isAgentIdAllowed(principal: AccessPrincipal, agentId: string): boolean {
+		return isAgentIdPermitted(principal, agentId);
+	}
+
+	/**
+	 * Binds a requested writer/holder `agentId` to the authenticated principal.
+	 * Missing ids default to the principal's single unambiguous agent id (or its
+	 * subject id); disallowed ids fail closed with `403 AGENT_ID_FORBIDDEN` and
+	 * are recorded in the security audit log without exposing allowlists or
+	 * credentials. With authentication disabled, arbitrary ids pass through for
+	 * local development mode.
+	 */
+	authorizeAgentId(
+		principal: AccessPrincipal | undefined,
+		requestedAgentId: string | null | undefined,
+		context: AgentIdAuthorizationContext,
+	): AgentIdAuthorizationResult {
+		const requested = trimAgentId(requestedAgentId);
+		const normalizedContext =
+			typeof context === "string" ? { endpoint: context } : context;
+		if (!this.options.enabled) {
+			this.warnInsecureDevMode();
+			return {
+				allowed: true,
+				agentId: requested ?? principal?.id ?? "local",
+				...(principal ? { subjectId: principal.id } : {}),
+			};
+		}
+		if (!principal) {
+			return this.denyAgentId(undefined, requested, normalizedContext);
+		}
+		const agentId = requested ?? computeDefaultAgentId(principal);
+		if (isAgentIdPermitted(principal, agentId)) {
+			return { allowed: true, agentId, subjectId: principal.id };
+		}
+		return this.denyAgentId(
+			principal,
+			requested ?? agentId,
+			normalizedContext,
+		);
+	}
+
 	isOriginAllowed(origin: string | null): boolean {
 		if (!origin || this.options.allowedOrigins.length === 0 || this.options.allowedOrigins.includes("*")) return Boolean(origin);
 		return this.options.allowedOrigins.includes(origin);
@@ -457,7 +672,26 @@ export class AccessControl {
 		if (!(principal.role in roleRank)) {
 			throw new Error(`Unsupported access role: ${String(principal.role)}`);
 		}
+		if (
+			principal.agentIds !== undefined &&
+			(!Array.isArray(principal.agentIds) ||
+				principal.agentIds.some((value) => typeof value !== "string"))
+		) {
+			throw new Error("Access token agentIds must be an array of strings.");
+		}
+		if (
+			principal.allowSessionAgents !== undefined &&
+			typeof principal.allowSessionAgents !== "boolean"
+		) {
+			throw new Error("Access token allowSessionAgents must be a boolean.");
+		}
 		const expiresAtMs = parseExpirationMs(principal.expiresAt);
+		const agentIds =
+			principal.agentIds !== undefined
+				? principal.agentIds
+						.map((value) => value.trim())
+						.filter(Boolean)
+				: undefined;
 		const entry: CompiledTokenEntry = {
 			bytes: accessTextEncoder.encode(trimmedToken),
 			principal: {
@@ -466,6 +700,10 @@ export class AccessControl {
 				tableIds: [...principal.tableIds],
 				...(principal.expiresAt !== undefined
 					? { expiresAt: principal.expiresAt }
+					: {}),
+				...(agentIds !== undefined ? { agentIds } : {}),
+				...(principal.allowSessionAgents !== undefined
+					? { allowSessionAgents: principal.allowSessionAgents }
 					: {}),
 			},
 			expiresAtMs,
@@ -509,6 +747,12 @@ export class AccessControl {
 			tableIds: [...entry.principal.tableIds],
 			...(entry.principal.expiresAt !== undefined
 				? { expiresAt: entry.principal.expiresAt }
+				: {}),
+			...(entry.principal.agentIds !== undefined
+				? { agentIds: [...entry.principal.agentIds] }
+				: {}),
+			...(entry.principal.allowSessionAgents !== undefined
+				? { allowSessionAgents: entry.principal.allowSessionAgents }
 				: {}),
 		}));
 	}
@@ -592,6 +836,54 @@ export class AccessControl {
 			: action === "write"
 				? roleRank.writer
 				: roleRank.reader;
+	}
+
+	private warnInsecureDevMode(): void {
+		if (this.warnedInsecureDevMode) return;
+		this.warnedInsecureDevMode = true;
+		this.options.logger?.warn(
+			"Authentication is disabled; occupancy agentId binding is relaxed to a local development principal.",
+		);
+	}
+
+	private denyAgentId(
+		principal: AccessPrincipal | undefined,
+		requestedAgentId: string | null | undefined,
+		context: { endpoint: string; action?: AccessAction },
+	): AgentIdAuthorizationResult {
+		const agentId = requestedAgentId ?? null;
+		const subjectId = principal?.id ?? "";
+		const error = `Agent id '${agentId ?? ""}' is not allowed for authenticated principal '${subjectId}'.`;
+		this.auditLog.record({
+			timestamp: new Date().toISOString(),
+			outcome: "denied",
+			code: "AGENT_ID_FORBIDDEN",
+			action: context.action ?? "write",
+			endpoint: context.endpoint,
+			...(principal
+				? {
+						principalId: principal.id,
+						principalRole: principal.role,
+						subjectId: principal.id,
+					}
+				: {}),
+			agentId,
+			reason: "impersonation_denied",
+			agentIdDecision: "agent_id_forbidden",
+		});
+		this.options.logger?.warn("Agent id binding rejected", {
+			subjectId,
+			agentId,
+			endpoint: context.endpoint,
+			action: context.action ?? "write",
+		});
+		return {
+			allowed: false,
+			status: 403,
+			code: "AGENT_ID_FORBIDDEN",
+			error,
+			details: { agentId, subjectId },
+		};
 	}
 
 	private denied(

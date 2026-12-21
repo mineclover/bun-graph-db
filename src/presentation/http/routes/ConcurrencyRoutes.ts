@@ -18,6 +18,7 @@ import {
 	readDryRun,
 	readLeaseTokens,
 	readOccupancyMode,
+	resolveRouteAgentId,
 } from "@/presentation/http/routes/OccupancyHttp.js";
 
 const REVISION_PREFIX = "/api/concurrency/revisions/";
@@ -155,6 +156,21 @@ function readRequiredString(
 	return trimmed.length > 0 ? trimmed : null;
 }
 
+function readAgentIdField(
+	body: Record<string, unknown>,
+	field: string,
+): { ok: true; value: string | undefined } | { ok: false } {
+	const raw = body[field];
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: undefined };
+	}
+	if (typeof raw !== "string") {
+		return { ok: false };
+	}
+	const trimmed = raw.trim();
+	return { ok: true, value: trimmed.length > 0 ? trimmed : undefined };
+}
+
 function parseOptionalNumber(
 	body: Record<string, unknown>,
 	field: string,
@@ -238,7 +254,18 @@ export async function handleConcurrencyRoute(
 			}
 			const nodeId = readRequiredString(body, "nodeId");
 			const tableId = readRequiredString(body, "tableId");
-			const ownerId = readRequiredString(body, "ownerId");
+			const ownerIdField = readAgentIdField(body, "ownerId");
+			if (!ownerIdField.ok) {
+				return validationError(
+					"nodeId, tableId and ownerId are required.",
+				);
+			}
+			const binding = resolveRouteAgentId(request, ownerIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const ownerId = binding.agentId;
 			if (!nodeId || !tableId || !ownerId) {
 				return validationError(
 					"nodeId, tableId and ownerId are required.",
@@ -273,6 +300,7 @@ export async function handleConcurrencyRoute(
 				occupancy: occupancyField.value,
 				dryRun: dryRunField.value,
 				leaseTokens: leaseTokens.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({
 				success: true,
@@ -292,7 +320,7 @@ export async function handleConcurrencyRoute(
 			if (!nodeId || !tableId) {
 				return validationError("nodeId and tableId are required.");
 			}
-			const actorIdField = parseOptionalString(body, "actorId");
+			const actorIdField = readAgentIdField(body, "actorId");
 			if (!actorIdField.ok) {
 				return validationError("actorId must be a string.");
 			}
@@ -310,13 +338,20 @@ export async function handleConcurrencyRoute(
 			}
 			const headerActor =
 				request.headers.get(AGENT_ID_HEADER)?.trim() || undefined;
+			const binding = resolveRouteAgentId(
+				request,
+				actorIdField.value ?? headerActor,
+				{ endpoint: pathname, action: "read" },
+			);
+			if (!binding.ok) return binding.response;
 			const report = service.checkOccupancy({
 				nodeId,
 				tableId,
-				actorId: actorIdField.value ?? headerActor ?? undefined,
+				actorId: binding.agentId,
 				properties: propertiesField.value,
 				occupancy: occupancyField.value,
 				leaseTokens: leaseTokens.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: report });
 		}
@@ -329,7 +364,16 @@ export async function handleConcurrencyRoute(
 				);
 			}
 			const nodeId = readRequiredString(body, "nodeId");
-			const ownerId = readRequiredString(body, "ownerId");
+			const ownerIdField = readAgentIdField(body, "ownerId");
+			if (!ownerIdField.ok) {
+				return validationError("nodeId and ownerId are required.");
+			}
+			const binding = resolveRouteAgentId(request, ownerIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const ownerId = binding.agentId;
 			if (!nodeId || !ownerId) {
 				return validationError("nodeId and ownerId are required.");
 			}
@@ -356,6 +400,7 @@ export async function handleConcurrencyRoute(
 				claimId: claimIdField.value,
 				leaseTokens: leaseTokens.value,
 				epoch: epochField.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({
 				success: true,
@@ -371,7 +416,16 @@ export async function handleConcurrencyRoute(
 				);
 			}
 			const nodeId = readRequiredString(body, "nodeId");
-			const ownerId = readRequiredString(body, "ownerId");
+			const ownerIdField = readAgentIdField(body, "ownerId");
+			if (!ownerIdField.ok) {
+				return validationError("nodeId and ownerId are required.");
+			}
+			const binding = resolveRouteAgentId(request, ownerIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const ownerId = binding.agentId;
 			if (!nodeId || !ownerId) {
 				return validationError("nodeId and ownerId are required.");
 			}
@@ -383,6 +437,7 @@ export async function handleConcurrencyRoute(
 				nodeId,
 				ownerId,
 				leaseTokens: leaseTokens.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -458,7 +513,7 @@ export async function handleConcurrencyRoute(
 			if (!expectedVersionField.ok) {
 				return validationError("expectedVersion must be a number.");
 			}
-			const actorIdField = parseOptionalString(body, "actorId");
+			const actorIdField = readAgentIdField(body, "actorId");
 			if (!actorIdField.ok) {
 				return validationError("actorId must be a string.");
 			}
@@ -503,6 +558,25 @@ export async function handleConcurrencyRoute(
 			}
 			const headerActor =
 				request.headers.get(AGENT_ID_HEADER)?.trim() || undefined;
+			const binding = resolveRouteAgentId(
+				request,
+				actorIdField.value ?? headerActor,
+				{ endpoint: pathname, action: "write" },
+			);
+			if (!binding.ok) return binding.response;
+			let requireLockByOwner = requireLockField.value;
+			if (
+				requireLockByOwner !== undefined &&
+				requireLockByOwner.trim().length > 0
+			) {
+				const lockBinding = resolveRouteAgentId(
+					request,
+					requireLockByOwner,
+					{ endpoint: pathname, action: "write" },
+				);
+				if (!lockBinding.ok) return lockBinding.response;
+				requireLockByOwner = lockBinding.agentId ?? requireLockByOwner.trim();
+			}
 			const result = service.commitWithVersionCheck({
 				nodeId,
 				tableId,
@@ -510,10 +584,11 @@ export async function handleConcurrencyRoute(
 				occupancy: occupancyField.value,
 				dryRun: dryRunField.value,
 				expectedVersion: expectedVersionField.value,
-				actorId: actorIdField.value ?? headerActor,
+				actorId: binding.agentId,
+				subjectId: binding.subjectId,
 				op: opField.value,
 				summary,
-				requireLockByOwner: requireLockField.value,
+				requireLockByOwner,
 				leaseTokens: leaseTokens.value,
 			});
 			return jsonResponse({ success: true, data: result });
