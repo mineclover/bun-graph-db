@@ -97,10 +97,10 @@ describe("hub QA report", () => {
 		expect(defectCounts.unresolvedBySeverity).toEqual({ S0: 0, S1: 0, S2: 0, S3: 0 });
 		expect(countQaFeatures(parsed.qaFeatures)).toEqual({
 			total: 14,
-			implemented: 13,
-			partial: 1,
+			implemented: 14,
+			partial: 0,
 			planned: 0,
-			byStatus: { IMPLEMENTED: 13, PARTIAL: 1, PLANNED: 0 },
+			byStatus: { IMPLEMENTED: 14, PARTIAL: 0, PLANNED: 0 },
 		});
 	});
 
