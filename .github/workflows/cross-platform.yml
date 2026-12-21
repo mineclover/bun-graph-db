@@ -1,0 +1,64 @@
+name: Cross-Platform Compatibility
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: "23 18 * * 1"
+
+concurrency:
+  group: cross-platform-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: "26"
+  PNPM_VERSION: "12.21.0"
+  NODE_ENV: test
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cross-platform:
+    name: Cross-platform (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout bun-graph-db
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: ${{ env.PNPM_VERSION }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check documentation
+        run: pnpm run check:docs
+
+      - name: Typecheck
+        run: pnpm run typecheck
+
+      - name: Syntax-check hook scripts
+        run: node --check bin/agent-hub-hook && node --check scripts/hub-pre-commit
+
+      - name: Run cross-platform and hub tests
+        run: pnpm exec vitest run tests/unit/cross-platform-paths.test.ts tests/unit/agent-hub-m1.test.ts tests/unit/agent-hub-m2.test.ts tests/unit/agent-hub-m3.test.ts tests/unit/agent-hub-m4.test.ts tests/unit/agent-hub-m5.test.ts tests/unit/agent-hub-telemetry.test.ts tests/unit/agent-hub-hook-faults.test.ts tests/unit/agent-hub-security.test.ts tests/unit/pm-observability.test.ts

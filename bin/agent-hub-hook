@@ -1,7 +1,12 @@
 #!/usr/bin/env node
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync, writeSync } from "node:fs";
-import { resolve as resolvePath, sep } from "node:path";
+import {
+	isAbsolute as isAbsolutePath,
+	relative as relativePath,
+	resolve as resolvePath,
+	sep,
+} from "node:path";
 
 const SUPPORTED_TOOL_NAMES = new Set([
 	"Edit",
@@ -421,9 +426,17 @@ function canonicalPath(path) {
 }
 
 function isInsideRoot(root, target) {
-	if (target === root) return true;
-	const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
-	return target.startsWith(prefix);
+	const relative = relativePath(root, target);
+	if (relative === "") return true;
+	if (relative === ".." || relative.startsWith(`..${sep}`)) return false;
+	return !isAbsolutePath(relative);
+}
+
+function relativePathInsideRoot(root, target) {
+	if (!isInsideRoot(root, target)) return "";
+	const relative = relativePath(root, target);
+	if (relative === "") return "";
+	return relative.split(/[\\/]+/).filter(Boolean).join("/");
 }
 
 async function handleSessionStart(payload, config) {
@@ -461,15 +474,10 @@ async function handleSessionStart(payload, config) {
 			.sort((a, b) => b.canonicalRoot.length - a.canonicalRoot.length);
 		const sections = [];
 		for (const space of matching.slice(0, 5)) {
-			const relativePath =
-				cwdCanonical === space.canonicalRoot
-					? ""
-					: cwdCanonical.startsWith(`${space.canonicalRoot}${sep}`)
-						? cwdCanonical
-								.slice(space.canonicalRoot.length + 1)
-								.split(sep)
-								.join("/")
-						: "";
+			const relativePath = relativePathInsideRoot(
+				space.canonicalRoot,
+				cwdCanonical,
+			);
 			const query = new URLSearchParams({
 				space: String(space.identifier),
 				path: relativePath,
