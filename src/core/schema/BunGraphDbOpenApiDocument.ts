@@ -90,7 +90,7 @@ export function buildBunGraphDbOpenApiDocument(): BunGraphDbOpenApiDocument {
 			title: "bun-graph-db API",
 			version: BUN_GRAPH_DB_API_VERSION,
 			description:
-				"Stable REST and MCP JSON-RPC API surface for bun-graph-db. Runtime table schemas are exported separately through table OpenAPI projection profiles.",
+				"Core stable projection, schema-audit, embedding, hybrid-search, and MCP JSON-RPC API surface for bun-graph-db. Domain routes (/api/hub/*, /api/workspace/*, /api/concurrency/*, /api/keys/*, /api/diagrams/*) live in their domain guides. Runtime table schemas are exported separately through table OpenAPI projection profiles.",
 		},
 		paths: {
 			"/api/openapi": {

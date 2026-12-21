@@ -1538,4 +1538,320 @@ describe("hook lease token forwarding", () => {
 		});
 		expect(preCommitBody.absPath).toMatch(/tracked\.ts$/);
 	});
+
+	it("forwards X-Lease-Token on SessionEnd abort requests", async () => {
+		const { url, requests } = await startCaptureServer((_request, url) => {
+			if (url.pathname === "/api/hub/abort") {
+				return jsonResponse({ success: true, data: { aborted: 1 } });
+			}
+			return jsonResponse({ success: true, data: { recorded: 1 } });
+		});
+		const hookPath = join(process.cwd(), "bin/agent-hub-hook");
+		const result = await runProcess(process.execPath, [hookPath], {
+			input: JSON.stringify({
+				hook_event_name: "SessionEnd",
+				session_id: "session-lease",
+			}),
+			env: cleanEnv({
+				AGENT_HUB_URL: url,
+				AGENT_HUB_SUBJECT: "alice",
+				AGENT_HUB_LEASE_TOKEN: "session-claim:2",
+				AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+			}),
+		});
+		expect(result.status).toBe(0);
+		const abortRequest = requests.find(
+			(request) => request.pathname === "/api/hub/abort",
+		);
+		expect(abortRequest?.method).toBe("POST");
+		expect(abortRequest?.headers["x-lease-token"]).toBe("session-claim:2");
+		expect(JSON.parse(abortRequest?.bodyText ?? "{}")).toMatchObject({
+			agentId: "alice:session-lease",
+			all: true,
+			reason: "Session ended",
+		});
+	});
+});
+
+describe("hook and pre-commit contract alignment", () => {
+	async function initGitRepository(prefix: string): Promise<string> {
+		const repo = makeTempDir(prefix);
+		for (const args of [
+			["init", "-q"],
+			["config", "user.email", "adapter@example.test"],
+			["config", "user.name", "Adapter Test"],
+		]) {
+			const result = await runProcess("git", args, {
+				cwd: repo,
+				env: cleanEnv({}),
+			});
+			expect(result.status).toBe(0);
+		}
+		return repo;
+	}
+
+	it("omits agentId in authenticated mode when no session_id or AGENT_HUB_NAME is set", async () => {
+		const root = makeTempDir();
+		const filePath = writeFile(root, "auth-mode.ts", "export const auth = true;\n");
+		const { url, requests } = await startCaptureServer((_request, url) => {
+			if (url.pathname === "/api/hub/check") {
+				return jsonResponse({
+					success: true,
+					data: {
+						decision: "allow",
+						path: filePath,
+						op: "write",
+						report: { mode: "advisory", allowed: true, violations: [] },
+					},
+				});
+			}
+			if (url.pathname === "/api/hub/abort") {
+				return jsonResponse({ success: true, data: { aborted: 0 } });
+			}
+			return jsonResponse({ success: true, data: { recorded: 1 } });
+		});
+		const hookPath = join(process.cwd(), "bin/agent-hub-hook");
+		const authenticatedEnv = cleanEnv({
+			AGENT_HUB_URL: url,
+			AGENT_HUB_TOKEN: "hook-token",
+			AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+		});
+		const pre = await runProcess(process.execPath, [hookPath], {
+			input: JSON.stringify({
+				hook_event_name: "PreToolUse",
+				tool_name: "Edit",
+				tool_input: { file_path: filePath },
+			}),
+			env: authenticatedEnv,
+		});
+		expect(pre.status).toBe(0);
+		const post = await runProcess(process.execPath, [hookPath], {
+			input: JSON.stringify({
+				hook_event_name: "PostToolUse",
+				tool_name: "Edit",
+				tool_input: { file_path: filePath },
+			}),
+			env: authenticatedEnv,
+		});
+		expect(post.status).toBe(0);
+		const sessionEnd = await runProcess(process.execPath, [hookPath], {
+			input: JSON.stringify({ hook_event_name: "SessionEnd" }),
+			env: authenticatedEnv,
+		});
+		expect(sessionEnd.status).toBe(0);
+
+		const checkBody = JSON.parse(
+			requests.find((request) => request.pathname === "/api/hub/check")
+				?.bodyText ?? "{}",
+		) as Record<string, unknown>;
+		expect(checkBody).not.toHaveProperty("agentId");
+		expect(JSON.stringify(checkBody)).not.toContain("unknown-agent");
+		const reportBody = JSON.parse(
+			requests.find((request) => request.pathname === "/api/hub/report-write")
+				?.bodyText ?? "{}",
+		) as Record<string, unknown>;
+		expect(reportBody).not.toHaveProperty("agentId");
+		const abortBody = JSON.parse(
+			requests.find((request) => request.pathname === "/api/hub/abort")
+				?.bodyText ?? "{}",
+		) as Record<string, unknown>;
+		expect(abortBody).not.toHaveProperty("agentId");
+		expect(JSON.stringify(abortBody)).not.toContain("unknown-agent");
+		expect(abortBody).toMatchObject({
+			all: true,
+			reason: "Session ended",
+		});
+
+		const localStart = requests.length;
+		const local = await runProcess(process.execPath, [hookPath], {
+			input: JSON.stringify({
+				hook_event_name: "PreToolUse",
+				tool_name: "Edit",
+				tool_input: { file_path: filePath },
+			}),
+			env: cleanEnv({
+				AGENT_HUB_URL: url,
+				AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+			}),
+		});
+		expect(local.status).toBe(0);
+		const localCheck = requests
+			.slice(localStart)
+			.find((request) => request.pathname === "/api/hub/check");
+		expect(JSON.parse(localCheck?.bodyText ?? "{}")).toMatchObject({
+			agentId: "unknown-agent",
+		});
+	});
+
+	it("applies AGENT_HUB_SUBJECT prefix parity in hub-pre-commit", async () => {
+		const { url, requests } = await startCaptureServer((_request, url) => {
+			if (url.pathname === "/api/hub/check") {
+				return jsonResponse({
+					success: true,
+					data: {
+						decision: "allow",
+						report: { allowed: true, violations: [] },
+					},
+				});
+			}
+			return jsonResponse({ success: true, data: { recorded: 1 } });
+		});
+		const repo = await initGitRepository("occupancy-folder-adapter-subject-");
+		writeFile(repo, "prefixed.ts", "export const prefixed = true;\n");
+		const add = await runProcess("git", ["add", "prefixed.ts"], {
+			cwd: repo,
+			env: cleanEnv({}),
+		});
+		expect(add.status).toBe(0);
+		const preCommitPath = join(process.cwd(), "scripts/hub-pre-commit");
+		const unprefixed = await runProcess(process.execPath, [preCommitPath], {
+			cwd: repo,
+			env: cleanEnv({
+				AGENT_HUB_URL: url,
+				AGENT_HUB_SUBJECT: "alice",
+				AGENT_HUB_ID: "commit-1",
+				AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+			}),
+		});
+		expect(unprefixed.status).toBe(0);
+		const prefixed = await runProcess(process.execPath, [preCommitPath], {
+			cwd: repo,
+			env: cleanEnv({
+				AGENT_HUB_URL: url,
+				AGENT_HUB_SUBJECT: "alice",
+				AGENT_HUB_ID: "alice:commit-2",
+				AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+			}),
+		});
+		expect(prefixed.status).toBe(0);
+		const checkRequests = requests.filter(
+			(request) => request.pathname === "/api/hub/check",
+		);
+		expect(checkRequests).toHaveLength(2);
+		expect(JSON.parse(checkRequests[0]?.bodyText ?? "{}")).toMatchObject({
+			agentId: "alice:commit-1",
+		});
+		expect(JSON.parse(checkRequests[1]?.bodyText ?? "{}")).toMatchObject({
+			agentId: "alice:commit-2",
+		});
+	});
+
+	it("surfaces LEASE_TOKEN_INVALID and leaseTokenError.reason in hook diagnostics", async () => {
+		const root = makeTempDir();
+		const filePath = writeFile(root, "lease-invalid.ts", "export const lease = 1;\n");
+		let decision: "deny" | "warn" = "deny";
+		const { url } = await startCaptureServer((_request, url) => {
+			if (url.pathname === "/api/hub/check") {
+				return jsonResponse({
+					success: true,
+					data: {
+						decision,
+						path: filePath,
+						op: "write",
+						reason: "LEASE_TOKEN_INVALID",
+						report: {
+							mode: decision === "deny" ? "enforce" : "advisory",
+							allowed: false,
+							violations: [],
+							reason: "LEASE_TOKEN_INVALID",
+							leaseTokenError: {
+								reason: "superseded",
+								claimId: "claim-lease-1",
+								epoch: 1,
+								message: "lease token was superseded",
+							},
+						},
+					},
+				});
+			}
+			return jsonResponse({ success: true, data: { recorded: 1 } });
+		});
+		const hookPath = join(process.cwd(), "bin/agent-hub-hook");
+		for (const current of ["deny", "warn"] as const) {
+			decision = current;
+			const result = await runProcess(process.execPath, [hookPath], {
+				input: JSON.stringify({
+					hook_event_name: "PreToolUse",
+					session_id: "session-lease-invalid",
+					tool_name: "Edit",
+					tool_input: { file_path: filePath },
+				}),
+				env: cleanEnv({
+					AGENT_HUB_URL: url,
+					AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+				}),
+			});
+			expect(result.status, current).toBe(0);
+			const output = JSON.parse(result.stdout.trim()) as {
+				hookSpecificOutput?: {
+					permissionDecision?: string;
+					permissionDecisionReason?: string;
+					additionalContext?: string;
+				};
+			};
+			const message =
+				current === "deny"
+					? (output.hookSpecificOutput?.permissionDecisionReason ?? "")
+					: (output.hookSpecificOutput?.additionalContext ?? "");
+			expect(
+				output.hookSpecificOutput?.permissionDecision,
+				current,
+			).toBe(current === "deny" ? "deny" : "allow");
+			expect(message, current).toContain("LEASE_TOKEN_INVALID");
+			expect(message, current).toContain("superseded");
+		}
+	});
+
+	it("surfaces LEASE_TOKEN_INVALID and leaseTokenError.reason in pre-commit diagnostics", async () => {
+		let decision: "deny" | "warn" = "deny";
+		const { url } = await startCaptureServer((_request, url) => {
+			if (url.pathname === "/api/hub/check") {
+				return jsonResponse({
+					success: true,
+					data: {
+						decision,
+						reason: "LEASE_TOKEN_INVALID",
+						report: {
+							mode: decision === "deny" ? "enforce" : "advisory",
+							allowed: false,
+							violations: [],
+							reason: "LEASE_TOKEN_INVALID",
+							leaseTokenError: {
+								reason: "superseded",
+								claimId: "claim-lease-2",
+								epoch: 1,
+								message: "lease token was superseded",
+							},
+						},
+					},
+				});
+			}
+			return jsonResponse({ success: true, data: { recorded: 1 } });
+		});
+		const repo = await initGitRepository("occupancy-folder-adapter-diagnostics-");
+		writeFile(repo, "diagnostic.ts", "export const diagnostic = true;\n");
+		const add = await runProcess("git", ["add", "diagnostic.ts"], {
+			cwd: repo,
+			env: cleanEnv({}),
+		});
+		expect(add.status).toBe(0);
+		const preCommitPath = join(process.cwd(), "scripts/hub-pre-commit");
+		for (const current of ["deny", "warn"] as const) {
+			decision = current;
+			const result = await runProcess(process.execPath, [preCommitPath], {
+				cwd: repo,
+				env: cleanEnv({
+					AGENT_HUB_URL: url,
+					AGENT_HUB_ID: "commit-diagnostics",
+					AGENT_HUB_DISABLE_HOOK_TELEMETRY: "1",
+				}),
+			});
+			expect(result.status, current).toBe(current === "deny" ? 1 : 0);
+			expect(result.stderr, current).toContain(
+				current === "deny" ? "DENY" : "WARN",
+			);
+			expect(result.stderr, current).toContain("LEASE_TOKEN_INVALID");
+			expect(result.stderr, current).toContain("superseded");
+		}
+	});
 });

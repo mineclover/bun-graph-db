@@ -54,6 +54,7 @@ import {
 import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
 import {
 	AGENT_ID_HEADER,
+	LEASE_TOKEN_HEADER,
 	OCCUPANCY_MODE_HEADER,
 	OCCUPANCY_REPORT_HEADER,
 	readNodeWriteContext,
@@ -644,7 +645,7 @@ export async function startStandaloneServer(
 			const headers = new Headers(response.headers);
 			headers.set("Access-Control-Allow-Origin", origin);
 			headers.set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
-			headers.set("Access-Control-Allow-Headers", `Content-Type, Authorization, X-API-Key, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Name, ${AGENT_ID_HEADER}, ${OCCUPANCY_MODE_HEADER}`);
+			headers.set("Access-Control-Allow-Headers", `Content-Type, Authorization, X-API-Key, MCP-Protocol-Version, Mcp-Session-Id, Mcp-Name, ${AGENT_ID_HEADER}, ${OCCUPANCY_MODE_HEADER}, ${LEASE_TOKEN_HEADER}, Last-Event-ID, Mcp-Method`);
 			headers.set("Vary", "Origin");
 			headers.set("Access-Control-Expose-Headers", OCCUPANCY_REPORT_HEADER);
 			if (corsObject?.credentials) headers.set("Access-Control-Allow-Credentials", "true");

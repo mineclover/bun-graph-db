@@ -118,6 +118,41 @@ function formatConflict(label, entryPath, violation) {
 	return `${parts.join(" · ")}\n`;
 }
 
+function nonEmptyString(value) {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function formatLeaseTokenDiagnostic(result, report) {
+	const resultReason = nonEmptyString(result?.reason);
+	const reportReason = nonEmptyString(report?.reason);
+	const reason =
+		resultReason && resultReason !== "NONE"
+			? resultReason
+			: reportReason && reportReason !== "NONE"
+				? reportReason
+				: undefined;
+	const reportTokenError =
+		report &&
+		typeof report === "object" &&
+		report.leaseTokenError &&
+		typeof report.leaseTokenError === "object"
+			? report.leaseTokenError
+			: undefined;
+	const resultTokenError =
+		result &&
+		typeof result === "object" &&
+		result.leaseTokenError &&
+		typeof result.leaseTokenError === "object"
+			? result.leaseTokenError
+			: undefined;
+	const tokenReason =
+		nonEmptyString(reportTokenError?.reason) ??
+		nonEmptyString(resultTokenError?.reason);
+	if (!reason && !tokenReason) return undefined;
+	const primary = reason ?? "LEASE_TOKEN_INVALID";
+	return tokenReason ? `${primary} (${tokenReason})` : primary;
+}
+
 async function main() {
 	const rawUrl = process.env.AGENT_HUB_URL?.trim() ?? "";
 	if (!rawUrl) return 0;
@@ -131,11 +166,19 @@ async function main() {
 	const cwd = process.cwd();
 	const repoRoot = runGit(["rev-parse", "--show-toplevel"], cwd)?.trim();
 	if (!repoRoot) return 0;
-	const agentId =
+	const agentIdBase =
 		process.env.AGENT_HUB_ID?.trim() ||
 		process.env.AGENT_HUB_NAME?.trim() ||
 		runGit(["config", "user.name"], cwd)?.trim() ||
 		"git-pre-commit";
+	const subject =
+		process.env.AGENT_HUB_SUBJECT?.trim() ||
+		process.env.AGENT_HUB_AGENT_PREFIX?.trim() ||
+		"";
+	const agentId =
+		subject && !agentIdBase.startsWith(`${subject}:`)
+			? `${subject}:${agentIdBase}`
+			: agentIdBase;
 	const leaseTokens = readLeaseTokensFromEnv();
 	const leaseTokenHeaders =
 		leaseTokens.length > 0
@@ -241,7 +284,18 @@ async function main() {
 		if (decision === "warn" || decision === "deny") {
 			const label = decision === "deny" ? "DENY" : "WARN";
 			if (violations.length === 0) {
-				writeErr(formatConflict(label, entry.path, {}));
+				const diagnostic = formatLeaseTokenDiagnostic(result, report);
+				if (diagnostic) {
+					const targetPath =
+						typeof result.path === "string" && result.path.trim()
+							? result.path.trim()
+							: entry.path;
+					writeErr(
+						`hub-pre-commit: ${label} '${entry.path}' · ${diagnostic} for path '${targetPath}'\n`,
+					);
+				} else {
+					writeErr(formatConflict(label, entry.path, {}));
+				}
 			} else {
 				for (const violation of violations) {
 					writeErr(formatConflict(label, entry.path, violation));

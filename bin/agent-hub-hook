@@ -119,7 +119,9 @@ function leaseTokenHeaders(config) {
 function resolveAgentId(payload, config) {
 	const sessionId =
 		typeof payload.session_id === "string" ? payload.session_id.trim() : "";
-	const base = sessionId || config.name || "unknown-agent";
+	const base =
+		sessionId || config.name || (config.token ? undefined : "unknown-agent");
+	if (base === undefined) return undefined;
 	if (!config.subject) return base;
 	const prefix = `${config.subject}:`;
 	return base.startsWith(prefix) ? base : `${prefix}${base}`;
@@ -189,6 +191,41 @@ function describeHttpError(response, payload, fallback) {
 	return `${fallback}: HTTP ${response.status}${code ? ` ${code}` : ""}${error ? ` (${error})` : ""}`;
 }
 
+function nonEmptyString(value) {
+	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+function formatLeaseTokenDiagnostic(result, report) {
+	const resultReason = nonEmptyString(result?.reason);
+	const reportReason = nonEmptyString(report?.reason);
+	const reason =
+		resultReason && resultReason !== "NONE"
+			? resultReason
+			: reportReason && reportReason !== "NONE"
+				? reportReason
+				: undefined;
+	const reportTokenError =
+		report &&
+		typeof report === "object" &&
+		report.leaseTokenError &&
+		typeof report.leaseTokenError === "object"
+			? report.leaseTokenError
+			: undefined;
+	const resultTokenError =
+		result &&
+		typeof result === "object" &&
+		result.leaseTokenError &&
+		typeof result.leaseTokenError === "object"
+			? result.leaseTokenError
+			: undefined;
+	const tokenReason =
+		nonEmptyString(reportTokenError?.reason) ??
+		nonEmptyString(resultTokenError?.reason);
+	if (!reason && !tokenReason) return undefined;
+	const primary = reason ?? "LEASE_TOKEN_INVALID";
+	return tokenReason ? `${primary} (${tokenReason})` : primary;
+}
+
 function formatViolations(result, absPath) {
 	const report =
 		result && typeof result === "object" && result.report
@@ -199,7 +236,12 @@ function formatViolations(result, absPath) {
 		: [];
 	const targetPath =
 		result && typeof result.path === "string" ? result.path : absPath;
-	if (violations.length === 0) return `path '${targetPath}'`;
+	if (violations.length === 0) {
+		const diagnostic = formatLeaseTokenDiagnostic(result, report);
+		return diagnostic
+			? `${diagnostic} for path '${targetPath}'`
+			: `path '${targetPath}'`;
+	}
 	return violations
 		.map((violation) => {
 			const parts = [];
@@ -304,7 +346,7 @@ async function handlePreToolUse(payload, config) {
 			"/api/hub/check",
 			{
 				absPath,
-				agentId,
+				...(agentId !== undefined ? { agentId } : {}),
 				op: "write",
 				hashMs: 0,
 			},
@@ -418,7 +460,7 @@ async function handlePostToolUse(payload, config) {
 	};
 	const requestBody = {
 		absPath,
-		agentId,
+		...(agentId !== undefined ? { agentId } : {}),
 		source: "hook",
 		hookLatencyMs,
 		hashMs,
@@ -621,6 +663,7 @@ async function handleSessionStart(payload, config) {
 
 async function handleSessionEnd(payload, config) {
 	const agentId = resolveAgentId(payload, config);
+	const agentIdLabel = agentId ?? "authenticated-default";
 	const space = process.env.AGENT_HUB_SPACE?.trim() ?? "";
 	try {
 		const { response, payload: body } = await hubRequest(
@@ -628,20 +671,21 @@ async function handleSessionEnd(payload, config) {
 			"POST",
 			"/api/hub/abort",
 			{
-				agentId,
+				...(agentId !== undefined ? { agentId } : {}),
 				all: true,
 				...(space ? { space } : {}),
 				reason: "Session ended",
 			},
+			leaseTokenHeaders(config),
 		);
 		if (!response.ok) {
 			writeErr(
-				`agent-hub-hook: Agent Hub abort failed (fail-open) for '${agentId}': ${describeHttpError(response, body, "abort failed")}\n`,
+				`agent-hub-hook: Agent Hub abort failed (fail-open) for '${agentIdLabel}': ${describeHttpError(response, body, "abort failed")}\n`,
 			);
 		}
 	} catch (error) {
 		writeErr(
-			`agent-hub-hook: Agent Hub unavailable (fail-open), skipping abort for '${agentId}': ${errorMessage(error)}\n`,
+			`agent-hub-hook: Agent Hub unavailable (fail-open), skipping abort for '${agentIdLabel}': ${errorMessage(error)}\n`,
 		);
 	}
 }

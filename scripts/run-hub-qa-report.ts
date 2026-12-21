@@ -197,6 +197,7 @@ function readGitState(root: string, allowSubprocess: boolean): { gitCommit: stri
 	}
 }
 const pnpmSpec = (name: string, script: string): CommandSpec => ({ name, display: `pnpm run ${script}`, command: process.platform === "win32" ? "pnpm.cmd" : "pnpm", args: ["run", script] });
+const vitestSpec = (name: string, files: readonly string[]): CommandSpec => ({ name, display: `pnpm exec vitest run ${files.join(" ")}`, command: process.platform === "win32" ? "pnpm.cmd" : "pnpm", args: ["exec", "vitest", "run", ...files] });
 const nodeSpec = (name: string, script: string, args: readonly string[]): CommandSpec => ({ name, display: `node --import tsx ${script}${args.length > 0 ? ` ${args.join(" ")}` : ""}`, command: process.execPath, args: ["--import", "tsx", script, ...args] });
 const benchmarkSpec = (kind: BenchmarkKind): CommandSpec => nodeSpec(`benchmark-${BENCHMARK_NAMES[kind]}`, BENCHMARK_SCRIPTS[kind], ["--baseline", `docs/qa/baselines/${BASELINE_FILES[kind]}`, "--enforce"]);
 const browserSpec = (): CommandSpec => nodeSpec("qa-hub-browser", "scripts/qa-hub-browser.ts", ["--enforce"]);
@@ -406,7 +407,11 @@ function gateCommandSpecs(mode: ReportMode): Record<"G1" | "G2" | "G5", CommandS
 	return {
 		G1: [pnpmSpec("check:static", "check:static"), pnpmSpec("release:check", "release:check")],
 		G2: [pnpmSpec("test:lanes:audit", "test:lanes:audit"), pnpmSpec("test:parallel-safe", "test:parallel-safe"), pnpmSpec("test:serial-only", "test:serial-only"), pnpmSpec("test:e2e", "test:e2e")],
-		G5: [pnpmSpec("check:mcp-spec", "check:mcp-spec")],
+		G5: [
+			pnpmSpec("check:mcp-spec", "check:mcp-spec"),
+			vitestSpec("agent-hub-hook-faults.test.ts", ["tests/unit/agent-hub-hook-faults.test.ts"]),
+			vitestSpec("agent-hub-m3.test.ts", ["tests/unit/agent-hub-m3.test.ts"]),
+		],
 	};
 }
 const checkFromProcess = (spec: CommandSpec, proc: ProcessResult): GateCheck => ({ name: spec.name, command: spec.display, status: proc.status, exitCode: proc.exitCode, durationMs: proc.durationMs, detail: proc.detail });
@@ -470,6 +475,7 @@ export function renderMarkdownReport(report: HubQaReport): string {
 		const gate = report.gates[id];
 		lines.push(`| \`${id}\` | ${tableCell(gate.name)} | \`${gate.status}\` | ${gate.required ? "yes" : "no"} | ${tableCell(checksSummary(gate.checks))} |`);
 	}
+	lines.push("", "- `G3` and `G4` derive from `G2` test lanes (`test:parallel-safe`, `test:e2e`).");
 	lines.push("", "## Benchmarks", "", "| Benchmark | Baseline | Current | Comparison |", "| --- | --- | --- | --- |");
 	for (const kind of BENCHMARK_KINDS) {
 		const baseline = report.benchmarks.baselines[kind];

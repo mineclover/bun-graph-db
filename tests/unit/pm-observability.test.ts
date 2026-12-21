@@ -722,3 +722,55 @@ describe("PM-12 runtime gauges, WAL size, and pending timers", () => {
 		expect(writeReportService.getPendingUntrackedCount()).toBe(0);
 	});
 });
+
+describe("CORS preflight contract for occupancy and MCP headers", () => {
+	it("allows lease, SSE, and MCP method headers on OPTIONS preflight responses", async () => {
+		const tempRoot = makeTempDir();
+		configureStandaloneEnv(tempRoot);
+		setEnv("CORS_ORIGIN", "http://allowed-origin.test");
+		setEnv("BUN_GRAPH_DB_ALLOWED_ORIGINS", "http://allowed-origin.test");
+		const handle = await startStandaloneServer([
+			"--port",
+			"0",
+			"--host",
+			"127.0.0.1",
+			"--database-path",
+			":memory:",
+		]);
+		handles.push(handle);
+
+		const response = await fetch(`${handle.url}/health`, {
+			method: "OPTIONS",
+			headers: {
+				Origin: "http://allowed-origin.test",
+				"Access-Control-Request-Method": "POST",
+				"Access-Control-Request-Headers":
+					"X-Lease-Token, Last-Event-ID, Mcp-Method",
+			},
+		});
+		expect(response.status).toBe(204);
+		expect(response.headers.get("access-control-allow-origin")).toBe(
+			"http://allowed-origin.test",
+		);
+		const allowedHeaders = (
+			response.headers.get("access-control-allow-headers") ?? ""
+		)
+			.split(",")
+			.map((header) => header.trim());
+		expect(allowedHeaders).toEqual(
+			expect.arrayContaining([
+				"X-Lease-Token",
+				"Last-Event-ID",
+				"Mcp-Method",
+				"X-Agent-Id",
+				"X-Occupancy-Mode",
+			]),
+		);
+		const exposedHeaders = (
+			response.headers.get("access-control-expose-headers") ?? ""
+		)
+			.split(",")
+			.map((header) => header.trim());
+		expect(exposedHeaders).toContain("X-Occupancy-Report");
+	});
+});
