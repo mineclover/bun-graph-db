@@ -104,28 +104,6 @@ const WORKSPACE_SCHEMA_STATEMENTS = [
   PRIMARY KEY (table_id, node_id, agent_id, plan_id)
 );`,
 	`CREATE INDEX IF NOT EXISTS idx_agent_crdt_intents_node ON ${REGISTER_TABLE}(table_id, node_id, lamport DESC);`,
-	// Legacy claims table kept for pre-WP3 databases until Checkpoint B retires it;
-	// new claims are written only to the unified `leases` store.
-	`CREATE TABLE IF NOT EXISTS agent_workspace_claims (
-  claim_id TEXT PRIMARY KEY,
-  table_id TEXT NOT NULL,
-  node_id TEXT NOT NULL,
-  agent_id TEXT NOT NULL,
-  plan_id TEXT NOT NULL,
-  properties_json TEXT NOT NULL,
-  status TEXT NOT NULL,
-  notice TEXT,
-  metadata_json TEXT,
-  handoff_summary TEXT,
-  resulting_version INTEGER,
-  lamport INTEGER NOT NULL,
-  acquired_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  released_at TEXT
-);`,
-	`CREATE INDEX IF NOT EXISTS idx_agent_workspace_claims_table_status ON agent_workspace_claims(table_id, status, expires_at);`,
-	`CREATE INDEX IF NOT EXISTS idx_agent_workspace_claims_node ON agent_workspace_claims(table_id, node_id, status);`,
 ] as const;
 
 export class WorkspaceClaimConflictError extends Error {
@@ -2325,33 +2303,15 @@ export class AgentWorkspaceCrdtService {
  * bypass the workspace API (raw row locks, raw revision commits).
  */
 export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
-	private readonly db: ISqliteDatabase;
 	private readonly tableKeys: TableKeyResolver;
 	private readonly leases: LeaseStore;
-	private leasesTableSeen = false;
 
 	constructor(db: ISqliteDatabase, leaseStore?: LeaseStore) {
-		this.db = db;
 		this.tableKeys = new TableKeyResolver(db);
 		this.leases = leaseStore ?? new LeaseStore(db);
 	}
 
-	private hasLeasesTable(): boolean {
-		if (!this.leasesTableSeen) {
-			const row = this.db
-				.query<{ name: string }, [string]>(
-					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
-				)
-				.get("leases");
-			this.leasesTableSeen = Boolean(row);
-		}
-		return this.leasesTableSeen;
-	}
-
 	findViolations(scope: OccupancyScope): OccupancyViolation[] {
-		if (!this.hasLeasesTable()) {
-			return [];
-		}
 		const tableId = this.tableKeys.resolve(scope.tableId);
 		if (!scope.scope && scope.properties.length === 0) {
 			return [];

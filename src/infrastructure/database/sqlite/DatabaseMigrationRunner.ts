@@ -335,6 +335,17 @@ export function createDatabaseMigrations(
 				ensureWorkspaceEventsSchema(database);
 			},
 		},
+		{
+			version: 17,
+			name: "retire-legacy-occupancy-tables",
+			up: (database) => {
+				new LeaseStore(database).ensureSchema();
+				database.exec(`
+          DROP TABLE IF EXISTS agent_workspace_claims;
+          DROP TABLE IF EXISTS node_locks;
+        `);
+			},
+		},
 	];
 }
 

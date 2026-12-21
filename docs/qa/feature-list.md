@@ -132,7 +132,7 @@ tests:
 
 | ID | 기능명 | 상태 | 우선순위 | 위치 / 명세 참조 | 상세 요약 |
 | --- | --- | --- | --- | --- | --- |
-| `WS-01` | 행 단위 낙관적 동시성 제어 (`RowConcurrencyService`) | `IMPLEMENTED` | P0 | `RowConcurrencyService.ts`, `ConcurrencyRoutes.ts` (`REQ-WS-002`) | `node_revisions` CAS, TTL 기반 `node_locks`, 단조 `node_change_log`, `/api/concurrency/*`. |
+| `WS-01` | 행 단위 낙관적 동시성 제어 (`RowConcurrencyService`) | `IMPLEMENTED` | P0 | `RowConcurrencyService.ts`, `ConcurrencyRoutes.ts` (`REQ-WS-002`) | `node_revisions` CAS, 통합 `leases` 테이블 기반 TTL 행 락, 단조 `node_change_log`, `/api/concurrency/*`. |
 | `WS-02` | Plan-keyed CRDT v2 인식 계층 및 속성 단위 점유·인계 | `IMPLEMENTED` | P0 | `AgentWorkspaceCrdtService.ts` (`REQ-WS-001`, `REQ-WS-002`) | `bgdb-workspace-crdt/v2`, `(table_id, node_id, agent_id, plan_id)` LWW-Element-Map, `DEFAULT_MAX_MERGE_LAMPORT_SKEW`, 묘비 우위, 비중복 속성 공존·중복 `409 WORKSPACE_CLAIM_CONFLICT`, 완료 인계(`handoffSummary`). |
 | `WS-03` | 워크스페이스 REST·보드·SSE 및 `/studio/occupancy` | `IMPLEMENTED` | P0 | `WorkspaceRoutes.ts`, `WorkspaceBoardRoutes.ts`, `WorkspaceEventStream.ts` (`REQ-WS-003`) | `/api/workspace/*` 10종, `/api/workspace/board`, `/api/workspace/board/rows`, `/api/workspace/events` SSE, `/studio/occupancy` 내장 뷰어. |
 | `WS-04` | `tfg-toolkit` HTML/CRDT 뷰어 및 `identifier-matrix` 라이브 어댑터 | `IMPLEMENTED` | P1 | `tfg-toolkit` `preview-html.ts`, `identifier-matrix/serve-visualizer.mjs` (`REQ-WVIS-001`) | `O3` 셀프-컨테인드 HTML 뷰어(물리 병합 `<td rowspan>`, 그룹 배색, 3단 워크스페이스 패널, CRDT v2 `planId`/`expiresAt` 정렬). |

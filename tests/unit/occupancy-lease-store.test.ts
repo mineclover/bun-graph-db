@@ -124,6 +124,12 @@ function createLegacyScenario(options: { applyLeasesMigration: boolean }): Legac
 			expires_at TEXT NOT NULL,
 			note TEXT
 		);
+		CREATE INDEX idx_agent_workspace_claims_table_status
+			ON agent_workspace_claims(table_id, status, expires_at);
+		CREATE INDEX idx_agent_workspace_claims_node
+			ON agent_workspace_claims(table_id, node_id, status);
+		CREATE INDEX idx_node_locks_table_expires
+			ON node_locks(table_id, expires_at);
 	`);
 
 	const insertClaim = db.query(
@@ -415,18 +421,18 @@ describe("LeaseStore migration v15", () => {
 		expect(snapshot()).toEqual(before);
 		expect(
 			db
-				.query<Record<string, unknown>, []>(
-					`SELECT * FROM agent_workspace_claims ORDER BY claim_id`,
+				.query<{ name: string }, []>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_workspace_claims'`,
 				)
-				.all(),
-		).toEqual(scenario.legacyClaims);
+				.get(),
+		).toBeNull();
 		expect(
 			db
-				.query<Record<string, unknown>, []>(
-					`SELECT * FROM node_locks ORDER BY node_id`,
+				.query<{ name: string }, []>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'node_locks'`,
 				)
-				.all(),
-		).toEqual(scenario.legacyLocks);
+				.get(),
+		).toBeNull();
 	});
 
 	it("creates the leases schema and indexes idempotently without migrations", () => {
@@ -483,6 +489,219 @@ describe("LeaseStore migration v15", () => {
 	});
 });
 
+describe("LeaseStore migration v17", () => {
+	const legacyObjects = [
+		"agent_workspace_claims",
+		"node_locks",
+		"idx_agent_workspace_claims_table_status",
+		"idx_agent_workspace_claims_node",
+		"idx_node_locks_table_expires",
+	] as const;
+
+	const objectExists = (db: ISqliteDatabase, name: string): boolean =>
+		Boolean(
+			db
+				.query<{ name: string }, [string]>(
+					`SELECT name FROM sqlite_master WHERE name = ?`,
+				)
+				.get(name),
+		);
+
+	it("upgrades pre-v15 legacy claims and locks directly to v17 with zero loss and drops legacy tables and indexes", () => {
+		const scenario = createLegacyScenario({ applyLeasesMigration: false });
+		const { db, tableId, legacyClaims, legacyLocks } = scenario;
+		expect(
+			db
+				.query<{ version: number }, []>(
+					`SELECT version FROM schema_migrations ORDER BY version ASC`,
+				)
+				.all()
+				.at(-1)?.version,
+		).toBe(14);
+		expect(objectExists(db, "agent_workspace_claims")).toBe(true);
+		expect(objectExists(db, "node_locks")).toBe(true);
+
+		applyDatabaseMigrations(
+			db,
+			createDatabaseMigrations(EMBEDDED_INITIAL_SCHEMA_SQL),
+		);
+
+		const applied = db
+			.query<{ version: number }, []>(
+				`SELECT version FROM schema_migrations ORDER BY version ASC`,
+			)
+			.all();
+		expect(applied.at(-1)?.version).toBe(17);
+
+		for (const name of legacyObjects) {
+			expect(objectExists(db, name), `${name} must be dropped`).toBe(
+				false,
+			);
+		}
+
+		const leases = db
+			.query<
+				{
+					lease_id: string;
+					kind: string;
+					space: string;
+					path_json: string;
+					status: string;
+					expires_at: string;
+					holder_agent_id: string;
+					plan_id: string | null;
+					handoff_summary: string | null;
+					resulting_version: number | null;
+					lamport: number | null;
+					metadata_json: string | null;
+					notice: string | null;
+				},
+				[]
+			>(
+				`SELECT lease_id, kind, space, path_json, status, expires_at,
+				        holder_agent_id, plan_id, handoff_summary, resulting_version,
+				        lamport, metadata_json, notice
+				 FROM leases
+				 ORDER BY lease_id`,
+			)
+			.all();
+		expect(leases).toHaveLength(
+			legacyClaims.length + legacyLocks.length,
+		);
+		const leaseIds = leases.map((lease) => lease.lease_id);
+		for (const claim of legacyClaims) {
+			expect(leaseIds).toContain(String(claim.claim_id));
+		}
+		for (const lock of legacyLocks) {
+			expect(leaseIds).toContain(
+				createLockLeaseId(tableId, [String(lock.node_id)]),
+			);
+		}
+		expect(new Set(leases.map((lease) => lease.space))).toEqual(
+			new Set([tableId]),
+		);
+		const byId = new Map(leases.map((lease) => [lease.lease_id, lease]));
+		expect(byId.get("clm-legacy-active")).toMatchObject({
+			kind: "claim",
+			space: tableId,
+			path_json: JSON.stringify(["node-1"]),
+			status: "claimed",
+			expires_at: T_FUTURE,
+			holder_agent_id: "agent-a",
+			plan_id: "plan-a",
+			metadata_json: JSON.stringify({ path: "a.ts" }),
+			notice: "legacy active claim",
+			lamport: 4,
+		});
+		expect(byId.get("clm-legacy-updating")).toMatchObject({
+			kind: "claim",
+			space: tableId,
+			status: "updating",
+			holder_agent_id: "agent-b",
+			plan_id: "plan-b",
+			resulting_version: 2,
+			lamport: 5,
+		});
+		expect(byId.get("clm-legacy-done")).toMatchObject({
+			kind: "claim",
+			space: tableId,
+			status: "completed",
+			holder_agent_id: "agent-c",
+			plan_id: "plan-c",
+			handoff_summary: "done",
+			resulting_version: 9,
+			lamport: 6,
+		});
+		expect(byId.get("clm-legacy-lapsed")).toMatchObject({
+			kind: "claim",
+			space: tableId,
+			status: "claimed",
+			expires_at: T_PAST,
+			holder_agent_id: "agent-d",
+			plan_id: "plan-d",
+			resulting_version: 3,
+			lamport: 7,
+		});
+		expect(
+			byId.get(createLockLeaseId(tableId, ["node-lock-active"])),
+		).toMatchObject({
+			kind: "lock",
+			space: tableId,
+			path_json: JSON.stringify(["node-lock-active"]),
+			status: "claimed",
+			expires_at: T_FUTURE,
+			holder_agent_id: "lock-owner",
+			plan_id: null,
+			notice: "legacy lock",
+		});
+		expect(
+			byId.get(createLockLeaseId(tableId, ["node-lock-expired"])),
+		).toMatchObject({
+			kind: "lock",
+			space: tableId,
+			path_json: JSON.stringify(["node-lock-expired"]),
+			status: "claimed",
+			expires_at: T_PAST,
+			holder_agent_id: "lock-owner-old",
+			plan_id: null,
+			notice: "legacy lapsed lock",
+		});
+
+		const store = new LeaseStore(db);
+		expect(
+			store
+				.listActiveLeases({ nowIso: NOW })
+				.map((lease) => lease.leaseId)
+				.sort(),
+		).toEqual(
+			[
+				"clm-legacy-active",
+				"clm-legacy-updating",
+				createLockLeaseId(tableId, ["node-lock-active"]),
+			].sort(),
+		);
+	});
+
+	it("is idempotent when migrations, ensureSchema, and migrateLegacyTables re-run after v17", () => {
+		const scenario = createLegacyScenario({ applyLeasesMigration: false });
+		const { db } = scenario;
+		const migrations = createDatabaseMigrations(
+			EMBEDDED_INITIAL_SCHEMA_SQL,
+		);
+		applyDatabaseMigrations(db, migrations);
+		const snapshot = () =>
+			db
+				.query<Record<string, unknown>, []>(
+					`SELECT * FROM leases ORDER BY lease_id`,
+				)
+				.all();
+		const before = snapshot();
+		expect(before).toHaveLength(6);
+		expect(objectExists(db, "agent_workspace_claims")).toBe(false);
+		expect(objectExists(db, "node_locks")).toBe(false);
+
+		applyDatabaseMigrations(db, migrations);
+		const applied = db
+			.query<{ version: number }, []>(
+				`SELECT version FROM schema_migrations ORDER BY version ASC`,
+			)
+			.all();
+		expect(applied).toHaveLength(17);
+		expect(applied.at(-1)?.version).toBe(17);
+
+		const store = new LeaseStore(db);
+		expect(store.migrateLegacyTables()).toBe(0);
+		expect(new LeaseStore(db).migrateLegacyTables()).toBe(0);
+		new LeaseStore(db).ensureSchema();
+		expect(new LeaseStore(db).migrateLegacyTables()).toBe(0);
+		new LeaseStore(db).ensureSchema();
+
+		expect(snapshot()).toEqual(before);
+		expect(objectExists(db, "agent_workspace_claims")).toBe(false);
+		expect(objectExists(db, "node_locks")).toBe(false);
+	});
+});
+
 describe("LeaseStore unified claim and lock storage", () => {
 	it("stores a whole-node claim as one claim row with wildcard facets and no lock row", async () => {
 		const { db, workspace, leaseStore } = await makeContainerEnv();
@@ -528,18 +747,18 @@ describe("LeaseStore unified claim and lock storage", () => {
 		).toEqual([]);
 		expect(
 			db
-				.query<{ count: number }, []>(
-					`SELECT COUNT(*) AS count FROM agent_workspace_claims`,
+				.query<{ name: string }, []>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_workspace_claims'`,
 				)
-				.get()?.count,
-		).toBe(0);
+				.get(),
+		).toBeNull();
 		expect(
 			db
-				.query<{ count: number }, []>(
-					`SELECT COUNT(*) AS count FROM node_locks`,
+				.query<{ name: string }, []>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'node_locks'`,
 				)
-				.get()?.count,
-		).toBe(0);
+				.get(),
+		).toBeNull();
 
 		const completed = workspace.completeWorkspace({
 			claimId: claimed.claim.claimId,

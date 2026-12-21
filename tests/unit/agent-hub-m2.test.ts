@@ -1167,9 +1167,8 @@ describe("M2 lifecycle, expiry, pending nodes, and read-only check", () => {
 		const tables = [
 			"nodes",
 			"node_relations",
-			"agent_workspace_claims",
+			"leases",
 			"agent_crdt_intents",
-			"node_locks",
 			"node_revisions",
 			"node_change_log",
 		] as const;

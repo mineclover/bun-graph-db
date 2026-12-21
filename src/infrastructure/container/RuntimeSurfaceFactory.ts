@@ -392,17 +392,7 @@ export async function createGraphDbRuntimeSurface(
             `SELECT space AS table_id FROM leases WHERE lease_id = ? LIMIT 1`,
           )
           .get(claimId)
-        if (leaseRow?.table_id) return leaseRow.table_id
-      } catch {
-        // Fall through to the legacy table when `leases` does not exist.
-      }
-      try {
-        const row = db
-          .query<{ table_id: string }, [string]>(
-            `SELECT table_id FROM agent_workspace_claims WHERE claim_id = ? LIMIT 1`,
-          )
-          .get(claimId)
-        return row?.table_id
+        return leaseRow?.table_id
       } catch {
         return undefined
       }

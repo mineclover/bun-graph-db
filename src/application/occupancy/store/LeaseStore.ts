@@ -530,9 +530,10 @@ export class LeaseStore {
 	}
 
 	/**
-	 * Migrates existing `agent_workspace_claims` and `node_locks` rows into
-	 * `leases` without modifying or dropping the legacy tables. Deterministic
-	 * lease ids and `INSERT OR IGNORE` make repeated runs idempotent.
+	 * One-way upgrade importer that copies pre-v15 `agent_workspace_claims` and
+	 * `node_locks` rows into `leases` without modifying or dropping the legacy
+	 * tables (migration `v17` drops them after import). Deterministic lease ids
+	 * and `INSERT OR IGNORE` make repeated runs idempotent.
 	 */
 	migrateLegacyTables(): number {
 		if (!this.schemaReady) {

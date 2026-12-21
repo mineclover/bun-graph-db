@@ -68,17 +68,6 @@ const SCHEMA_STATEMENTS = [
   updated_at TEXT NOT NULL
 );`,
 	`CREATE INDEX IF NOT EXISTS idx_node_revisions_table ON node_revisions(table_id);`,
-	// Legacy lock table kept for pre-WP3 databases until Checkpoint B retires it;
-	// new locks are written only to the unified `leases` store.
-	`CREATE TABLE IF NOT EXISTS node_locks (
-  node_id TEXT PRIMARY KEY,
-  table_id TEXT NOT NULL,
-  owner_id TEXT NOT NULL,
-  acquired_at TEXT NOT NULL,
-  expires_at TEXT NOT NULL,
-  note TEXT
-);`,
-	`CREATE INDEX IF NOT EXISTS idx_node_locks_table_expires ON node_locks(table_id, expires_at);`,
 	`CREATE TABLE IF NOT EXISTS node_change_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
   table_id TEXT NOT NULL,
