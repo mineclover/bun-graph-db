@@ -2,6 +2,9 @@
 
 **사용자를 위한 실무 가이드** - 백업이 필요할 때 직접 백업하고 복원하는 방법
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경에서는 `pnpm run cli -- backup` 및 `pnpm run cli -- restore`(빌드 후 `node dist/cli/index.js backup|restore`)를 사용하며, 기본 SQLite 경로는 `./data/graph-memory.sqlite`, 기본 JSONL 백업 디렉터리는 `./backups/jsonl`입니다. 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](./OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 > 💡 **이 문서는 누가 읽어야 하나요?**
 > - ✅ 데이터베이스를 실제로 백업/복원해야 하는 사용자
 > - ✅ 운영 중 백업 프로세스가 필요한 관리자
@@ -73,7 +76,11 @@ ls -lh ./data/bun-graph-db.sqlite
 
 **Recommended Command** (Production):
 ```bash
-bun run db:backup --compress --validate
+# 현재 Node 26 / pnpm CLI: JSONL 백업 디렉터리 생성
+pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
+
+# (제거된 레거시 명령; 현재는 위 pnpm run cli -- backup 사용)
+# db:backup --compress --validate
 ```
 
 **What happens**:
@@ -99,8 +106,11 @@ bun run db:backup --compress --validate
 #### Step 3: Verify Backup Created
 
 ```bash
-# List recent backups
-bun run db:list-backups
+# List recent backups (current JSONL directory)
+ls -lh ./backups/jsonl
+
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용)
+# db:list-backups
 
 # Verify specific backup exists
 ls -lh ./backups/database/db_2025-01-19_14-30-00.sqlite.gz
@@ -118,10 +128,10 @@ ls -lh ./backups/database/db_2025-01-19_14-30-00.sqlite.gz
 
 | Scenario | Command | When to Use |
 |----------|---------|-------------|
-| **Standard Backup** | `bun run db:backup --compress --validate` | Most common use case |
-| **Fast Backup** | `bun run db:backup --compress` | Quick backup without validation |
-| **Uncompressed** | `bun run db:backup` | Very small databases |
-| **Custom Location** | `bun run db:backup --output /path/to/backup.sqlite` | Specific storage location |
+| **Standard Backup** | `pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl` | Most common use case |
+| **JSON Output** | `pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl --json` | Machine-readable result |
+| **Custom Directory** | `pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir /path/to/backups` | Specific storage location |
+| **Legacy Compressed Snapshot** | `# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --validate` | Historical reference only |
 
 ## 🔄 How to Restore
 
@@ -143,8 +153,11 @@ Restore from backup when:
 #### Step 1: Identify the Backup to Restore
 
 ```bash
-# List all available backups
-bun run db:list-backups
+# List all available backups (current JSONL directory)
+ls -lh ./backups/jsonl
+
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용)
+# db:list-backups
 ```
 
 **Choose the right backup**:
@@ -166,7 +179,11 @@ sudo systemctl stop bun-graph-db
 
 **Recommended Command** (with safety):
 ```bash
-bun run db:restore ./backups/database/db_2025-01-19_14-30-00.sqlite.gz
+# 현재 Node 26 / pnpm CLI: JSONL 백업 디렉터리를 SQLite로 복원
+pnpm run cli -- restore --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl --conflict merge
+
+# (제거된 레거시 명령; 현재는 위 pnpm run cli -- restore 사용)
+# db:restore ./backups/database/db_2025-01-19_14-30-00.sqlite.gz
 ```
 
 **What happens**:
@@ -204,7 +221,7 @@ bun run db:restore ./backups/database/db_2025-01-19_14-30-00.sqlite.gz
 sudo systemctl start bun-graph-db
 
 # Or manually:
-bun run dev
+pnpm run dev
 ```
 
 #### Step 5: Verify Restore
@@ -223,9 +240,10 @@ curl http://localhost:4141/graphql -H "Content-Type: application/json" \
 
 | Scenario | Command | When to Use |
 |----------|---------|-------------|
-| **Safe Restore** | `bun run db:restore <backup-path>` | Standard restore with all safety checks |
-| **Fast Restore** | `bun run db:restore <path> --no-verify` | Skip verification (faster but risky) |
-| **Emergency Restore** | `bun run db:restore <path> --no-safety-backup` | No safety backup (NOT recommended) |
+| **Standard Restore** | `pnpm run cli -- restore --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl` | Standard restore with all safety checks |
+| **Skip Conflicts** | `pnpm run cli -- restore --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl --conflict skip` | Keep existing items on conflict |
+| **Overwrite Conflicts** | `pnpm run cli -- restore --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl --conflict overwrite` | Replace existing items on conflict |
+| **Legacy Snapshot Restore** | `# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore <backup-path>` | Historical reference only |
 
 ## 🎯 Common Scenarios
 
@@ -236,8 +254,9 @@ curl http://localhost:4141/graphql -H "Content-Type: application/json" \
 **Process**:
 ```bash
 # 1. Create pre-deployment backup
-bun run db:backup --compress --validate \
-  --output ./backups/pre-deployment-$(date +%Y%m%d).sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용)
+# db:backup --compress --validate \
+#   --output ./backups/pre-deployment-$(date +%Y%m%d).sqlite
 
 # 2. Record backup details
 echo "Pre-deployment backup: $(date)" >> ./backups/deployment-log.txt
@@ -246,7 +265,7 @@ echo "Pre-deployment backup: $(date)" >> ./backups/deployment-log.txt
 # ... deploy your changes ...
 
 # 4. If deployment fails, restore immediately:
-bun run db:restore ./backups/pre-deployment-20250119.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/pre-deployment-20250119.sqlite.gz
 sudo systemctl restart bun-graph-db
 ```
 
@@ -260,7 +279,7 @@ sudo systemctl restart bun-graph-db
 # Don't modify the database further
 
 # 2. List recent backups
-bun run db:list-backups
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
 
 # 3. Identify the last good backup (before deletion)
 # Look for timestamp just before the incident
@@ -269,7 +288,7 @@ bun run db:list-backups
 sudo systemctl stop bun-graph-db
 
 # 5. Restore from backup
-bun run db:restore ./backups/database/db_2025-01-19_13-00-00.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/database/db_2025-01-19_13-00-00.sqlite.gz
 
 # 6. Restart and verify
 sudo systemctl start bun-graph-db
@@ -286,14 +305,15 @@ curl http://localhost:4141/graphql -H "Content-Type: application/json" \
 **Process**:
 ```bash
 # 1. Create backup before migration
-bun run db:backup --compress \
-  --output ./backups/pre-migration-$(date +%Y%m%d).sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용)
+# db:backup --compress \
+#   --output ./backups/pre-migration-$(date +%Y%m%d).sqlite
 
 # 2. Run your migration script
-bun run migrate
+# (제거된 레거시 명령; 현재는 node --import tsx scripts/init-database.ts 사용) migrate
 
 # 3. If migration fails or has issues:
-bun run db:restore ./backups/pre-migration-20250119.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/pre-migration-20250119.sqlite.gz
 
 # 4. Fix migration script and try again
 ```
@@ -305,13 +325,13 @@ bun run db:restore ./backups/pre-migration-20250119.sqlite.gz
 **Process**:
 ```bash
 # 1. On production server: Create backup
-bun run db:backup --compress --output /tmp/prod-backup.sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --output /tmp/prod-backup.sqlite
 
 # 2. Copy backup to test server
 scp /tmp/prod-backup.sqlite.gz test-server:/path/to/test/
 
 # 3. On test server: Restore backup
-bun run db:restore /path/to/test/prod-backup.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore /path/to/test/prod-backup.sqlite.gz
 
 # 4. Anonymize sensitive data (if needed)
 # ... run data anonymization scripts ...
@@ -324,14 +344,15 @@ bun run db:restore /path/to/test/prod-backup.sqlite.gz
 **Process**:
 ```bash
 # Create dated backup
-bun run db:backup --compress --validate \
-  --output ./backups/daily/backup-$(date +%Y%m%d).sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용)
+# db:backup --compress --validate \
+#   --output ./backups/daily/backup-$(date +%Y%m%d).sqlite
 
 # Verify it was created
-bun run db:list-backups
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
 
 # Keep only last 7 days
-bun run db:cleanup --max-age-days 7
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-age-days 7
 ```
 
 ### Scenario 6: Server Migration
@@ -342,8 +363,9 @@ bun run db:cleanup --max-age-days 7
 ```bash
 # OLD SERVER:
 # 1. Create final backup
-bun run db:backup --compress --validate \
-  --output /tmp/migration-backup.sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용)
+# db:backup --compress --validate \
+#   --output /tmp/migration-backup.sqlite
 
 # 2. Copy to new server
 scp /tmp/migration-backup.sqlite.gz new-server:/path/to/new/backups/
@@ -351,10 +373,10 @@ scp /tmp/migration-backup.sqlite.gz new-server:/path/to/new/backups/
 # NEW SERVER:
 # 3. Install application
 # 4. Restore database
-bun run db:restore /path/to/new/backups/migration-backup.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore /path/to/new/backups/migration-backup.sqlite.gz
 
 # 5. Start application
-bun run dev
+pnpm run dev
 
 # 6. Verify everything works
 curl http://localhost:4141/graphql -H "Content-Type: application/json" \
@@ -372,16 +394,17 @@ curl http://localhost:4141/graphql -H "Content-Type: application/json" \
 
 # Create weekly backup
 echo "Creating weekly backup..."
-bun run db:backup --compress --validate \
-  --output ./backups/weekly/backup-$(date +%Y-W%V).sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용)
+# db:backup --compress --validate \
+#   --output ./backups/weekly/backup-$(date +%Y-W%V).sqlite
 
 # Keep only last 4 weeks
 echo "Cleaning old backups..."
-bun run db:cleanup --max-backups 4
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 4
 
 # Show backup stats
 echo "Backup statistics:"
-bun run db:stats
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup/restore 사용) db:stats
 ```
 
 Make executable and run:
@@ -396,7 +419,7 @@ chmod +x weekly-backup.sh
 
 **See all your backups**:
 ```bash
-bun run db:list-backups
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
 ```
 
 This shows:
@@ -422,7 +445,7 @@ This shows:
 
 **View backup statistics**:
 ```bash
-bun run db:stats
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup/restore 사용) db:stats
 ```
 
 This tells you:
@@ -443,22 +466,22 @@ Over time, backups can use significant disk space. Clean them up regularly:
 
 **Keep only last 10 backups**:
 ```bash
-bun run db:cleanup --max-backups 10
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 10
 ```
 
 **Delete backups older than 30 days**:
 ```bash
-bun run db:cleanup --max-age-days 30
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-age-days 30
 ```
 
 **Combined cleanup** (recommended):
 ```bash
-bun run db:cleanup --max-backups 10 --max-age-days 30
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 10 --max-age-days 30
 ```
 
 **Preview what will be deleted** (safe to run):
 ```bash
-bun run db:cleanup --max-backups 5 --dry-run
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 5 --dry-run
 ```
 
 **When to clean up**:
@@ -476,8 +499,8 @@ bun run db:cleanup --max-backups 5 --dry-run
 **How**:
 ```bash
 # Keep backups in multiple locations
-bun run db:backup --compress --output ./backups/local/
-bun run db:backup --compress --output /mnt/external-drive/backups/
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --output ./backups/local/
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --output /mnt/external-drive/backups/
 
 # Consider cloud storage for critical data
 # (manually upload or use automation scripts)
@@ -495,11 +518,11 @@ bun run db:backup --compress --output /mnt/external-drive/backups/
 **How** (monthly recommended):
 ```bash
 # 1. Pick a recent backup
-bun run db:list-backups
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
 
 # 2. Test restore to temporary location
-DATABASE_PATH=./data/test-restore.sqlite \
-  bun run db:restore ./backups/database/db_latest.sqlite.gz
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore --database-path ./data/test-restore.sqlite 사용)
+# DATABASE_PATH=./data/test-restore.sqlite db:restore ./backups/database/db_latest.sqlite.gz
 
 # 3. Verify data looks correct
 sqlite3 ./data/test-restore.sqlite "SELECT COUNT(*) FROM nodes;"
@@ -542,7 +565,7 @@ df -h .
 **Action when space is low**:
 ```bash
 # Clean up old backups
-bun run db:cleanup --max-backups 10
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 10
 
 # Or delete specific old backup manually
 rm ./backups/database/db_2024-old.sqlite.gz
@@ -569,7 +592,7 @@ gpg --encrypt --recipient your-email ./backups/db_backup.sqlite
 
 **Always use `--compress` for production backups**:
 ```bash
-bun run db:backup --compress --validate
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --validate
 ```
 
 **Benefits**:
@@ -590,7 +613,7 @@ bun run db:backup --compress --validate
 ls -lh ./data/bun-graph-db.sqlite
 
 # 2. Use compression (paradoxically faster for large files)
-bun run db:backup --compress
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress
 
 # 3. Check disk I/O
 iostat -x 1 5
@@ -609,7 +632,7 @@ sqlite3 ./data/bun-graph-db.sqlite "PRAGMA integrity_check;"
 ls -l ./backups/database/db_2025-01-19.sqlite
 
 # 2. Use absolute path
-bun run db:restore /absolute/path/to/backup.sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore /absolute/path/to/backup.sqlite
 
 # 3. Check permissions
 chmod 644 ./backups/database/*.sqlite
@@ -628,7 +651,7 @@ gunzip -t ./backups/db_backup.sqlite.gz
 gunzip ./backups/db_backup.sqlite.gz
 
 # 3. Restore uncompressed file
-bun run db:restore ./backups/db_backup.sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/db_backup.sqlite
 ```
 
 ### Problem: Database Locked During Backup
@@ -639,7 +662,7 @@ bun run db:restore ./backups/db_backup.sqlite
 ```bash
 # 1. Close all database connections
 # 2. Wait for ongoing transactions to complete
-# 3. Use WAL mode (enabled by default in Bun SQLite)
+# 3. Use WAL mode (enabled by default in Node 26 SQLite)
 # 4. Retry backup after a few seconds
 ```
 
@@ -653,10 +676,10 @@ bun run db:restore ./backups/db_backup.sqlite
 df -h .
 
 # 2. Clean up old backups
-bun run db:cleanup --max-backups 5
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 5
 
 # 3. Use compression
-bun run db:backup --compress
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress
 
 # 4. Move backups to external storage
 mv ./backups/old-*.sqlite /mnt/external-drive/
@@ -672,11 +695,11 @@ mv ./backups/old-*.sqlite /mnt/external-drive/
 sha256sum ./backups/db_backup.sqlite
 
 # 2. Try previous backup
-bun run db:list-backups
-bun run db:restore ./backups/db_previous.sqlite
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/db_previous.sqlite
 
 # 3. Validate backup before restore
-bun run db:restore --validate-before ./backups/db_backup.sqlite
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore --validate-before ./backups/db_backup.sqlite
 ```
 
 ### Problem: Server Doesn't Reflect Restored Data
@@ -696,7 +719,7 @@ pm2 restart bun-graph-db
 
 # If running manually:
 # Stop the server (Ctrl+C) and run:
-bun run dev
+pnpm run dev
 ```
 
 ## ⚙️ Automation (Optional)
@@ -713,12 +736,12 @@ If you need automated scheduled backups, here are common approaches:
 crontab -e
 
 # Add this line
-0 2 * * * cd /path/to/bun-graph-db && bun run db:backup --compress --validate
+0 2 * * * cd /path/to/bun-graph-db && pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
 ```
 
 **Weekly cleanup on Sundays**:
 ```bash
-0 3 * * 0 cd /path/to/bun-graph-db && bun run db:cleanup --max-backups 10
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) 0 3 * * 0 cd /path/to/bun-graph-db && db:cleanup --max-backups 10
 ```
 
 ### Windows: Task Scheduler
@@ -726,8 +749,8 @@ crontab -e
 **Create backup script** (`backup-task.ps1`):
 ```powershell
 cd C:\path\to\bun-graph-db
-bun run db:backup --compress --validate
-bun run db:cleanup --max-backups 10
+pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 10
 ```
 
 **Schedule in Task Scheduler**:
@@ -748,7 +771,7 @@ Description=Database Backup
 Type=oneshot
 User=your-user
 WorkingDirectory=/path/to/bun-graph-db
-ExecStart=/usr/bin/bun run db:backup --compress --validate
+ExecStart=/usr/bin/env pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
 ```
 
 **Create timer file** (`/etc/systemd/system/db-backup.timer`):
@@ -801,9 +824,9 @@ See [Backup Architecture](../architecture/BACKUP_RESTORE_ARCHITECTURE.md) for co
 If you encounter issues not covered in this guide:
 
 1. Check server logs: `tail -f /var/log/bun-graph-db.log`
-2. Run health check: `bun run db:stats`
+2. Run health check: `# (제거된 레거시 명령; 현재는 pnpm run cli -- backup/restore 사용) db:stats`
 3. Verify database integrity: `sqlite3 ./data/bun-graph-db.sqlite "PRAGMA integrity_check;"`
-4. Review backup metrics: `bun run db:stats`
+4. Review backup metrics: `# (제거된 레거시 명령; 현재는 pnpm run cli -- backup/restore 사용) db:stats`
 5. Check disk space: `df -h .`
 
 ---

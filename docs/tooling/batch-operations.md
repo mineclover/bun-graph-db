@@ -2,6 +2,9 @@
 
 **Complete guide to mass template operations with variable arrays and 100% success rate validation.**
 
+> [!NOTE]
+> This document contains legacy reference workflows from the Bun-era CLI. For current Node 26 LTS / `pnpm` equivalents, see [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](./scripts.md), the [MCP README](../mcp/README.md), and the `graph-memory` CLI.
+
 ## Overview
 
 The Batch Operations System enables efficient mass manipulation of GraphQL templates through variable arrays, supporting create, update, and delete operations with comprehensive error handling and rollback capabilities.
@@ -45,7 +48,7 @@ interface BatchResult {
 ### 1. Basic Batch Test
 ```bash
 # Run comprehensive batch operations test
-bun run batch:test
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) batch:test
 
 # Expected output:
 # 🎯 CREATE: 5/5 successful (100% success rate)
@@ -57,7 +60,7 @@ bun run batch:test
 ### 2. Interactive Batch Manager
 ```bash
 # Launch interactive batch manager
-bun run batch:manager
+# (제거된 레거시 명령; 현재는 scripts.md 참고) batch:manager
 
 # Automatically finds templates by tags and patterns
 # Executes batch operations with progress monitoring
@@ -272,7 +275,7 @@ async function updateTemplatesByPattern(pattern: string, newTags: string[]) {
 ### 1. Automated Batch Testing
 ```bash
 # Run comprehensive batch operations test
-bun run batch:test
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) batch:test
 
 # Expected validation output:
 # 🎯 CREATE: 5/5 successful (100% success rate)
@@ -284,9 +287,9 @@ bun run batch:test
 ### 2. Pipeline Integration
 ```bash
 # Integrate batch operations with pipeline
-bun run pipeline:test          # Includes batch operation validation
-bun run pipeline:deploy        # Full deployment with batch testing
-bun run report:system          # System health with batch metrics
+# (제거된 레거시 명령; 현재는 pnpm run check:static 사용) pipeline:test          # Includes batch operation validation
+# (제거된 레거시 명령; 현재는 pnpm run build 사용) pipeline:deploy        # Full deployment with batch testing
+# (제거된 레거시 명령; 현재는 pnpm run qa:hub:report 사용) report:system          # System health with batch metrics
 ```
 
 ## Best Practices

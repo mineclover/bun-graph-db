@@ -2,6 +2,9 @@
 
 A comprehensive system for selective table package export/import with dependency resolution and auto-generated templates, implementing the requirements from Feature Specification: Table-Based Data Export/Import System ([ExportTablePackageUseCase.ts](../../src/application/use-cases/table-packages/ExportTablePackageUseCase.ts), [BatchImportTablePackagesUseCase.ts](../../src/application/use-cases/table-packages/BatchImportTablePackagesUseCase.ts)).
 
+> [!NOTE]
+> This document contains legacy reference workflows from the Bun-era CLI. For current Node 26 LTS / `pnpm` equivalents, see [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](./scripts.md), the [MCP README](../mcp/README.md), and the `graph-memory` CLI.
+
 ## Overview
 
 The Table Package System allows you to:
@@ -52,44 +55,45 @@ interface TablePackageFormat {
 
 ```bash
 # Export a single table
-bun run table:export users --output ./packages/users.json
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:export users --output ./packages/users.json
 
 # Import a table package
-bun run table:import ./packages/users.json --conflict rename
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:import ./packages/users.json --conflict rename
 
 # Batch export multiple tables
-bun run table:batch-export users posts comments --output-dir ./packages
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:batch-export users posts comments --output-dir ./packages
 
 # Batch import multiple packages
-bun run table:batch-import ./packages/*.json --conflict overwrite
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:batch-import ./packages/*.json --conflict overwrite
 ```
 
 ### Advanced Operations
 
 ```bash
 # Analyze table dependencies
-bun run table:analyze-deps users
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:analyze-deps users
 
 # Resolve import order for multiple tables
-bun run table:resolve-order users posts comments
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:resolve-order users posts comments
 
 # Generate CRUD templates for a table
-bun run table:generate-templates users --no-delete
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:generate-templates users --no-delete
 
 # Validate a package before import
-bun run table:validate ./packages/users.json
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:validate ./packages/users.json
 ```
 
 ### Export Options
 
 ```bash
 # Export with specific options
-bun run table:export users \
-  --output ./packages/users.json \
-  --no-data \
-  --statistics \
-  --no-dependencies \
-  --compact
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용)
+# table:export users \
+#   --output ./packages/users.json \
+#   --no-data \
+#   --statistics \
+#   --no-dependencies \
+#   --compact
 ```
 
 Available export options:
@@ -105,11 +109,12 @@ Available export options:
 
 ```bash
 # Import with conflict resolution
-bun run table:import ./packages/users.json \
-  --conflict rename \
-  --prefix imported_ \
-  --no-validate \
-  --no-generate
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용)
+# table:import ./packages/users.json \
+#   --conflict rename \
+#   --prefix imported_ \
+#   --no-validate \
+#   --no-generate
 ```
 
 Available import options:
@@ -290,7 +295,7 @@ The system automatically resolves table dependencies to ensure correct import or
 
 ```bash
 # Analyze dependencies for a specific table
-bun run table:analyze-deps users
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:analyze-deps users
 ```
 
 Output:
@@ -317,7 +322,7 @@ Depth: 1
 
 ```bash
 # Resolve import order for multiple tables
-bun run table:resolve-order users posts comments user_roles
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:resolve-order users posts comments user_roles
 ```
 
 Output:
@@ -379,7 +384,7 @@ For each imported table, the system generates:
 
 Example generated templates:
 ```bash
-bun run table:generate-templates users
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:generate-templates users
 ```
 
 Output:
@@ -414,7 +419,7 @@ When importing tables that already exist, the system provides several conflict r
 ### Example: Rename Strategy
 
 ```bash
-bun run table:import ./packages/users.json --conflict rename --prefix imported_
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:import ./packages/users.json --conflict rename --prefix imported_
 ```
 
 This will:
@@ -541,32 +546,32 @@ mutation ImportFromFile {
 
 ```bash
 # 1. Analyze dependencies
-bun run table:analyze-deps users
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:analyze-deps users
 
 # 2. Export table with dependencies
-bun run table:export users --output ./backup/users.json --statistics
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:export users --output ./backup/users.json --statistics
 
 # 3. Validate the exported package
-bun run table:validate ./backup/users.json
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:validate ./backup/users.json
 
 # 4. Import to different environment
-bun run table:import ./backup/users.json --conflict rename --prefix prod_
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:import ./backup/users.json --conflict rename --prefix prod_
 
 # 5. Generate additional templates if needed
-bun run table:generate-templates prod_users --batch
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:generate-templates prod_users --batch
 ```
 
 ### Batch Migration Example
 
 ```bash
 # 1. Resolve import order
-bun run table:resolve-order users posts comments notifications
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:resolve-order users posts comments notifications
 
 # 2. Export all tables
-bun run table:batch-export users posts comments notifications --output-dir ./migration
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:batch-export users posts comments notifications --output-dir ./migration
 
 # 3. Import to new system
-bun run table:batch-import ./migration/*.json --conflict overwrite --no-session
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:batch-import ./migration/*.json --conflict overwrite --no-session
 ```
 
 ## Error Troubleshooting
@@ -574,7 +579,7 @@ bun run table:batch-import ./migration/*.json --conflict overwrite --no-session
 ### Common Issues
 
 1. **Circular Dependencies**
-   - Use `table:analyze-deps` to identify circular references
+   - Use `# (제거된 레거시 명령; 현재는 GraphQL API 및 scripts.md 참고) table:analyze-deps` to identify circular references
    - Break cycles by importing base tables first
 
 2. **Missing Dependencies**
@@ -599,7 +604,7 @@ Enable detailed logging:
 ```bash
 # Set log level for debugging
 export LOG_LEVEL=debug
-bun run table:import ./packages/users.json --conflict overwrite
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 GraphQL API 사용) table:import ./packages/users.json --conflict overwrite
 ```
 
 This system provides a comprehensive solution for table-based data migration, backup, and sharing while maintaining data integrity and providing powerful automation features.

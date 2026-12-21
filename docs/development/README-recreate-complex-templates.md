@@ -1,5 +1,8 @@
 # Template Recreation Script
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. `scripts/recreate-complex-templates.ts` 스크립트는 현재 저장소에 존재하지 않습니다. 현재 Node 26 LTS / `pnpm` 환경의 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 ## 개요
 
 `recreate-complex-templates.ts`는 GraphQL 스키마 변경으로 인해 재생성이 필요한 복잡한 템플릿들을 자동으로 업데이트하는 스크립트입니다.
@@ -92,10 +95,10 @@ mutation UpdateTodo($id: ID!, $input: UpdateNodeInput!) {
 
 ```bash
 # 스크립트 실행
-bun run scripts/recreate-complex-templates.ts
+# (제거된 레거시 명령; 현재는 pnpm 기반 워크플로 및 scripts.md 참고) scripts/recreate-complex-templates.ts
 
 # 또는
-./scripts/recreate-complex-templates.ts
+# ./scripts/recreate-complex-templates.ts
 ```
 
 ## 실행 과정
@@ -215,7 +218,7 @@ sqlite3 ./data/bun-graph-db.sqlite "
 
 ### 권한 오류 시
 ```bash
-chmod +x scripts/recreate-complex-templates.ts
+# (제거된 레거시 명령; 현재는 scripts.md 참고) chmod +x scripts/recreate-complex-templates.ts
 ```
 
 ### 데이터베이스 연결 오류 시

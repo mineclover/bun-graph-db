@@ -34,7 +34,7 @@ query BasicHealthCheck {
 # 🔍 Troubleshooting (문제해결)
 # ===================================================================
 # ❌ 연결 실패: 개발 서버가 실행 중인지 확인
-#    → bun run dev
+#    → pnpm run dev
 # ❌ database: false: SQLite 파일 권한 확인
 #    → 프로젝트 디렉토리 권한 점검
 # ❌ status: "unhealthy": 로그 확인 후 서버 재시작
