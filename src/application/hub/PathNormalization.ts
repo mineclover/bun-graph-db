@@ -41,7 +41,11 @@ function assertNoNullBytes(value: string, field: string): void {
 }
 
 function isAbsoluteUnified(unified: string): boolean {
-	return unified.startsWith("/") || /^[A-Za-z]:/.test(unified);
+	return unified.startsWith("/") || /^[A-Za-z]:\//.test(unified);
+}
+
+function hasWindowsDrivePrefix(unified: string): boolean {
+	return /^[A-Za-z]:/.test(unified);
 }
 
 /**
@@ -53,7 +57,10 @@ function assertNoWhitespaceWrappedEscape(raw: string): void {
 	const trimmed = raw.trim();
 	if (trimmed === raw || trimmed.length === 0) return;
 	const trimmedUnified = trimmed.replace(/\\/g, "/");
-	if (isAbsoluteUnified(trimmedUnified)) {
+	if (
+		isAbsoluteUnified(trimmedUnified) ||
+		hasWindowsDrivePrefix(trimmedUnified)
+	) {
 		throw new PathOutsideSpaceError(
 			`Path must be relative to the space: '${raw}'`,
 		);
@@ -84,7 +91,7 @@ export function normalizeRelativePath(raw: string): string {
 	assertNoNullBytes(value, "path");
 	assertNoWhitespaceWrappedEscape(value);
 	const unified = value.replace(/\\/g, "/");
-	if (isAbsoluteUnified(unified)) {
+	if (isAbsoluteUnified(unified) || hasWindowsDrivePrefix(unified)) {
 		throw new PathOutsideSpaceError(`Path must be relative to the space: '${raw}'`);
 	}
 	const segments: string[] = [];
@@ -107,8 +114,9 @@ export function joinRelativePath(base: string, child: string): string {
 	const normalizedBase = normalizeRelativePath(base);
 	const childValue = requireString(child, "path");
 	assertNoNullBytes(childValue, "path");
+	assertNoWhitespaceWrappedEscape(childValue);
 	const unified = childValue.replace(/\\/g, "/");
-	if (isAbsoluteUnified(unified)) {
+	if (isAbsoluteUnified(unified) || hasWindowsDrivePrefix(unified)) {
 		throw new PathOutsideSpaceError(`Path must be relative to the space: '${child}'`);
 	}
 	if (normalizedBase === "") return normalizeRelativePath(unified);
@@ -181,18 +189,36 @@ export function isAbsolutePathString(raw: string): boolean {
 interface ParsedAbsolutePath {
 	prefix: string;
 	segments: string[];
+	caseInsensitive: boolean;
 }
 
 function parseAbsolutePath(raw: string, field: string): ParsedAbsolutePath {
 	const value = requireString(raw, field);
 	assertNoNullBytes(value, field);
 	const unified = value.replace(/\\/g, "/");
-	const driveMatch = /^([A-Za-z]):/.exec(unified);
+	const driveMatch = /^([A-Za-z]):(\/.*)?$/.exec(unified);
 	let prefix: string;
 	let rest: string;
+	let caseInsensitive = false;
 	if (driveMatch) {
+		if (driveMatch[2] === undefined) {
+			throw new PathOutsideSpaceError(
+				`${field} must be an absolute path: '${raw}'`,
+			);
+		}
 		prefix = `${driveMatch[1]?.toUpperCase() ?? ""}:`;
 		rest = unified.slice(2);
+		caseInsensitive = true;
+	} else if (unified.startsWith("//")) {
+		const uncMatch = /^\/\/([^/]+)\/([^/]+)(\/.*)?$/.exec(unified);
+		if (!uncMatch) {
+			throw new PathOutsideSpaceError(
+				`${field} must be an absolute path: '${raw}'`,
+			);
+		}
+		prefix = `//${uncMatch[1] ?? ""}/${uncMatch[2] ?? ""}`;
+		rest = uncMatch[3] ?? "";
+		caseInsensitive = true;
 	} else if (unified.startsWith("/")) {
 		prefix = "/";
 		rest = unified;
@@ -208,12 +234,17 @@ function parseAbsolutePath(raw: string, field: string): ParsedAbsolutePath {
 		}
 		segments.push(part);
 	}
-	return { prefix, segments };
+	return { prefix, segments, caseInsensitive };
 }
 
 function formatAbsolutePath(parsed: ParsedAbsolutePath): string {
 	if (parsed.prefix === "/") {
 		return `/${parsed.segments.join("/")}`;
+	}
+	if (parsed.prefix.startsWith("//")) {
+		return parsed.segments.length === 0
+			? parsed.prefix
+			: `${parsed.prefix}/${parsed.segments.join("/")}`;
 	}
 	return `${parsed.prefix}/${parsed.segments.join("/")}`;
 }
@@ -226,7 +257,13 @@ function formatAbsolutePath(parsed: ParsedAbsolutePath): string {
 export function relativeFromRoot(rootPath: string, candidateAbs: string): string {
 	const root = parseAbsolutePath(rootPath, "rootPath");
 	const candidate = parseAbsolutePath(candidateAbs, "path");
-	if (root.prefix !== candidate.prefix) {
+	const rootPrefixKey = root.prefix.startsWith("//")
+		? root.prefix.toLowerCase()
+		: root.prefix;
+	const candidatePrefixKey = candidate.prefix.startsWith("//")
+		? candidate.prefix.toLowerCase()
+		: candidate.prefix;
+	if (rootPrefixKey !== candidatePrefixKey) {
 		throw new PathOutsideSpaceError(
 			`Path '${candidateAbs}' is outside space root '${rootPath}'`,
 		);
@@ -236,8 +273,18 @@ export function relativeFromRoot(rootPath: string, candidateAbs: string): string
 			`Path '${candidateAbs}' is outside space root '${rootPath}'`,
 		);
 	}
+	const caseInsensitive = root.caseInsensitive || candidate.caseInsensitive;
 	for (let i = 0; i < root.segments.length; i += 1) {
-		if (root.segments[i] !== candidate.segments[i]) {
+		const rootSegment = root.segments[i] ?? "";
+		const candidateSegment = candidate.segments[i] ?? "";
+		if (
+			(caseInsensitive
+				? rootSegment.toLowerCase()
+				: rootSegment) !==
+			(caseInsensitive
+				? candidateSegment.toLowerCase()
+				: candidateSegment)
+		) {
 			throw new PathOutsideSpaceError(
 				`Path '${candidateAbs}' is outside space root '${rootPath}'`,
 			);
@@ -248,5 +295,14 @@ export function relativeFromRoot(rootPath: string, candidateAbs: string): string
 
 /** Lexically normalizes an absolute path for comparisons and equality checks. */
 export function normalizeAbsolutePathForComparison(raw: string, field = "path"): string {
-	return formatAbsolutePath(parseAbsolutePath(raw, field));
+	const parsed = parseAbsolutePath(raw, field);
+	if (!parsed.caseInsensitive) return formatAbsolutePath(parsed);
+	const prefix = parsed.prefix.startsWith("//")
+		? parsed.prefix.toLowerCase()
+		: parsed.prefix;
+	return formatAbsolutePath({
+		...parsed,
+		prefix,
+		segments: parsed.segments.map((segment) => segment.toLowerCase()),
+	});
 }

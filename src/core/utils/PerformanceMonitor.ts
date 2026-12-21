@@ -127,6 +127,54 @@ export class PerformanceMonitor {
   }
 
   /**
+   * Record a metric with a pre-measured duration (for example forwarded from
+   * an HTTP request or hub telemetry callback) without starting a timer.
+   */
+  record(
+    operation: string,
+    durationMs: number,
+    details: {
+      success?: boolean
+      error?: string
+      metadata?: Record<string, unknown>
+    } = {},
+  ): PerformanceMetric {
+    const safeDuration =
+      Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : 0
+    const endedAt = performance.now()
+    const startedAt = endedAt - safeDuration
+    const success = details.success ?? true
+    if (!this.config.enabled) {
+      return {
+        operation,
+        durationMs: 0,
+        startedAt,
+        endedAt: startedAt,
+        success,
+        error: details.error,
+        metadata: details.metadata,
+      }
+    }
+    const metric: PerformanceMetric = {
+      operation,
+      durationMs: safeDuration,
+      startedAt,
+      endedAt,
+      success,
+      error: details.error,
+      metadata: details.metadata,
+    }
+    this.storeMetric(operation, metric)
+    if (
+      metric.durationMs > this.config.slowThresholdMs &&
+      this.config.onSlowOperation
+    ) {
+      this.config.onSlowOperation(metric)
+    }
+    return metric
+  }
+
+  /**
    * Measure a sync operation
    */
   measureSync<T>(operation: string, fn: () => T, metadata?: Record<string, unknown>): T {

@@ -147,14 +147,41 @@ export function computeVerdict(gates: GateMap, defects: DefectCounts): { verdict
 }
 function readGitCommitFromFs(root: string): string | null {
 	try {
-		const gitDir = join(root, ".git");
+		const dotGit = join(root, ".git");
+		let gitDir = dotGit;
+		try {
+			const pointer = readFileSync(dotGit, "utf8").trim();
+			if (pointer.startsWith("gitdir:")) {
+				gitDir = resolve(root, pointer.slice("gitdir:".length).trim());
+			}
+		} catch {
+			// A regular repository stores a directory at .git.
+		}
+		let commonDir = gitDir;
+		try {
+			const common = readFileSync(join(gitDir, "commondir"), "utf8").trim();
+			if (common.length > 0) commonDir = resolve(gitDir, common);
+		} catch {
+			// Non-worktree repositories share the same git directory.
+		}
 		const head = readFileSync(join(gitDir, "HEAD"), "utf8").trim();
 		if (!head.startsWith("ref:")) return /^[0-9a-f]{7,}$/i.test(head) ? head : null;
 		const ref = head.slice(4).trim();
-		const refPath = join(gitDir, ref);
-		if (existsSync(refPath)) return readFileSync(refPath, "utf8").trim() || null;
-		const line = readFileSync(join(gitDir, "packed-refs"), "utf8").split(/\r?\n/).find((entry) => entry.endsWith(` ${ref}`));
-		return line ? (line.split(" ")[0] ?? null) : null;
+		for (const directory of [gitDir, commonDir]) {
+			const refPath = join(directory, ref);
+			if (existsSync(refPath)) return readFileSync(refPath, "utf8").trim() || null;
+		}
+		for (const directory of [gitDir, commonDir]) {
+			try {
+				const line = readFileSync(join(directory, "packed-refs"), "utf8")
+					.split(/\r?\n/)
+					.find((entry) => entry.endsWith(` ${ref}`));
+				if (line) return line.split(" ")[0] ?? null;
+			} catch {
+				// Try the next directory.
+			}
+		}
+		return null;
 	} catch {
 		return null;
 	}

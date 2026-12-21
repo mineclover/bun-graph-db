@@ -2,7 +2,7 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-20"
+lastVerified: "2026-12-21"
 owner: "Bun Graph DB maintainers"
 sources:
   - docs/architecture/agent-hub-design.md
@@ -13,6 +13,8 @@ sources:
   - scripts/hub-benchmark-baseline.ts
   - scripts/benchmark-hotpaths.ts
   - scripts/test-lanes.ts
+  - src/presentation/http/StandaloneServer.ts
+  - .github/workflows/cross-platform.yml
   - docs/qa/baselines/hub-scan.baseline.json
   - docs/qa/baselines/hub-watch.baseline.json
   - docs/qa/baselines/hub-tree-10k.baseline.json
@@ -26,6 +28,8 @@ tests:
   - tests/unit/agent-hub-telemetry.test.ts
   - tests/unit/hub-benchmark-baseline.test.ts
   - tests/unit/benchmark-hotpaths.test.ts
+  - tests/unit/pm-observability.test.ts
+  - tests/unit/cross-platform-paths.test.ts
   - tests/comprehensive/agent-hub-load.test.ts
   - tests/comprehensive/agent-hub-watcher-soak.test.ts
   - tests/e2e/agent-hub-restart.e2e.test.ts
@@ -53,7 +57,7 @@ tests:
 | `SLI-08` | `HubTreeState` 1만 경로 라이브 갱신 주기 (p50 / p95) | 200회 혼합 이벤트(`write`/`claim`/`path`) | p50 ≤ 5ms, p95 ≤ 16ms | p50 ≤ 16ms, p95 ≤ 32ms | p50 > 16ms 또는 avg > 32ms | `scripts/benchmark-hub-board.ts` (`IMPLEMENTED`; 실측: p50 1.458~1.616ms, p95 8.55~16.648ms, avg 3.72~5.021ms) 및 `agent-hub-m4.test.ts` (실측: p50 1.442~2.18ms, p95 10.346~14.816ms) |
 | `SLI-09` | `/studio/hub` 1만 경로 DOM 행 가상화 상한 | 10,001 경로 전체 펼침 상태 브라우저 뷰포트 | DOM 행 ≤ 80 (총 요소 ≤ 200) | 81 ~ 150 | > 150 | `scripts/qa-hub-browser.ts` (`QA-08`, `IMPLEMENTED`; Chrome 실측: `maxDomRows: 46`) |
 | `SLI-10` | 브라우저 스크롤/갱신 프레임 드롭률 | 비스로틀 포그라운드 탭, 1만 경로 60Hz 스크롤 | >25ms 드롭 ≤ 5%, Long Task(>50ms) 0건 | 5~15% | > 15% 또는 Long Task ≥ 3건 | `scripts/qa-hub-browser.ts` (`QA-08`, `IMPLEMENTED`; Chrome 실측: `rafDropRate: 0`, `rafFrameCount: 99`, `p95FrameDeltaMs: 16.8ms`, Long Task 0건) |
-| `SLI-11` | 이벤트 발생→보기 반영 지연 (p95) | 서버 `WorkspaceEventBus` → SSE → DOM `rAF` | ≤ 200ms | 201 ~ 500ms | > 500ms | `PM-09` (`PARTIAL`; `eventToApplyStats()` 500샘플 링 버퍼 구현·테스트, UI 진단 드로어 미연결) |
+| `SLI-11` | 이벤트 발생→보기 반영 지연 (p95) | 서버 `WorkspaceEventBus` → SSE → DOM `rAF` | ≤ 200ms | 201 ~ 500ms | > 500ms | `PM-09` (`IMPLEMENTED`; `eventToApplyStats()` 500샘플 링 버퍼와 `/studio/hub` 진단 드로어가 `count`·`p50Ms`·`p95Ms`·`maxMs`·SLI-11 Pass/Warn/Fail/`-`를 표시, `tests/unit/pm-observability.test.ts` 검증) |
 | `SLI-12` | 50 동시 에이전트 경합 무결성 | `plan`/`claim`/`check`/`complete` 동시 부하 | 원자성 위반 0건, `SQLITE_BUSY` 0건, p95 ≤ 100ms | p95 101 ~ 250ms | 위반 ≥ 1건 또는 오류율 > 0% | `QA-07` (`IMPLEMENTED`; `tests/comprehensive/agent-hub-load.test.ts` 실측: 50 agents, 476 ops, p95 2.675ms, max 12.115ms, errors 0) |
 | `SLI-13` | 중첩 공간 공유 OS 감시자 비율 | 루트 + N개 하위 공간 | `activeOsWatchers === 1`, `reusedWatchers === N` | — | > 1 | `agent-hub-m5.test.ts` (`IMPLEMENTED`) |
 | `SLI-14` | 허브 다운 시 훅 fail-open 성공률 | 연결 불가 포트/타임아웃 | 100% exit 0 (명시 `failClosed` 제외) | — | < 100% | `agent-hub-m3.test.ts` (`IMPLEMENTED`) |
@@ -84,6 +88,8 @@ tests:
 | `G4` | 원자성 · 수명주기 · 복구 | 다중 경로 claim 롤백, TTL 만료, `SessionEnd` 일괄 abort, `close`/`dispose`, `require_lease` 업그레이드 | 부분 claim·롤백 이벤트 유출 0건, 잔류 타이머/감시자 0건 |
 | `G5` | MCP · Hook · Git 규약 | `pnpm run check:mcp-spec` · `bin/agent-hub-hook` · `scripts/hub-pre-commit` 테스트 | `enforce` 차단 및 `holderId` 사유 출력, 오프라인 fail-open 100%, `tools/list` 스키마/annotation 완전성 |
 | `G6` | UI 가상화 · 성능 기준선 | `scripts/benchmark-hub-scan.ts` · `scripts/benchmark-hub-watch.ts` · `scripts/benchmark-hub-board.ts` · `pnpm run benchmark:hotpaths:enforce` · `agent-hub-m4.test.ts` + 실브라우저 `/studio/hub` 점검 (+ `QA-08`) | 접힌 디렉터리 하위 충돌 롤업 표시, 1만 경로 DOM 행 ≤ 80, 콘솔 오류 0건, 기준선 비교 실패 0건, `SLI-01..SLI-12` 실패 0건 |
+
+교차 플랫폼 검증(`QA-13`, `PARTIAL`)은 [.github/workflows/cross-platform.yml](../../.github/workflows/cross-platform.yml)의 Ubuntu·macOS·Windows 매트릭스에서 `check:docs`, `typecheck`, 훅 구문 검사, `cross-platform-paths`·허브·관측성 테스트를 실행하고, [tests/unit/cross-platform-paths.test.ts](../../tests/unit/cross-platform-paths.test.ts)가 Windows 드라이브/UNC 경로와 훅·`pre-commit` 서브프로세스를 검증한다. 로컬 macOS 검증까지 완료된 상태이며, 원격 GitHub Actions의 Ubuntu/Windows 실행 결과는 푸시 후 확인한다.
 
 ---
 

@@ -22,7 +22,11 @@ import {
 	type LogFilter,
 } from "../occupancy/OccupancyBoardState.js";
 import {
+	eventToApplySliLabel,
+	eventToApplySliStatus,
 	type FlatTreeRow,
+	formatEventToApplyDiagnostic,
+	formatEventToApplyMs,
 	type HubBoardSnapshot,
 	type HubTreeLogEntry,
 	HubTreeState,
@@ -174,6 +178,10 @@ class HubTreeViewer {
 	private renderedFocus: string | null = null;
 	private renderedSearch = "";
 	private rowSlots: RowSlot[] = [];
+	private diagnosticsOpen = false;
+	private streamState: "connecting" | "live" | "offline" = "offline";
+	private streamLabel = "연결 대기";
+	private readonly diagnosticsValues = new Map<string, HTMLElement>();
 
 	private readonly statusEl = el("span", "hub-status", "연결 대기");
 	private readonly footerStatusEl = el("span", "hub-status", "연결 대기");
@@ -195,6 +203,13 @@ class HubTreeViewer {
 	private readonly logConflictButton = el("button", "hub-seg", "충돌만");
 	private readonly logPauseButton = el("button", "hub-toggle", "일시정지");
 	private readonly logQueuedEl = el("span", "hub-log-queued");
+	private readonly diagnosticsButton = el(
+		"button",
+		"hub-toggle hub-diagnostics-toggle",
+		"진단",
+	);
+	private readonly diagnosticsPanel = el("section", "hub-diagnostics");
+	private readonly diagnosticsSummaryEl = el("p", "hub-diag-summary");
 
 	constructor(private readonly root: HTMLElement) {}
 
@@ -208,6 +223,7 @@ class HubTreeViewer {
 		window.setInterval(() => {
 			this.followActivity();
 			if (this.state.prune()) this.scheduleRender();
+			if (this.diagnosticsOpen) this.scheduleRender();
 			if (this.target && this.target.untilMs < Date.now()) {
 				this.target = null;
 				this.scheduleRender(true);
@@ -413,12 +429,66 @@ class HubTreeViewer {
 		side.append(agentsWrap, logWrap);
 		main.append(grid, side);
 
+		this.diagnosticsButton.type = "button";
+		this.diagnosticsButton.dataset.role = "diagnostics-toggle";
+		this.diagnosticsButton.setAttribute("aria-expanded", "false");
+		this.diagnosticsButton.setAttribute(
+			"aria-controls",
+			"hub-diagnostics-panel",
+		);
+		this.diagnosticsButton.title =
+			"이벤트→보기 지연과 실시간 상태 진단을 엽니다.";
+		this.diagnosticsButton.addEventListener("click", () => {
+			this.setDiagnosticsOpen(!this.diagnosticsOpen);
+		});
+
+		this.diagnosticsPanel.id = "hub-diagnostics-panel";
+		this.diagnosticsPanel.dataset.role = "diagnostics-panel";
+		this.diagnosticsPanel.setAttribute("role", "region");
+		this.diagnosticsPanel.setAttribute("aria-label", "진단 정보");
+		this.diagnosticsPanel.hidden = true;
+		const diagTitle = el("h2", "hub-diag-title", "진단");
+		this.diagnosticsSummaryEl.dataset.role = "diagnostics-event-latency";
+		const diagGrid = el("dl", "hub-diag-grid");
+		for (const [label, role] of [
+			["count", "diagnostics-count"],
+			["p50Ms", "diagnostics-p50"],
+			["p95Ms", "diagnostics-p95"],
+			["maxMs", "diagnostics-max"],
+			["SLI-11", "diagnostics-sli11"],
+			["stream", "diagnostics-stream"],
+			["eventCursor", "diagnostics-cursor"],
+			["eventCount", "diagnostics-event-count"],
+			["space", "diagnostics-space"],
+			["nodes", "diagnostics-nodes"],
+			["claims", "diagnostics-claims"],
+			["plans", "diagnostics-plans"],
+			["locks", "diagnostics-locks"],
+			["untracked", "diagnostics-untracked"],
+		] as const) {
+			const value = el("span", "hub-diag-value");
+			value.dataset.role = role;
+			this.diagnosticsValues.set(role, value);
+			const valueCell = el("dd");
+			valueCell.append(value);
+			diagGrid.append(el("dt", undefined, label), valueCell);
+		}
+		this.diagnosticsPanel.append(
+			diagTitle,
+			this.diagnosticsSummaryEl,
+			diagGrid,
+		);
+
 		const statusbar = el("footer", "hub-statusbar");
-		statusbar.append(this.statsEl, this.footerStatusEl);
+		statusbar.append(
+			this.statsEl,
+			this.diagnosticsButton,
+			this.footerStatusEl,
+		);
 
 		this.tip.hidden = true;
 		app.append(top, main, statusbar);
-		this.root.replaceChildren(app, this.tip);
+		this.root.replaceChildren(app, this.diagnosticsPanel, this.tip);
 	}
 
 	private openSelectedSpace(): void {
@@ -580,10 +650,90 @@ class HubTreeViewer {
 	}
 
 	private setStatus(state: "connecting" | "live" | "offline", label: string): void {
+		this.streamState = state;
+		this.streamLabel = label;
 		this.statusEl.dataset.state = state;
 		this.statusEl.textContent = label;
 		this.footerStatusEl.dataset.state = state;
 		this.footerStatusEl.textContent = label;
+		if (this.diagnosticsOpen) this.scheduleRender();
+	}
+
+	private setDiagnosticsOpen(open: boolean): void {
+		if (this.diagnosticsOpen === open) return;
+		this.diagnosticsOpen = open;
+		this.diagnosticsButton.setAttribute("aria-expanded", String(open));
+		this.diagnosticsPanel.hidden = !open;
+		if (open) {
+			this.renderDiagnostics();
+			this.scheduleRender();
+		}
+	}
+
+	private setDiagnosticValue(role: string, text: string): void {
+		const node = this.diagnosticsValues.get(role);
+		if (node && node.textContent !== text) node.textContent = text;
+	}
+
+	private renderDiagnostics(): void {
+		const stats = this.state.eventToApplyStats();
+		const status = eventToApplySliStatus(stats);
+		const sliLabel = eventToApplySliLabel(status);
+		this.diagnosticsSummaryEl.textContent =
+			formatEventToApplyDiagnostic(stats);
+		this.diagnosticsPanel.dataset.sli11 = status;
+		this.setDiagnosticValue("diagnostics-count", String(stats.count));
+		this.setDiagnosticValue(
+			"diagnostics-p50",
+			formatEventToApplyMs(stats.p50Ms),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-p95",
+			formatEventToApplyMs(stats.p95Ms),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-max",
+			formatEventToApplyMs(stats.maxMs),
+		);
+		this.setDiagnosticValue("diagnostics-sli11", sliLabel);
+		const sliNode = this.diagnosticsValues.get("diagnostics-sli11");
+		if (sliNode) sliNode.dataset.state = status;
+		this.setDiagnosticValue(
+			"diagnostics-stream",
+			`${this.streamLabel} (${this.streamState})`,
+		);
+		this.setDiagnosticValue(
+			"diagnostics-cursor",
+			String(this.state.eventCursor),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-event-count",
+			String(this.state.eventCount),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-space",
+			this.state.tableLabel || this.spaceKey || "-",
+		);
+		this.setDiagnosticValue(
+			"diagnostics-nodes",
+			String(this.state.nodeCount),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-claims",
+			String(this.state.activeClaims().length),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-plans",
+			String(this.state.activePlans().length),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-locks",
+			String(this.state.activeLocks().length),
+		);
+		this.setDiagnosticValue(
+			"diagnostics-untracked",
+			String(this.state.untrackedCount),
+		);
 	}
 
 	private showEmpty(message: string): void {
@@ -619,6 +769,7 @@ class HubTreeViewer {
 			this.renderedFocus = this.focusAgent;
 			this.renderedSearch = this.state.searchQuery;
 		}
+		if (this.diagnosticsOpen) this.renderDiagnostics();
 	}
 
 	private applySearch(): void {
@@ -1049,12 +1200,19 @@ class HubTreeViewer {
 			return;
 		}
 		this.lastFollowMs = nowMs;
+		const targetTop = Math.max(
+			0,
+			center * ROW_H - this.scroller.clientHeight / 2,
+		);
+		const jumpPx = Math.abs(targetTop - this.scroller.scrollTop);
 		const reduceMotion = window.matchMedia(
 			"(prefers-reduced-motion: reduce)",
 		).matches;
+		const useInstant =
+			reduceMotion || jumpPx > Math.max(this.scroller.clientHeight * 2, 1);
 		this.scroller.scrollTo({
-			top: Math.max(0, center * ROW_H - this.scroller.clientHeight / 2),
-			behavior: reduceMotion ? "auto" : "smooth",
+			top: targetTop,
+			behavior: useInstant ? "instant" : "smooth",
 		});
 	}
 
@@ -1066,10 +1224,10 @@ class HubTreeViewer {
 		this.state.expandAncestors(path);
 		const index = this.state.indexOfPath(path);
 		if (index === null) return;
-		this.scroller.scrollTop = Math.max(
-			0,
-			index * ROW_H - this.scroller.clientHeight / 2,
-		);
+		this.scroller.scrollTo({
+			top: Math.max(0, index * ROW_H - this.scroller.clientHeight / 2),
+			behavior: "instant",
+		});
 		this.target = { path, untilMs: Date.now() + 2_500 };
 		this.scheduleRender(true);
 	}

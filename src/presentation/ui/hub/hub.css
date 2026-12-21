@@ -220,6 +220,7 @@ body {
 .hub-scroll {
 	min-width: 0;
 	overflow: auto;
+	overflow-anchor: none;
 	position: relative;
 	min-height: 0;
 }
@@ -665,7 +666,79 @@ body {
 }
 
 .hub-statusbar .hub-status {
+	margin-left: 0;
+}
+
+.hub-diagnostics-toggle {
 	margin-left: auto;
+	padding: 1px 8px;
+	line-height: 1.2;
+}
+
+.hub-diagnostics {
+	position: fixed;
+	right: 16px;
+	bottom: 48px;
+	z-index: 8;
+	width: min(380px, calc(100vw - 32px));
+	max-height: min(60vh, 460px);
+	overflow: auto;
+	padding: 10px 12px;
+	border: 1px solid var(--hub-border-strong);
+	border-radius: 8px;
+	background: var(--hub-surface);
+	box-shadow: 0 6px 20px rgba(0, 0, 0, 0.18);
+	font-size: 12px;
+}
+
+.hub-diagnostics[hidden] {
+	display: none;
+}
+
+.hub-diag-title {
+	margin: 0 0 6px;
+	font-size: 12px;
+	font-weight: 600;
+	color: var(--hub-muted);
+}
+
+.hub-diag-summary {
+	margin: 0 0 8px;
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+}
+
+.hub-diag-grid {
+	display: grid;
+	grid-template-columns: auto minmax(0, 1fr);
+	gap: 2px 12px;
+	margin: 0;
+}
+
+.hub-diag-grid dt {
+	color: var(--hub-muted);
+}
+
+.hub-diag-grid dd {
+	margin: 0;
+	text-align: right;
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+}
+
+.hub-diag-value[data-state="pass"] {
+	color: var(--hub-ok);
+	font-weight: 600;
+}
+
+.hub-diag-value[data-state="warn"] {
+	color: var(--hub-warn);
+	font-weight: 600;
+}
+
+.hub-diag-value[data-state="fail"] {
+	color: var(--hub-block);
+	font-weight: 600;
 }
 
 .hub-tip {

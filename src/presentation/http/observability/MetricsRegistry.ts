@@ -1,3 +1,5 @@
+import type { PerformanceMonitor } from "@/core/utils/PerformanceMonitor.js";
+
 export type HttpSurfaceKind =
 	| "rest"
 	| "graphql"
@@ -13,6 +15,7 @@ export interface HttpMetricTelemetry {
 	status: number;
 	durationMs: number;
 	isMutation?: boolean;
+	route?: string;
 }
 
 export type HubCheckDecision = "allow" | "warn" | "deny";
@@ -87,6 +90,26 @@ export interface HubDurationHistogram {
 	buckets: Record<string, number>;
 }
 
+export interface SlowOperationEntry {
+	operation: string;
+	durationMs: number;
+	success: boolean;
+	endedAt: number;
+}
+
+export interface SlowOperationsSnapshot {
+	totalCount: number;
+	slowThresholdMs: number;
+	recent: SlowOperationEntry[];
+}
+
+export interface RuntimeMetricsSnapshot {
+	processResidentMemoryBytes?: number;
+	eventLoopLagMs?: number;
+	sqliteWalSizeBytes?: number;
+	sqliteWalCheckpointDurationMs?: number;
+}
+
 export interface HubMetricsJsonSnapshot {
 	checkDecisions: Record<HubCheckDecision, number>;
 	hookLatencyMs: HubDurationHistogram;
@@ -116,6 +139,7 @@ export interface HubMetricsJsonSnapshot {
 	watchedSpaces?: number;
 	osWatchers?: number;
 	reusedWatchers?: number;
+	pendingUntrackedTimers?: number;
 }
 
 export interface SseMetricsJsonSnapshot {
@@ -132,6 +156,7 @@ export interface MetricsJsonSnapshot {
 	httpBySurface: Record<string, number>;
 	httpByStatus: Record<string, number>;
 	authDecisions: Record<string, number>;
+	httpRouteDurationMs: Record<string, HubDurationHistogram>;
 	durationMs: {
 		count: number;
 		sum: number;
@@ -140,6 +165,8 @@ export interface MetricsJsonSnapshot {
 	hub: HubMetricsJsonSnapshot;
 	sse: SseMetricsJsonSnapshot;
 	activeTokens?: number;
+	slowOperations?: SlowOperationsSnapshot;
+	runtime?: RuntimeMetricsSnapshot;
 }
 
 export interface MetricsExtraGauges {
@@ -151,9 +178,52 @@ export interface MetricsExtraGauges {
 	hubWatchedSpaces?: number;
 	hubOsWatchers?: number;
 	hubReusedWatchers?: number;
+	hubPendingUntrackedTimers?: number;
+	processResidentMemoryBytes?: number;
+	eventLoopLagMs?: number;
+	sqliteWalSizeBytes?: number;
+	sqliteWalCheckpointDurationMs?: number;
 }
 
 const DURATION_BUCKETS = [5, 10, 25, 50, 100, 250, 500, 1000, 5000] as const;
+const SLOW_OPERATION_RECENT_LIMIT = 20;
+const EXACT_HTTP_ROUTE_TEMPLATES: ReadonlySet<string> = new Set([
+	"/api/hub/spaces",
+	"/api/hub/board",
+	"/api/hub/tree",
+	"/api/hub/events",
+	"/api/hub/plan",
+	"/api/hub/claim",
+	"/api/hub/heartbeat",
+	"/api/hub/complete",
+	"/api/hub/abort",
+	"/api/hub/check",
+	"/api/hub/context",
+	"/api/hub/report-write",
+	"/api/hub/hook-telemetry",
+	"/api/hub/anchors",
+	"/api/workspace/events",
+	"/api/workspace/board",
+	"/api/workspace/board/rows",
+	"/graphql",
+	"/mcp",
+	"/studio/hub",
+	"/studio/occupancy",
+	"/studio",
+	"/studio/asset",
+	"/health",
+	"/api/health",
+	"/metrics",
+	"/api/audit-log",
+]);
+const STATIC_STUDIO_ASSET_ROUTES: ReadonlySet<string> = new Set([
+	"/studio.css",
+	"/studio.js",
+	"/studio/hub.css",
+	"/studio/hub.js",
+	"/studio/occupancy.css",
+	"/studio/occupancy.js",
+]);
 
 interface MutableHistogram {
 	count: number;
@@ -341,6 +411,42 @@ export function classifyHttpSurface(pathname: string): HttpSurfaceKind {
 }
 
 /**
+ * Maps any request pathname onto a bounded route template so route labels
+ * never carry raw dynamic identifiers or attacker-controlled paths. Known
+ * endpoints keep exact templates, static studio assets collapse to
+ * `/studio/asset`, and everything else becomes `/other`. The function is
+ * idempotent over its own output.
+ */
+export function normalizeHttpRouteTemplate(pathname: string): string {
+	if (typeof pathname !== "string") return "/other";
+	const raw = pathname.trim();
+	if (raw.length === 0 || raw.includes("\0")) return "/other";
+	const path = raw.length > 1 ? raw.replace(/\/+$/, "") : raw;
+	if (path.length === 0) return "/other";
+	if (STATIC_STUDIO_ASSET_ROUTES.has(path)) return "/studio/asset";
+	if (EXACT_HTTP_ROUTE_TEMPLATES.has(path)) return path;
+	if (/^\/api\/hub\/spaces\/[^/]+$/.test(path)) {
+		return "/api/hub/spaces/:space";
+	}
+	if (/^\/api\/workspace\/[^/]+$/.test(path)) {
+		return "/api/workspace/:action";
+	}
+	if (/^\/api\/concurrency\/[^/]+$/.test(path)) {
+		return "/api/concurrency/:action";
+	}
+	if (/^\/api\/nodes\/[^/]+$/.test(path)) return "/api/nodes/:id";
+	if (/^\/api\/tables\/[^/]+$/.test(path)) return "/api/tables/:id";
+	if (/^\/api\/attributes\/tables\/[^/]+$/.test(path)) {
+		return "/api/attributes/tables/:tableId";
+	}
+	if (/^\/api\/relations\/[^/]+$/.test(path)) {
+		return "/api/relations/:id";
+	}
+	if (/^\/sub\/[^/]+\/mcp$/.test(path)) return "/sub/:tableId/mcp";
+	return "/other";
+}
+
+/**
  * Zero-dependency Prometheus + JSON observability registry portable across Node, Web, and Workers.
  */
 export class MetricsRegistry {
@@ -350,6 +456,7 @@ export class MetricsRegistry {
 	private httpMutationsTotal = 0;
 	private readonly httpBySurface = new Map<string, number>();
 	private readonly httpByStatus = new Map<string, number>();
+	private readonly httpRouteDuration = new Map<string, MutableHistogram>();
 	private readonly authDecisions = new Map<string, number>();
 	private durationCount = 0;
 	private durationSum = 0;
@@ -405,6 +512,11 @@ export class MetricsRegistry {
 		["abort", 0],
 	]);
 	private readonly sseEventsSentTotal = new Map<string, number>();
+	private performanceMonitor: PerformanceMonitor | null = null;
+	private slowThresholdMs: number | undefined;
+	private slowOperationsTotal = 0;
+	private readonly slowOperationRecent: SlowOperationEntry[] = [];
+	private lastSqliteWalCheckpointDurationMs: number | undefined;
 
 	recordHttpRequest(telemetry: HttpMetricTelemetry): void {
 		this.httpRequestsTotal += 1;
@@ -438,6 +550,14 @@ export class MetricsRegistry {
 				);
 			}
 		}
+
+		const route = normalizeHttpRouteTemplate(telemetry.route ?? "/other");
+		let routeHistogram = this.httpRouteDuration.get(route);
+		if (!routeHistogram) {
+			routeHistogram = createHistogram();
+			this.httpRouteDuration.set(route, routeHistogram);
+		}
+		observeHistogram(routeHistogram, ms);
 	}
 
 	recordAuthDecision(outcome: "allowed" | "denied", code?: string): void {
@@ -639,8 +759,20 @@ export class MetricsRegistry {
 		outcome: "ok" | "error" | string,
 		durationMs: number,
 	): void {
+		const normalizedTool =
+			typeof tool === "string" && tool.trim().length > 0
+				? tool.trim()
+				: "unknown";
 		this.recordHubMcpToolCall(tool, outcome);
 		this.recordHubMcpToolDuration(tool, durationMs);
+		if (this.performanceMonitor) {
+			this.recordOperationTiming(
+				`mcp.tool.${normalizedTool}`,
+				durationMs,
+				outcome === "ok",
+				{ tool: normalizedTool, outcome },
+			);
+		}
 	}
 
 	recordSseClientConnected(): void {
@@ -668,6 +800,107 @@ export class MetricsRegistry {
 		);
 	}
 
+	/**
+	 * Opt-in adapter attaching a bounded in-memory `PerformanceMonitor` for
+	 * detailed operation timings and slow-operation capture. Passing `null`
+	 * detaches the monitor and clears captured slow-operation state so the
+	 * registry returns to its low-overhead aggregate-only mode.
+	 */
+	attachPerformanceMonitor(
+		monitor: PerformanceMonitor | null,
+		options?: { slowThresholdMs?: number },
+	): void {
+		this.slowOperationsTotal = 0;
+		this.slowOperationRecent.length = 0;
+		if (!monitor) {
+			this.performanceMonitor = null;
+			this.slowThresholdMs = undefined;
+			return;
+		}
+		const optionThreshold = options?.slowThresholdMs;
+		const monitorThreshold = monitor.getConfig().slowThresholdMs;
+		const threshold =
+			typeof optionThreshold === "number" &&
+			Number.isFinite(optionThreshold) &&
+			optionThreshold >= 0
+				? optionThreshold
+				: Number.isFinite(monitorThreshold) && monitorThreshold >= 0
+					? monitorThreshold
+					: 1000;
+		if (
+			typeof optionThreshold === "number" &&
+			Number.isFinite(optionThreshold) &&
+			optionThreshold >= 0 &&
+			monitorThreshold !== optionThreshold
+		) {
+			monitor.updateConfig({ slowThresholdMs: optionThreshold });
+		} else if (
+			!Number.isFinite(monitorThreshold) ||
+			monitorThreshold < 0
+		) {
+			monitor.updateConfig({ slowThresholdMs: threshold });
+		}
+		this.performanceMonitor = monitor;
+		this.slowThresholdMs = threshold;
+	}
+
+	/**
+	 * Records one operation timing in the attached `PerformanceMonitor` and
+	 * counts/captures it as slow when it exceeds the configured threshold.
+	 * No work is done while no monitor is attached.
+	 */
+	recordOperationTiming(
+		operation: string,
+		durationMs: number,
+		success = true,
+		metadata?: Record<string, unknown>,
+	): void {
+		const monitor = this.performanceMonitor;
+		const threshold = this.slowThresholdMs;
+		if (!monitor || threshold === undefined) return;
+		if (!Number.isFinite(durationMs) || durationMs < 0) return;
+		const normalizedOperation =
+			typeof operation === "string" && operation.trim().length > 0
+				? operation.trim().slice(0, 120)
+				: "unknown";
+		const metric = monitor.record(normalizedOperation, durationMs, {
+			success,
+			metadata,
+		});
+		if (durationMs <= threshold) return;
+		this.slowOperationsTotal += 1;
+		this.slowOperationRecent.push({
+			operation: normalizedOperation,
+			durationMs,
+			success,
+			endedAt: metric.endedAt,
+		});
+		while (this.slowOperationRecent.length > SLOW_OPERATION_RECENT_LIMIT) {
+			this.slowOperationRecent.shift();
+		}
+	}
+
+	/** Snapshot of captured slow operations, or `null` while detached. */
+	getSlowOperationSnapshot(): SlowOperationsSnapshot | null {
+		if (!this.performanceMonitor || this.slowThresholdMs === undefined) {
+			return null;
+		}
+		return {
+			totalCount: this.slowOperationsTotal,
+			slowThresholdMs: this.slowThresholdMs,
+			recent: this.slowOperationRecent.map((entry) => ({ ...entry })),
+		};
+	}
+
+	/**
+	 * Records the most recent SQLite WAL checkpoint duration for gauge
+	 * exposition. This never triggers a checkpoint during metric scrapes.
+	 */
+	recordSqliteWalCheckpoint(durationMs: number): void {
+		if (!Number.isFinite(durationMs)) return;
+		this.lastSqliteWalCheckpointDurationMs = Math.max(0, durationMs);
+	}
+
 	toJsonSnapshot(extraGauges?: MetricsExtraGauges): MetricsJsonSnapshot {
 		const buckets: Record<string, number> = {};
 		for (const bound of DURATION_BUCKETS) {
@@ -691,6 +924,34 @@ export class MetricsRegistry {
 			mcpToolDurationMs[tool] = histogramToJson(histogram);
 		}
 
+		const httpRouteDurationMs: Record<string, HubDurationHistogram> = {};
+		for (const route of [...this.httpRouteDuration.keys()].sort()) {
+			const histogram = this.httpRouteDuration.get(route);
+			if (histogram) {
+				httpRouteDurationMs[route] = histogramToJson(histogram);
+			}
+		}
+
+		const runtime: RuntimeMetricsSnapshot = {};
+		if (extraGauges?.processResidentMemoryBytes !== undefined) {
+			runtime.processResidentMemoryBytes =
+				extraGauges.processResidentMemoryBytes;
+		}
+		if (extraGauges?.eventLoopLagMs !== undefined) {
+			runtime.eventLoopLagMs = extraGauges.eventLoopLagMs;
+		}
+		if (extraGauges?.sqliteWalSizeBytes !== undefined) {
+			runtime.sqliteWalSizeBytes = extraGauges.sqliteWalSizeBytes;
+		}
+		const sqliteWalCheckpointDurationMs =
+			extraGauges?.sqliteWalCheckpointDurationMs ??
+			this.lastSqliteWalCheckpointDurationMs;
+		if (sqliteWalCheckpointDurationMs !== undefined) {
+			runtime.sqliteWalCheckpointDurationMs =
+				sqliteWalCheckpointDurationMs;
+		}
+		const slowOperations = this.getSlowOperationSnapshot();
+
 		return {
 			uptimeSeconds: Math.floor((Date.now() - this.startedAtMs) / 1000),
 			httpRequestsTotal: this.httpRequestsTotal,
@@ -699,6 +960,7 @@ export class MetricsRegistry {
 			httpBySurface: Object.fromEntries(this.httpBySurface.entries()),
 			httpByStatus: Object.fromEntries(this.httpByStatus.entries()),
 			authDecisions: Object.fromEntries(this.authDecisions.entries()),
+			httpRouteDurationMs,
 			durationMs: {
 				count: this.durationCount,
 				sum: this.durationSum,
@@ -759,6 +1021,12 @@ export class MetricsRegistry {
 				...(extraGauges?.hubReusedWatchers !== undefined
 					? { reusedWatchers: extraGauges.hubReusedWatchers }
 					: {}),
+				...(extraGauges?.hubPendingUntrackedTimers !== undefined
+					? {
+							pendingUntrackedTimers:
+								extraGauges.hubPendingUntrackedTimers,
+						}
+					: {}),
 			},
 			sse: {
 				activeClients: this.sseActiveClients,
@@ -770,6 +1038,8 @@ export class MetricsRegistry {
 				),
 			},
 			activeTokens: extraGauges?.activeTokens,
+			...(slowOperations ? { slowOperations } : {}),
+			...(Object.keys(runtime).length > 0 ? { runtime } : {}),
 		};
 	}
 
@@ -833,6 +1103,62 @@ export class MetricsRegistry {
 		);
 		lines.push(
 			`bun_graph_db_http_request_duration_ms_count ${snap.durationMs.count}`,
+		);
+
+		if (Object.keys(snap.httpByStatus).length > 0) {
+			lines.push(
+				"# HELP bun_graph_db_http_responses_total HTTP responses partitioned by status code",
+				"# TYPE bun_graph_db_http_responses_total counter",
+			);
+			const statusEntries = Object.entries(snap.httpByStatus).sort(
+				([leftStatus, leftCount], [rightStatus, rightCount]) => {
+					const leftNumber = Number(leftStatus);
+					const rightNumber = Number(rightStatus);
+					if (
+						Number.isFinite(leftNumber) &&
+						Number.isFinite(rightNumber) &&
+						leftNumber !== rightNumber
+					) {
+						return leftNumber - rightNumber;
+					}
+					return (
+						leftStatus.localeCompare(rightStatus) ||
+						leftCount - rightCount
+					);
+				},
+			);
+			for (const [status, count] of statusEntries) {
+				lines.push(
+					`bun_graph_db_http_responses_total${renderPrometheusLabels({ status })} ${count}`,
+				);
+			}
+		}
+
+		const routeEntries = Object.entries(snap.httpRouteDurationMs);
+		for (const [routeIndex, [route, histogram]] of routeEntries.entries()) {
+			pushHistogram(
+				lines,
+				"bun_graph_db_http_route_duration_ms",
+				"HTTP response duration histogram in milliseconds partitioned by bounded route template",
+				{
+					count: histogram.count,
+					sum: histogram.sum,
+					buckets: new Map(
+						DURATION_BUCKETS.map((bound) => [
+							bound,
+							histogram.buckets[String(bound)] ?? 0,
+						]),
+					),
+				},
+				{ route },
+				routeIndex === 0,
+			);
+		}
+
+		lines.push(
+			"# HELP bun_graph_db_slow_operations_total Total slow operations captured by the attached PerformanceMonitor",
+			"# TYPE bun_graph_db_slow_operations_total counter",
+			`bun_graph_db_slow_operations_total ${snap.slowOperations?.totalCount ?? 0}`,
 		);
 
 		if (snap.activeTokens !== undefined) {
@@ -1097,6 +1423,45 @@ export class MetricsRegistry {
 			if (value === undefined) continue;
 			lines.push(
 				`# HELP ${name} Live hub ${name.replace("bun_graph_db_hub_", "").replace(/_/g, " ")} gauge`,
+				`# TYPE ${name} gauge`,
+				`${name} ${value}`,
+			);
+		}
+
+		if (snap.hub.pendingUntrackedTimers !== undefined) {
+			lines.push(
+				"# HELP bun_graph_db_hub_pending_untracked_timers Pending untracked-change timers tracked by WriteReportService",
+				"# TYPE bun_graph_db_hub_pending_untracked_timers gauge",
+				`bun_graph_db_hub_pending_untracked_timers ${snap.hub.pendingUntrackedTimers}`,
+			);
+		}
+
+		const runtimeGauges: Array<[string, string, number | undefined]> = [
+			[
+				"bun_graph_db_process_resident_memory_bytes",
+				"Process resident set size in bytes",
+				snap.runtime?.processResidentMemoryBytes,
+			],
+			[
+				"bun_graph_db_nodejs_eventloop_lag_ms",
+				"Node.js event loop delay histogram mean in milliseconds",
+				snap.runtime?.eventLoopLagMs,
+			],
+			[
+				"bun_graph_db_sqlite_wal_size_bytes",
+				"SQLite WAL file size in bytes",
+				snap.runtime?.sqliteWalSizeBytes,
+			],
+			[
+				"bun_graph_db_sqlite_wal_checkpoint_duration_ms",
+				"Last observed SQLite WAL checkpoint duration in milliseconds",
+				snap.runtime?.sqliteWalCheckpointDurationMs,
+			],
+		];
+		for (const [name, help, value] of runtimeGauges) {
+			if (value === undefined) continue;
+			lines.push(
+				`# HELP ${name} ${help}`,
 				`# TYPE ${name} gauge`,
 				`${name} ${value}`,
 			);
