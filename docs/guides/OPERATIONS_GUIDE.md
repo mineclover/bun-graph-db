@@ -334,8 +334,8 @@ pnpm run benchmark:hotpaths:enforce
 서버 기동 시 `DatabaseMigrationRunner`가 `schema_migrations` 원장을 확인하고 미적용 마이그레이션(`v1..v17`)을 각 버전별 단일 트랜잭션으로 적용한다.
 
 - 주요 최신 마이그레이션:
-  - `v11` (`node-attributes-numeric-projection`): `node_attributes.value_num` 수치·날짜 투영 컬럼 및 부분 B-Tree 인덱스
-  - `v12` (`node-relations-traversal-indexes`): 방향별 그래프 탐색 및 `relation_type_id` pushdown 복합 인덱스
+  - `v11` (`node-attributes-typed-value-num`): `node_attributes.value_num` 수치·날짜 투영 컬럼 및 부분 B-Tree 인덱스
+  - `v12` (`fts-attributes-and-relation-traversal-indexes`): 속성 FTS5 색인 및 방향별 그래프 탐색·`relation_type_id` pushdown 복합 인덱스
   - `v13` (`persistent-node-embeddings`): `node_embeddings` Float32 BLOB 저장소 및 `node_embedding_revisions` 캐시 무효화 카운터 트리거
   - `v14` (`optimize-eav-indexes-and-write-triggers`): `node_attributes` 커버링 복합 인덱스 및 `node_embeddings` 테이블 변경 시에만 갱신되는 조건부 개정 트리거
   - `v15` (`unified-lease-store`): 통합 `leases` 테이블 스키마 생성 및 기존 claim·행 락 멱등 이관(세부 계약은 [점유 프로토콜 v1](../architecture/occupancy-protocol.md))

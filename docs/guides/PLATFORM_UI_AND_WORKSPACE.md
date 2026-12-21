@@ -2,7 +2,7 @@
 docType: reference
 sourceLocale: ko
 canonical: true
-lastVerified: "2026-12-04"
+lastVerified: "2026-12-21"
 owner: "Bun Graph DB maintainers"
 sources:
   - src/presentation/ui/index.ts
@@ -223,3 +223,20 @@ const handle = mountGraphPlatformWorkspace(
 - **오프라인 DOT & Graphology 내보내기**: `exportGraphToDot` / `exportSchemaToErdDot`, `exportSchemaToGraphology` / `exportSubgraphToGraphology` ([`GraphologyExporter`](../../src/application/services/GraphologyExporter.ts)) 및 MCP 도구 `diagram-export-dot` · `diagram-export-graphology`는 브라우저 WASM·Cloudflare DO·Node 모두에서 외부 도구 없이 동작합니다.
 - **Node HTTP / CLI SVG & Graphology**: `StandaloneServer`는 `GET /api/diagrams/themes` (15종 테마·9종 엣지 라우팅), `GET /api/diagrams/dot`, `GET /api/diagrams/graphology`, `POST /api/diagrams/render-svg`를 제공하며, `GraphViewPlugin`은 Graphology Interactive 캔버스 및 `DOMParser`로 살균된 GraphiForge SVG를 모두 렌더링합니다.
 - **CLI 단일 명령**: `graph-memory diagram --mode erd --format svg --theme enterprise-blueprint --routing erd-step -o schema.svg` 또는 `--format graphology -o schema.graphology`로 로컬 SQLite DB에서 바로 SVG, DOT, 또는 표준 Graphology JSON을 생성할 수 있습니다.
+
+---
+
+## 7. 에이전트 허브 & 점유 보드 (`/studio/hub`, `/studio/occupancy`)
+
+멀티 에이전트 조율 화면은 플랫폼 UI의 가상 그리드·SSE 클라이언트를 재사용하는 별도 뷰어입니다.
+
+| 화면 | 경로 | 역할 |
+| --- | --- | --- |
+| **에이전트 허브 트리** | `GET /studio/hub?space=<space>` | 공간 경로 트리, 디렉터리 롤업(`점유`/`계획`/`충돌`/`미추적`/`락`), 경로 검색, 실시간 SSE 반영 |
+| **점유 보드** | `GET /studio/occupancy?tableId=<table>` | 표 행·셀 점유, 행 락, 계획·인계 상태 보드 |
+
+- **REST 표면**: `/api/hub/*`(공간·트리·보드·앵커·계획·점유·판정·쓰기 보고·훅 텔레메트리·SSE), `/api/workspace/*`(claim·heartbeat·완료·중단·컨텍스트·CRDT 스냅숏/병합·SSE), `/api/concurrency/*`(행 락·점유 판정·버전 커밋·변경 조회)
+- **권위 저장소**: 통합 `leases` 테이블(`v15`), 영속 `workspace_events`·`workspace_event_seq`(`v16`, `v17` 레거시 점유 테이블 퇴역)
+- **펜싱 토큰**: `X-Lease-Token: <claimId>:<epoch>` 헤더(또는 본문 `leaseTokens`)로 쓰기·수명주기 검증, 응답 `X-Occupancy-Report` 노출
+- **이벤트 재개**: SSE는 `Last-Event-ID` 커서로 영속 `workspace_events`를 재생하며 보존 범위를 벗어난 커서에는 합성 `resync`를 보냅니다.
+- **계약 문서**: [에이전트 허브 기본 구성 설계](../architecture/agent-hub-design.md) · [점유 프로토콜 v1](../architecture/occupancy-protocol.md) · [QA/성능 문서](../qa/README.md)
