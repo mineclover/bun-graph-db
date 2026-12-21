@@ -2072,12 +2072,17 @@ export class PathOccupancyService {
 							Object.keys(nextMetadata).length > 0
 								? JSON.stringify(nextMetadata)
 								: null;
+						const facetsJson = sortedProperties.includes(
+							WILDCARD_PROPERTY,
+						)
+							? JSON.stringify(WILDCARD_PROPERTY)
+							: JSON.stringify(sortedProperties);
 						this.db.run(
-							`UPDATE agent_workspace_claims
-							 SET properties_json = ?, metadata_json = ?, updated_at = ?
-							 WHERE claim_id = ?`,
+							`UPDATE leases
+							 SET facets_json = ?, metadata_json = ?, updated_at = ?
+							 WHERE lease_id = ? AND kind = 'claim'`,
 							[
-								JSON.stringify(sortedProperties),
+								facetsJson,
 								metadataJson,
 								now.nowIso,
 								state.claim.claimId,

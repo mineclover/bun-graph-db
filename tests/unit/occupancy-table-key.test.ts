@@ -603,12 +603,20 @@ describe("stored table key migration", () => {
 				.all()
 				.map((row) => row.table_id);
 
-		expect(distinctTableIds("agent_workspace_claims")).toEqual([tableId]);
+		const distinctLeaseSpaces = (kind: "claim" | "lock") =>
+			db
+				.query<{ space: string }, [string]>(
+					`SELECT DISTINCT space FROM leases WHERE kind = ? ORDER BY space`,
+				)
+				.all(kind)
+				.map((row) => row.space);
+
+		expect(distinctLeaseSpaces("claim")).toEqual([tableId]);
 		expect(distinctTableIds("agent_crdt_intents")).toEqual([tableId]);
 		expect(distinctTableIds("node_revisions")).toEqual([tableId]);
 		expect(distinctTableIds("node_property_revisions")).toEqual([tableId]);
 		expect(distinctTableIds("node_change_log")).toEqual([tableId]);
-		expect(new Set(distinctTableIds("node_locks"))).toEqual(
+		expect(new Set(distinctLeaseSpaces("lock"))).toEqual(
 			new Set([tableId, "ghost"]),
 		);
 
@@ -676,6 +684,7 @@ describe("stored table key migration", () => {
 		).toEqual(migratedConcurrency.listChanges({ tableId }));
 
 		const snapshot = () => ({
+			leases: db.query(`SELECT * FROM leases ORDER BY lease_id`).all(),
 			claims: db
 				.query(`SELECT * FROM agent_workspace_claims ORDER BY claim_id`)
 				.all(),

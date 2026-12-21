@@ -16,6 +16,7 @@ export const CommonTokens = {
   TABLE_SCHEMA_LIFECYCLE_ASPECT: Symbol.for('TableSchemaLifecycleAspect'),
 
   // Concurrency and occupancy
+  LEASE_STORE: Symbol.for('LeaseStore'),
   ROW_CONCURRENCY_SERVICE: Symbol.for('RowConcurrencyService'),
   NODE_WRITE_CONTEXT: Symbol.for('NodeWriteContext'),
   NODE_WRITE_OCCUPANCY_GUARD: Symbol.for('NodeWriteOccupancyGuard'),

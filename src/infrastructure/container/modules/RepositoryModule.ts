@@ -3,6 +3,7 @@ import {
   AgentWorkspaceCrdtService,
   WorkspaceClaimOccupancyInspector,
 } from '@/application/services/AgentWorkspaceCrdtService.js'
+import { LeaseStore } from '@/application/occupancy/store/index.js'
 import { PathIndexService } from '@/application/hub/PathIndexService.js'
 import { PathOccupancyService } from '@/application/hub/PathOccupancyService.js'
 import { WriteReportService } from '@/application/hub/WriteReportService.js'
@@ -202,18 +203,28 @@ export function registerRepositoryModule(container: DIContainer): void {
 function registerOccupancyServices(container: DIContainer): void {
   container.registerSingleton<NodeWriteContextSource>(CommonTokens.NODE_WRITE_CONTEXT, async () => UNSCOPED_NODE_WRITES)
   container.registerSingleton(CommonTokens.WORKSPACE_EVENT_BUS, async () => new WorkspaceEventBus())
+  container.registerSingleton(
+    CommonTokens.LEASE_STORE,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      return new LeaseStore(connection)
+    },
+    [DatabaseTokens.DATABASE_CONNECTION],
+  )
 
   container.registerSingleton(
     CommonTokens.ROW_CONCURRENCY_SERVICE,
     async (c) => {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const leaseStore = (await c.resolve(CommonTokens.LEASE_STORE)) as LeaseStore
       return new RowConcurrencyService(connection, {
         occupancyMode: parseOccupancyMode(process.env.BUN_GRAPH_DB_OCCUPANCY_MODE, 'BUN_GRAPH_DB_OCCUPANCY_MODE'),
-        occupancyInspector: new WorkspaceClaimOccupancyInspector(connection),
+        occupancyInspector: new WorkspaceClaimOccupancyInspector(connection, leaseStore),
+        leaseStore,
         events: (await c.resolve(CommonTokens.WORKSPACE_EVENT_BUS)) as WorkspaceEventBus,
       })
     },
-    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.WORKSPACE_EVENT_BUS],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.WORKSPACE_EVENT_BUS, CommonTokens.LEASE_STORE],
   )
 
   container.registerSingleton(
@@ -246,9 +257,10 @@ function registerOccupancyServices(container: DIContainer): void {
     async (c) => {
       const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
       const concurrency = (await c.resolve(CommonTokens.ROW_CONCURRENCY_SERVICE)) as RowConcurrencyService
-      return new AgentWorkspaceCrdtService(connection, concurrency)
+      const leaseStore = (await c.resolve(CommonTokens.LEASE_STORE)) as LeaseStore
+      return new AgentWorkspaceCrdtService(connection, concurrency, { leaseStore })
     },
-    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE],
+    [DatabaseTokens.DATABASE_CONNECTION, CommonTokens.ROW_CONCURRENCY_SERVICE, CommonTokens.LEASE_STORE],
   )
 
   container.registerSingleton(

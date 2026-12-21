@@ -1,9 +1,16 @@
 import {
 	createTableRowScope,
 	intersectsFacets,
+	normalizeScope,
 	overlappingFacets,
 	overlaps,
+	type ScopeFacets,
 } from "@/application/occupancy/core/index.js";
+import {
+	isActiveLeaseStatus,
+	LeaseStore,
+	type LeaseRecord,
+} from "@/application/occupancy/store/index.js";
 import {
 	normalizePropertyScope,
 	type OccupancyInspector,
@@ -13,11 +20,7 @@ import {
 	type OccupancyViolation,
 	WILDCARD_PROPERTY,
 } from "@/application/services/OccupancyPolicy.js";
-import {
-	RowConcurrencyService,
-	RowLockConflictError,
-	RowLockNotOwnedError,
-} from "@/application/services/RowConcurrencyService.js";
+import { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import type {
 	WorkspaceEventPayload,
@@ -94,6 +97,8 @@ const WORKSPACE_SCHEMA_STATEMENTS = [
   PRIMARY KEY (table_id, node_id, agent_id, plan_id)
 );`,
 	`CREATE INDEX IF NOT EXISTS idx_agent_crdt_intents_node ON ${REGISTER_TABLE}(table_id, node_id, lamport DESC);`,
+	// Legacy claims table kept for pre-WP3 databases until Checkpoint B retires it;
+	// new claims are written only to the unified `leases` store.
 	`CREATE TABLE IF NOT EXISTS agent_workspace_claims (
   claim_id TEXT PRIMARY KEY,
   table_id TEXT NOT NULL,
@@ -334,6 +339,8 @@ export interface AbortWorkspaceInput {
 export interface AgentWorkspaceCrdtServiceOptions {
 	/** See {@link DEFAULT_MAX_MERGE_LAMPORT_SKEW}. */
 	maxMergeLamportSkew?: number;
+	/** Shared authoritative lease store; defaults to one bound to the service DB. */
+	leaseStore?: LeaseStore;
 }
 
 interface CrdtRegisterRow {
@@ -550,6 +557,31 @@ function toClaimRecord(
 	};
 }
 
+function facetsToProperties(facets: ScopeFacets): string[] {
+	return facets === "*" ? [WILDCARD_PROPERTY] : [...facets];
+}
+
+function leaseToClaimRow(lease: LeaseRecord): WorkspaceClaimRow {
+	return {
+		claim_id: lease.leaseId,
+		table_id: lease.space,
+		node_id: lease.path[0] ?? "",
+		agent_id: lease.holderAgentId,
+		plan_id: lease.planId ?? "",
+		properties_json: JSON.stringify(facetsToProperties(lease.facets)),
+		status: lease.status,
+		notice: lease.notice,
+		metadata_json: serializeOptionalObject(lease.metadata),
+		handoff_summary: lease.handoffSummary,
+		resulting_version: lease.resultingVersion,
+		lamport: lease.lamport,
+		acquired_at: lease.acquiredAt,
+		expires_at: lease.expiresAt,
+		updated_at: lease.updatedAt,
+		released_at: lease.releasedAt,
+	};
+}
+
 /** Deterministic JSON with sorted object keys, used as the final LWW tie-breaker. */
 function canonicalJson(value: unknown): string {
 	if (Array.isArray(value)) {
@@ -713,6 +745,7 @@ export class AgentWorkspaceCrdtService {
 	private schemaReady = false;
 	private readonly db: ISqliteDatabase;
 	private readonly concurrency: RowConcurrencyService;
+	private readonly leaseStore: LeaseStore;
 	private readonly maxMergeLamportSkew: number;
 	private readonly tableKeys: TableKeyResolver;
 	/** The concurrency layer's sink, so lock, revision, and claim events share one feed. */
@@ -725,10 +758,15 @@ export class AgentWorkspaceCrdtService {
 	) {
 		this.db = db;
 		this.tableKeys = new TableKeyResolver(db);
+		this.leaseStore = options.leaseStore ?? new LeaseStore(db);
 		this.concurrency =
 			concurrency ??
 			new RowConcurrencyService(db, {
-				occupancyInspector: new WorkspaceClaimOccupancyInspector(db),
+				occupancyInspector: new WorkspaceClaimOccupancyInspector(
+					db,
+					this.leaseStore,
+				),
+				leaseStore: this.leaseStore,
 			});
 		this.events = this.concurrency.getEventSink();
 		const skew = options.maxMergeLamportSkew ?? DEFAULT_MAX_MERGE_LAMPORT_SKEW;
@@ -759,6 +797,7 @@ export class AgentWorkspaceCrdtService {
 
 	ensureSchema(): void {
 		this.concurrency.ensureSchema();
+		this.leaseStore.ensureSchema();
 		if (this.schemaReady) {
 			return;
 		}
@@ -852,21 +891,6 @@ export class AgentWorkspaceCrdtService {
 	 * LWW order. Idempotent: canonical keys are left untouched.
 	 */
 	private migrateTableKeys(): void {
-		const claimTableIds = this.db
-			.query<{ table_id: string }, []>(
-				`SELECT DISTINCT table_id FROM agent_workspace_claims`,
-			)
-			.all();
-		for (const row of claimTableIds) {
-			const canonical = this.tableKeys.resolve(row.table_id);
-			if (canonical !== row.table_id) {
-				this.db.run(
-					`UPDATE agent_workspace_claims SET table_id = ? WHERE table_id = ?`,
-					[canonical, row.table_id],
-				);
-			}
-		}
-
 		const registerTableIds = this.db
 			.query<{ table_id: string }, []>(
 				`SELECT DISTINCT table_id FROM ${REGISTER_TABLE}`,
@@ -992,13 +1016,8 @@ export class AgentWorkspaceCrdtService {
 	}
 
 	private readClaimRow(claimId: string): WorkspaceClaimRow | null {
-		return (
-			this.db
-				.query<WorkspaceClaimRow, [string]>(
-					`SELECT * FROM agent_workspace_claims WHERE claim_id = ?`,
-				)
-				.get(claimId) ?? null
-		);
+		const lease = this.leaseStore.getLease(claimId);
+		return lease && lease.kind === "claim" ? leaseToClaimRow(lease) : null;
 	}
 
 	private loadClaimRow(claimId: string): WorkspaceClaimRow {
@@ -1038,17 +1057,50 @@ export class AgentWorkspaceCrdtService {
 		return row;
 	}
 
-	/** Releases the whole-node row lock only if this agent still holds it. */
-	private releaseOwnedRowLock(nodeId: string, agentId: string): boolean {
-		try {
-			return this.concurrency.releaseLock({ nodeId, ownerId: agentId })
-				.released;
-		} catch (err) {
-			if (err instanceof RowLockNotOwnedError) {
-				return false;
-			}
-			throw err;
+	/**
+	 * Releases explicit row locks owned by this agent for the node and reports
+	 * whether a whole-node claim's implicit lock was also surrendered.
+	 */
+	private releaseOwnedRowLock(
+		nodeId: string,
+		agentId: string,
+		tableId: string,
+		implicitRelease: boolean,
+		nowIso: string,
+	): boolean {
+		const locks = this.leaseStore
+			.listLeases({
+				space: tableId,
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+				nodeId,
+			})
+			.filter((lease) => lease.path.length === 1 && lease.path[0] === nodeId);
+		if (locks.some((lease) => lease.holderAgentId !== agentId)) {
+			return false;
 		}
+		let released = false;
+		for (const lock of locks) {
+			this.leaseStore.updateLease(lock.leaseId, {
+				status: "released",
+				releasedAt: nowIso,
+				updatedAt: nowIso,
+			});
+			released = true;
+		}
+		const releasedWholeNode = released || implicitRelease;
+		if (releasedWholeNode) {
+			this.events.publish({
+				type: "lock",
+				state: "released",
+				tableId,
+				nodeId,
+				ownerId: agentId,
+				expiresAt: null,
+				...this.concurrency.getLockEventPathExtras(tableId, nodeId),
+			});
+		}
+		return releasedWholeNode;
 	}
 
 	/**
@@ -1058,12 +1110,14 @@ export class AgentWorkspaceCrdtService {
 	 */
 	private markClaimsExpired(rows: WorkspaceClaimRow[], nowIso: string): void {
 		for (const row of rows) {
-			this.db.run(
-				`UPDATE agent_workspace_claims
-				 SET status = 'expired', updated_at = ?, released_at = ?
-				 WHERE claim_id = ? AND status IN ('claimed', 'updating')`,
-				[nowIso, nowIso, row.claim_id],
-			);
+			const lease = this.leaseStore.getLease(row.claim_id);
+			if (lease && lease.kind === "claim" && isActiveLeaseStatus(lease.status)) {
+				this.leaseStore.updateLease(row.claim_id, {
+					status: "expired",
+					updatedAt: nowIso,
+					releasedAt: nowIso,
+				});
+			}
 		}
 	}
 
@@ -1125,26 +1179,39 @@ export class AgentWorkspaceCrdtService {
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
 		return this.publishing(this.db.transaction(() => {
-			const activeRows = this.db
-				.query<WorkspaceClaimRow, [string, string]>(
-					`SELECT * FROM agent_workspace_claims
-					 WHERE table_id = ? AND node_id = ? AND status IN ('claimed', 'updating')`,
-				)
-				.all(tableId, nodeId);
+			const activeLeases = this.leaseStore
+				.listLeases({
+					space: tableId,
+					kind: "claim",
+					statuses: ["claimed", "updating"],
+					orderBy: "acquired_asc",
+				})
+				.filter(
+					(lease) =>
+						lease.path.length === 1 && lease.path[0] === nodeId,
+				);
 			this.markClaimsExpired(
-				activeRows.filter((row) => isExpired(row.expires_at, nowMs)),
+				activeLeases
+					.filter((lease) => isExpired(lease.expiresAt, nowMs))
+					.map(leaseToClaimRow),
 				nowIso,
 			);
-			const liveRows = activeRows.filter(
-				(row) => !isExpired(row.expires_at, nowMs),
+			const liveLeases = activeLeases.filter(
+				(lease) => !isExpired(lease.expiresAt, nowMs),
 			);
-			const samePlanClaim =
-				liveRows.find(
-					(row) => row.agent_id === agentId && row.plan_id === planId,
+			const samePlanLease =
+				liveLeases.find(
+					(lease) =>
+						lease.holderAgentId === agentId &&
+						(lease.planId ?? "") === planId,
 				) ?? null;
 
 			if (requestedClaimId !== undefined) {
-				const existing = this.readClaimRow(requestedClaimId);
+				const existingLease = this.leaseStore.getLease(requestedClaimId);
+				const existing =
+					existingLease && existingLease.kind === "claim"
+						? leaseToClaimRow(existingLease)
+						: null;
 				if (existing) {
 					if (
 						existing.agent_id !== agentId ||
@@ -1158,110 +1225,96 @@ export class AgentWorkspaceCrdtService {
 							"claimId belongs to a different agent, node, or plan",
 						);
 					}
-					if (samePlanClaim?.claim_id !== requestedClaimId) {
+					if (samePlanLease?.leaseId !== requestedClaimId) {
 						throw new WorkspaceClaimNotOwnedError(
 							requestedClaimId,
 							agentId,
 							`claim is ${effectiveClaimStatus(existing, nowMs)} and cannot be reopened`,
 						);
 					}
-				} else if (samePlanClaim) {
+				} else if (samePlanLease) {
 					throw new RangeError(
-						`Plan '${planId}' already holds claim '${samePlanClaim.claim_id}' on '${nodeId}'; reuse that claimId or omit it`,
+						`Plan '${planId}' already holds claim '${samePlanLease.leaseId}' on '${nodeId}'; reuse that claimId or omit it`,
 					);
 				}
 			}
 
 			const claimId =
-				samePlanClaim?.claim_id ?? requestedClaimId ?? generateClaimId();
-			const properties = samePlanClaim
+				samePlanLease?.leaseId ?? requestedClaimId ?? generateClaimId();
+			const properties = samePlanLease
 				? normalizePropertyScope([
-						...parseStringArray(samePlanClaim.properties_json),
+						...facetsToProperties(samePlanLease.facets),
 						...requestedProperties,
 					])
 				: requestedProperties;
 			const isWholeNode = properties.includes(WILDCARD_PROPERTY);
 			const claimScope = createTableRowScope(tableId, nodeId, properties);
 
-			for (const row of liveRows) {
-				if (row.claim_id === claimId) {
-					continue;
-				}
-				const rowScope = createTableRowScope(
-					tableId,
-					nodeId,
-					parseStringArray(row.properties_json),
-				);
-				if (!overlaps(claimScope, rowScope)) {
+			const overlapping = this.leaseStore
+				.findOverlappingLeases(claimScope, { nowIso })
+				.filter((lease) => lease.leaseId !== claimId)
+				.sort((left, right) => {
+					if (left.kind !== right.kind) {
+						return left.kind === "claim" ? -1 : 1;
+					}
+					return (
+						left.acquiredAt.localeCompare(right.acquiredAt) ||
+						left.leaseId.localeCompare(right.leaseId)
+					);
+				});
+			for (const lease of overlapping) {
+				if (lease.kind === "lock" && lease.holderAgentId === agentId) {
 					continue;
 				}
 				const overlap = overlappingFacets(
 					claimScope.facets,
-					rowScope.facets,
+					lease.scope.facets,
 				);
 				if (overlap.length === 0) {
 					continue;
 				}
+				if (lease.kind === "claim") {
+					throw new WorkspaceClaimConflictError({
+						nodeId,
+						holderClaimId: lease.leaseId,
+						holderAgentId: lease.holderAgentId,
+						holderPlanId: lease.planId ?? "",
+						overlappingProperties: overlap,
+						holderNotice: lease.notice,
+						expiresAt: lease.expiresAt,
+					});
+				}
+				const isTableLock = lease.path.length === 0;
 				throw new WorkspaceClaimConflictError({
 					nodeId,
-					holderClaimId: row.claim_id,
-					holderAgentId: row.agent_id,
-					holderPlanId: row.plan_id,
+					holderClaimId: isTableLock
+						? `table-lock:${lease.space}`
+						: `row-lock:${lease.path[0] ?? nodeId}`,
+					holderAgentId: lease.holderAgentId,
+					holderPlanId: isTableLock ? "table-lock" : "row-lock",
 					overlappingProperties: overlap,
-					holderNotice: row.notice,
-					expiresAt: row.expires_at,
+					holderNotice: lease.notice,
+					expiresAt: lease.expiresAt,
 				});
 			}
 
-			// Enforce compatibility with low-level RowConcurrencyService whole-node locks.
-			let rowLockAcquired = false;
+			const rowLockAcquired = isWholeNode;
 			if (isWholeNode) {
-				try {
-					this.concurrency.claimLock({
-						nodeId,
-						tableId,
-						ownerId: agentId,
-						ttlMs,
-						note: input.notice ?? `plan:${planId}`,
-						nowIso,
-					});
-					rowLockAcquired = true;
-				} catch (err) {
-					if (err instanceof RowLockConflictError) {
-						throw new WorkspaceClaimConflictError({
-							nodeId,
-							holderClaimId: `row-lock:${nodeId}`,
-							holderAgentId: err.holderOwnerId,
-							holderPlanId: "row-lock",
-							overlappingProperties: [WILDCARD_PROPERTY],
-							holderNotice: err.message,
-							expiresAt: err.expiresAt,
-						});
-					}
-					throw err;
-				}
-			} else {
-				const blockingRowLock = this.concurrency
-					.listActiveLocks({ tableId, nowIso })
-					.find((lock) => lock.nodeId === nodeId && lock.ownerId !== agentId);
-				if (blockingRowLock) {
-					throw new WorkspaceClaimConflictError({
-						nodeId,
-						holderClaimId: `row-lock:${nodeId}`,
-						holderAgentId: blockingRowLock.ownerId,
-						holderPlanId: "row-lock",
-						overlappingProperties: properties,
-						holderNotice: blockingRowLock.note,
-						expiresAt: blockingRowLock.expiresAt,
-					});
-				}
+				this.events.publish({
+					type: "lock",
+					state: "held",
+					tableId,
+					nodeId,
+					ownerId: agentId,
+					expiresAt,
+					...this.concurrency.getLockEventPathExtras(tableId, nodeId),
+				});
 			}
-
 			const status: WorkspacePhase =
-				samePlanClaim?.status === "updating" ? "updating" : "claimed";
-			const notice = input.notice ?? samePlanClaim?.notice ?? null;
+				samePlanLease?.status === "updating" ? "updating" : "claimed";
+			const notice = input.notice ?? samePlanLease?.notice ?? null;
 			const metadata =
-				input.metadata ?? parseJsonObject(samePlanClaim?.metadata_json ?? null);
+				input.metadata ?? samePlanLease?.metadata ?? null;
 			const register = this.publishLocalRegister({
 				tableId,
 				nodeId,
@@ -1280,36 +1333,28 @@ export class AgentWorkspaceCrdtService {
 			});
 
 			// Ownership was verified above, so the upsert can only refresh this plan's own claim.
-			this.db.run(
-				`INSERT INTO agent_workspace_claims (
-					claim_id, table_id, node_id, agent_id, plan_id, properties_json,
-					status, notice, metadata_json, handoff_summary, resulting_version,
-					lamport, acquired_at, expires_at, updated_at, released_at
-				 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, NULL)
-				 ON CONFLICT(claim_id) DO UPDATE SET
-					properties_json = excluded.properties_json,
-					status = excluded.status,
-					notice = excluded.notice,
-					metadata_json = excluded.metadata_json,
-					lamport = excluded.lamport,
-					expires_at = excluded.expires_at,
-					updated_at = excluded.updated_at`,
-				[
-					claimId,
-					tableId,
-					nodeId,
-					agentId,
-					planId,
-					JSON.stringify(properties),
-					status,
-					notice,
-					serializeOptionalObject(metadata),
-					register.lamport,
-					nowIso,
-					expiresAt,
-					nowIso,
-				],
-			);
+			this.leaseStore.saveLease({
+				leaseId: claimId,
+				kind: "claim",
+				space: tableId,
+				path: [nodeId],
+				depth: "self",
+				facets: isWholeNode ? "*" : properties,
+				holderSubjectId: samePlanLease?.holderSubjectId ?? null,
+				holderAgentId: agentId,
+				planId,
+				status,
+				expiresAt,
+				acquiredAt: samePlanLease?.acquiredAt ?? nowIso,
+				updatedAt: nowIso,
+				releasedAt: samePlanLease?.releasedAt ?? null,
+				epoch: samePlanLease?.epoch ?? 1,
+				notice,
+				metadata,
+				handoffSummary: samePlanLease?.handoffSummary ?? null,
+				resultingVersion: samePlanLease?.resultingVersion ?? null,
+				lamport: register.lamport,
+			});
 
 			const overlappingPlans = this.db
 				.query<CrdtRegisterRow, [string, string, string]>(
@@ -1356,13 +1401,18 @@ export class AgentWorkspaceCrdtService {
 
 		return this.publishing(this.db.transaction(() => {
 			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
-			const props = parseStringArray(row.properties_json);
-			if (props.includes(WILDCARD_PROPERTY)) {
-				this.concurrency.heartbeatLock({
+			if (parseStringArray(row.properties_json).includes(WILDCARD_PROPERTY)) {
+				this.events.publish({
+					type: "lock",
+					state: "held",
+					tableId: row.table_id,
 					nodeId: row.node_id,
 					ownerId: agentId,
-					ttlMs,
-					nowIso,
+					expiresAt,
+					...this.concurrency.getLockEventPathExtras(
+						row.table_id,
+						row.node_id,
+					),
 				});
 			}
 			const register = this.publishLocalRegister({
@@ -1370,12 +1420,11 @@ export class AgentWorkspaceCrdtService {
 				hlcTs: nowIso,
 				expiresAt,
 			});
-			this.db.run(
-				`UPDATE agent_workspace_claims
-				 SET expires_at = ?, updated_at = ?, lamport = ?
-				 WHERE claim_id = ?`,
-				[expiresAt, nowIso, register.lamport, claimId],
-			);
+			this.leaseStore.updateLease(claimId, {
+				expiresAt,
+				updatedAt: nowIso,
+				lamport: register.lamport,
+			});
 			return toClaimRecord(this.loadClaimRow(claimId));
 		}), (claim) => [claimEvent(claim)]);
 	}
@@ -1458,12 +1507,17 @@ export class AgentWorkspaceCrdtService {
 					? new Date(nowMs + ttlMs).toISOString()
 					: row.expires_at;
 			if (ttlMs !== undefined && isWholeNode) {
-				// Keep the row lock lease in step with the claim lease.
-				this.concurrency.heartbeatLock({
+				this.events.publish({
+					type: "lock",
+					state: "held",
+					tableId: row.table_id,
 					nodeId: row.node_id,
 					ownerId: agentId,
-					ttlMs,
-					nowIso,
+					expiresAt: nextExpiresAt,
+					...this.concurrency.getLockEventPathExtras(
+						row.table_id,
+						row.node_id,
+					),
 				});
 			}
 
@@ -1526,28 +1580,16 @@ export class AgentWorkspaceCrdtService {
 				expiresAt: nextExpiresAt,
 			});
 
-			this.db.run(
-				`UPDATE agent_workspace_claims
-				 SET status = 'updating',
-					 notice = ?,
-					 metadata_json = ?,
-					 resulting_version = ?,
-					 lamport = ?,
-					 expires_at = ?,
-					 updated_at = ?
-				 WHERE claim_id = ?`,
-				[
-					nextNotice,
-					Object.keys(mergedMetadata).length > 0
-						? JSON.stringify(mergedMetadata)
-						: null,
-					version,
-					register.lamport,
-					nextExpiresAt,
-					nowIso,
-					claimId,
-				],
-			);
+			this.leaseStore.updateLease(claimId, {
+				status: "updating",
+				notice: nextNotice,
+				metadata:
+					Object.keys(mergedMetadata).length > 0 ? mergedMetadata : null,
+				resultingVersion: version,
+				lamport: register.lamport,
+				expiresAt: nextExpiresAt,
+				updatedAt: nowIso,
+			});
 
 			return {
 				claim: toClaimRecord(this.loadClaimRow(claimId)),
@@ -1639,31 +1681,25 @@ export class AgentWorkspaceCrdtService {
 				expiresAt: null,
 			});
 
-			this.db.run(
-				`UPDATE agent_workspace_claims
-				 SET status = 'completed',
-					 notice = ?,
-					 metadata_json = ?,
-					 handoff_summary = ?,
-					 resulting_version = ?,
-					 lamport = ?,
-					 updated_at = ?,
-					 released_at = ?
-				 WHERE claim_id = ?`,
-				[
-					notice,
-					JSON.stringify(mergedMetadata),
-					handoffSummary,
-					version,
-					register.lamport,
-					nowIso,
-					nowIso,
-					claimId,
-				],
-			);
+			this.leaseStore.updateLease(claimId, {
+				status: "completed",
+				notice,
+				metadata: mergedMetadata,
+				handoffSummary,
+				resultingVersion: version,
+				lamport: register.lamport,
+				updatedAt: nowIso,
+				releasedAt: nowIso,
+			});
 
 			const rowLockReleased = isWholeNode
-				? this.releaseOwnedRowLock(row.node_id, agentId)
+				? this.releaseOwnedRowLock(
+						row.node_id,
+						agentId,
+						row.table_id,
+						true,
+						nowIso,
+					)
 				: false;
 
 			return {
@@ -1726,20 +1762,23 @@ export class AgentWorkspaceCrdtService {
 				expiresAt: null,
 				deleted: true,
 			});
-			this.db.run(
-				`UPDATE agent_workspace_claims
-				 SET status = 'aborted',
-					 notice = ?,
-					 handoff_summary = ?,
-					 lamport = ?,
-					 updated_at = ?,
-					 released_at = ?
-				 WHERE claim_id = ?`,
-				[notice, notice, register.lamport, nowIso, nowIso, claimId],
-			);
+			this.leaseStore.updateLease(claimId, {
+				status: "aborted",
+				notice,
+				handoffSummary: notice,
+				lamport: register.lamport,
+				updatedAt: nowIso,
+				releasedAt: nowIso,
+			});
 
 			const rowLockReleased = props.includes(WILDCARD_PROPERTY)
-				? this.releaseOwnedRowLock(row.node_id, agentId)
+				? this.releaseOwnedRowLock(
+						row.node_id,
+						agentId,
+						row.table_id,
+						isActiveClaimStatus(row.status),
+						nowIso,
+					)
 				: false;
 
 			return {
@@ -1768,36 +1807,25 @@ export class AgentWorkspaceCrdtService {
 		if (limit === 0) {
 			return [];
 		}
-		const conds: string[] = [];
-		const params: Array<string | number> = [];
-		if (options.tableId) {
-			const tableId = this.tableKeys.resolve(options.tableId);
-			conds.push("table_id = ?");
-			params.push(tableId);
-		}
-		if (options.nodeId) {
-			conds.push("node_id = ?");
-			params.push(options.nodeId);
-		}
-		if (!options.includeReleased) {
-			conds.push("status IN ('claimed', 'updating')");
-		}
-		params.push(limit);
-		const where = conds.length > 0 ? `WHERE ${conds.join(" AND ")}` : "";
-		const rows = this.db
-			.query<WorkspaceClaimRow, Array<string | number>>(
-				`SELECT * FROM agent_workspace_claims
-				 ${where}
-				 ORDER BY updated_at DESC, lamport DESC
-				 LIMIT ?`,
-			)
-			.all(...params);
-		return rows
+		const leases = this.leaseStore.listLeases({
+			...(options.tableId
+				? { space: this.tableKeys.resolve(options.tableId) }
+				: {}),
+			kind: "claim",
+			...(options.nodeId ? { nodeId: options.nodeId } : {}),
+			...(options.includeReleased
+				? {}
+				: { statuses: ["claimed", "updating"] as const }),
+			orderBy: "updated_desc",
+			limit,
+		});
+		return leases
 			.filter(
-				(row) =>
-					options.includeReleased === true || !isExpired(row.expires_at, nowMs),
+				(lease) =>
+					options.includeReleased === true ||
+					!isExpired(lease.expiresAt, nowMs),
 			)
-			.map((row) => toClaimRecord(row, nowMs));
+			.map((lease) => toClaimRecord(leaseToClaimRow(lease), nowMs));
 	}
 
 	/**
@@ -1809,27 +1837,18 @@ export class AgentWorkspaceCrdtService {
 	): WorkspaceClaimRecord[] {
 		this.ensureSchema();
 		const { nowMs } = resolveNow(options.nowIso);
-		const conds: string[] = ["status IN ('claimed', 'updating')"];
-		const params: string[] = [];
-		if (options.tableId) {
-			const tableId = this.tableKeys.resolve(options.tableId);
-			conds.push("table_id = ?");
-			params.push(tableId);
-		}
-		if (options.nodeId) {
-			conds.push("node_id = ?");
-			params.push(options.nodeId);
-		}
-		const rows = this.db
-			.query<WorkspaceClaimRow, string[]>(
-				`SELECT * FROM agent_workspace_claims
-				 WHERE ${conds.join(" AND ")}
-				 ORDER BY updated_at DESC, lamport DESC`,
-			)
-			.all(...params);
-		return rows
-			.filter((row) => !isExpired(row.expires_at, nowMs))
-			.map((row) => toClaimRecord(row, nowMs));
+		const leases = this.leaseStore.listLeases({
+			...(options.tableId
+				? { space: this.tableKeys.resolve(options.tableId) }
+				: {}),
+			kind: "claim",
+			...(options.nodeId ? { nodeId: options.nodeId } : {}),
+			statuses: ["claimed", "updating"],
+			orderBy: "updated_desc",
+		});
+		return leases
+			.filter((lease) => !isExpired(lease.expiresAt, nowMs))
+			.map((lease) => toClaimRecord(leaseToClaimRow(lease), nowMs));
 	}
 
 	/**
@@ -1871,14 +1890,14 @@ export class AgentWorkspaceCrdtService {
 		const matchesProp = (props: string[]): boolean =>
 			property === null || intersectsFacets(props, [property]);
 
-		const claims = this.db
-			.query<WorkspaceClaimRow, Array<string | number>>(
-				`SELECT * FROM agent_workspace_claims
-				 WHERE ${where}
-				 ORDER BY lamport DESC, updated_at DESC`,
-			)
-			.all(...params)
-			.map((row) => toClaimRecord(row, nowMs))
+		const claims = this.leaseStore
+			.listLeases({
+				space: tableId,
+				kind: "claim",
+				...(nodeId ? { nodeId } : {}),
+				orderBy: "lamport_desc",
+			})
+			.map((lease) => toClaimRecord(leaseToClaimRow(lease), nowMs))
 			.filter((claim) => matchesProp(claim.properties));
 
 		const activeClaims = claims.filter((claim) =>
@@ -2020,79 +2039,86 @@ export class AgentWorkspaceCrdtService {
 export class WorkspaceClaimOccupancyInspector implements OccupancyInspector {
 	private readonly db: ISqliteDatabase;
 	private readonly tableKeys: TableKeyResolver;
-	private claimsTableSeen = false;
+	private readonly leases: LeaseStore;
+	private leasesTableSeen = false;
 
-	constructor(db: ISqliteDatabase) {
+	constructor(db: ISqliteDatabase, leaseStore?: LeaseStore) {
 		this.db = db;
 		this.tableKeys = new TableKeyResolver(db);
+		this.leases = leaseStore ?? new LeaseStore(db);
 	}
 
-	private hasClaimsTable(): boolean {
-		if (!this.claimsTableSeen) {
-			this.claimsTableSeen = Boolean(
-				this.db
-					.query<{ name: string }, [string]>(
-						`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
-					)
-					.get("agent_workspace_claims"),
-			);
+	private hasLeasesTable(): boolean {
+		if (!this.leasesTableSeen) {
+			const row = this.db
+				.query<{ name: string }, [string]>(
+					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+				)
+				.get("leases");
+			this.leasesTableSeen = Boolean(row);
 		}
-		return this.claimsTableSeen;
+		return this.leasesTableSeen;
 	}
 
 	findViolations(scope: OccupancyScope): OccupancyViolation[] {
-		if (!this.hasClaimsTable()) {
+		if (!this.hasLeasesTable()) {
 			return [];
 		}
-		const nowMs = Date.parse(scope.nowIso);
 		const tableId = this.tableKeys.resolve(scope.tableId);
 		if (!scope.scope && scope.properties.length === 0) {
 			return [];
 		}
-		const targetScope =
-			scope.scope ??
-			createTableRowScope(tableId, scope.nodeId, scope.properties);
-		return this.db
-			.query<WorkspaceClaimRow, [string, string]>(
-				`SELECT * FROM agent_workspace_claims
-				 WHERE table_id = ? AND node_id = ? AND status IN ('claimed', 'updating')
-				 ORDER BY acquired_at ASC, claim_id ASC`,
-			)
-			.all(tableId, scope.nodeId)
-			.filter(
-				(row) =>
-					row.agent_id !== scope.actorId && !isExpired(row.expires_at, nowMs),
-			)
-			.flatMap((row): OccupancyViolation[] => {
-				const claimScope = createTableRowScope(
-					tableId,
-					row.node_id,
-					parseStringArray(row.properties_json),
-				);
-				if (!overlaps(targetScope, claimScope)) {
-					return [];
-				}
-				const overlap = overlappingFacets(
-					targetScope.facets,
-					claimScope.facets,
-				);
-				if (overlap.length === 0) {
-					return [];
-				}
-				return [
-					{
-						kind: "workspace-claim",
-						tableId: row.table_id,
-						nodeId: row.node_id,
-						holderId: row.agent_id,
-						holderClaimId: row.claim_id,
-						holderPlanId: row.plan_id,
-						overlappingProperties: overlap,
-						notice: row.notice,
-						expiresAt: row.expires_at,
-					},
-				];
-			});
+		const targetScope = scope.scope
+			? normalizeScope({
+					space: tableId,
+					path: scope.scope.path,
+					depth: scope.scope.depth,
+					facets: scope.scope.facets,
+				})
+			: createTableRowScope(tableId, scope.nodeId, scope.properties);
+		const overlapping = this.leases.findOverlappingLeases(targetScope, {
+			nowIso: scope.nowIso,
+		});
+		const violations: OccupancyViolation[] = [];
+		for (const lease of overlapping) {
+			if (lease.holderAgentId === scope.actorId) {
+				continue;
+			}
+			const overlap = overlappingFacets(
+				targetScope.facets,
+				lease.scope.facets,
+			);
+			if (overlap.length === 0) {
+				continue;
+			}
+			const leaseNodeId = lease.path[0] ?? scope.nodeId;
+			if (lease.kind === "claim") {
+				violations.push({
+					kind: "workspace-claim",
+					tableId: lease.space,
+					nodeId: leaseNodeId,
+					holderId: lease.holderAgentId,
+					holderClaimId: lease.leaseId,
+					holderPlanId: lease.planId,
+					overlappingProperties: overlap,
+					notice: lease.notice,
+					expiresAt: lease.expiresAt,
+				});
+			} else {
+				violations.push({
+					kind: "row-lock",
+					tableId: lease.space,
+					nodeId: leaseNodeId,
+					holderId: lease.holderAgentId,
+					holderClaimId: null,
+					holderPlanId: null,
+					overlappingProperties: overlap,
+					notice: lease.notice,
+					expiresAt: lease.expiresAt,
+				});
+			}
+		}
+		return violations;
 	}
 }
 

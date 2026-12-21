@@ -285,9 +285,9 @@ describe('Cloudflare Durable Object SQLite portability', () => {
         )
         .all()
 
-      expect(applied.length).toBeGreaterThanOrEqual(14)
+      expect(applied.length).toBeGreaterThanOrEqual(15)
       expect(applied[0]).toEqual({ version: 1, name: 'initial-schema' })
-      expect(applied[applied.length - 1]?.version).toBe(14)
+      expect(applied[applied.length - 1]?.version).toBe(15)
       expect(storage.executedPragmas.some((p) => p.includes('foreign_keys = ON'))).toBe(true)
       expect(storage.maxObservedBindings).toBeLessThanOrEqual(
         CLOUDFLARE_DO_MAX_BIND_PARAMS,

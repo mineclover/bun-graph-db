@@ -1,3 +1,4 @@
+import { LeaseStore } from "@/application/occupancy/store/LeaseStore.js";
 import type { ISqliteDatabase } from "./SqlitePort.js";
 
 export interface DatabaseMigration {
@@ -317,6 +318,13 @@ export function createDatabaseMigrations(
 			name: "optimize-eav-indexes-and-write-triggers",
 			up: (database) => {
 				optimizeEavIndexesAndWriteTriggers(database);
+			},
+		},
+		{
+			version: 15,
+			name: "unified-lease-store",
+			up: (database) => {
+				new LeaseStore(database).ensureSchema();
 			},
 		},
 	];

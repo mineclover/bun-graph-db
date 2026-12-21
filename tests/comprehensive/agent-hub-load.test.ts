@@ -359,14 +359,14 @@ describe("QA-07 50 concurrent agents load and contention", () => {
 				) {
 					conflicts += 1;
 					const leaked = env.db
-						.query<{ claim_id: string }, [string]>(
-							`SELECT claim_id FROM agent_workspace_claims
+						.query<{ lease_id: string }, [string]>(
+							`SELECT lease_id FROM leases
 							 WHERE plan_id = ? LIMIT 1`,
 						)
 						.get(planId);
 					if (leaked) {
 						partialClaimViolations.push(
-							`rejected claim plan '${planId}' leaked claim '${leaked.claim_id}'`,
+							`rejected claim plan '${planId}' leaked claim '${leaked.lease_id}'`,
 						);
 					}
 				} else {
@@ -695,13 +695,13 @@ describe("QA-07 50 concurrent agents load and contention", () => {
 		expect(conflictError).toBeInstanceOf(PathClaimConflictError);
 		conflicts += 1;
 		const leakedConflict = env.db
-			.query<{ claim_id: string }, [string]>(
-				`SELECT claim_id FROM agent_workspace_claims WHERE plan_id = ? LIMIT 1`,
+			.query<{ lease_id: string }, [string]>(
+				`SELECT lease_id FROM leases WHERE plan_id = ? LIMIT 1`,
 			)
 			.get(conflictPlanId);
 		if (leakedConflict) {
 			partialClaimViolations.push(
-				`deterministic multi-path conflict leaked claim '${leakedConflict.claim_id}'`,
+				`deterministic multi-path conflict leaked claim '${leakedConflict.lease_id}'`,
 			);
 		}
 		expect(recordCheck("verify-checker-after", verifyFree)?.decision).toBe(
