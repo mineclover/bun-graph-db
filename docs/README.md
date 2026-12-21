@@ -47,7 +47,7 @@ lastVerified: "2026-12-09"
 - [구현과 연결되는 문서 관리](./development/DOCUMENTATION_POLICY.md)
 - [벡터 검색과 대규모 저장소 비교 기준선](./architecture/vector-and-storage-comparison.md)
 - [에이전트 허브 기본 구성 설계](./architecture/agent-hub-design.md)
-- [점유 프로토콜 v1 (제안 명세)](./architecture/occupancy-protocol.md)
+- [점유 프로토콜 v1 (수용 명세)](./architecture/occupancy-protocol.md)
 - [성능 모니터링 및 QA 전문 영역 (`docs/qa/`)](./qa/README.md) · [기능 리스트](./qa/feature-list.md) · [평가 기준](./qa/evaluation-criteria.md)
 - [MCP 참조](./mcp/README.md)
 - [의존성 업데이트 정책](./development/DEPENDENCY_UPDATE_WAVES.md)
