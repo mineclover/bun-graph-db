@@ -60,5 +60,8 @@ jobs:
       - name: Syntax-check hook scripts
         run: node --check bin/agent-hub-hook && node --check scripts/hub-pre-commit
 
+      - name: Build bundles
+        run: pnpm run build
+
       - name: Run cross-platform and hub tests
         run: pnpm exec vitest run tests/unit/cross-platform-paths.test.ts tests/unit/agent-hub-m1.test.ts tests/unit/agent-hub-m2.test.ts tests/unit/agent-hub-m3.test.ts tests/unit/agent-hub-m4.test.ts tests/unit/agent-hub-m5.test.ts tests/unit/agent-hub-telemetry.test.ts tests/unit/agent-hub-hook-faults.test.ts tests/unit/agent-hub-security.test.ts tests/unit/pm-observability.test.ts

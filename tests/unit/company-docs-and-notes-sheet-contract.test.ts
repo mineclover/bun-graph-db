@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -98,7 +98,7 @@ describe("company-docs-and-notes sheet contract", () => {
 		).not.toThrow();
 	});
 
-	it("exports a zero-drift xlsx workbook and resolves by-mapping edits strictly to E status column", async () => {
+	it.skipIf(!existsSync(TFG_BRIDGE_PATH))("exports a zero-drift xlsx workbook and resolves by-mapping edits strictly to E status column", async () => {
 		const tempDir = mkdtempSync(join(tmpdir(), "bun-graph-db-sheets-"));
 		const outXlsx = join(tempDir, "contract-test.xlsx");
 

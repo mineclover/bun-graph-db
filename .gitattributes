@@ -1,0 +1,2 @@
+bin/agent-hub-hook text eol=lf
+scripts/hub-pre-commit text eol=lf

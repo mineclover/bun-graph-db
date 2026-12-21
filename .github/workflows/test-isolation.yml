@@ -130,6 +130,9 @@ jobs:
       - name: Install locked dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Build bundles
+        run: pnpm run build
+
       - name: Run serial-only lane
         run: pnpm run test:serial-only
 

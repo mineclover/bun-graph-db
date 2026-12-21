@@ -29,17 +29,22 @@ function errorMessage(error) {
 	return error instanceof Error ? error.message : String(error);
 }
 
-function readStdin() {
+async function readStdin() {
 	if (process.stdin.isTTY) return "";
+	let raw = "";
 	try {
-		return readFileSync(0, "utf8");
+		process.stdin.setEncoding("utf8");
+		for await (const chunk of process.stdin) {
+			raw += typeof chunk === "string" ? chunk : String(chunk);
+		}
 	} catch {
 		return "";
 	}
+	return raw;
 }
 
-function parsePayload() {
-	const raw = readStdin();
+async function parsePayload() {
+	const raw = await readStdin();
 	if (!raw.trim()) return {};
 	try {
 		const parsed = JSON.parse(raw);
@@ -457,7 +462,9 @@ async function handlePostToolUse(payload, config) {
 
 function canonicalPath(path) {
 	try {
-		return realpathSync(path);
+		return typeof realpathSync.native === "function"
+			? realpathSync.native(path)
+			: realpathSync(path);
 	} catch {
 		return resolvePath(path);
 	}
@@ -612,7 +619,7 @@ async function handleSessionEnd(payload, config) {
 async function main() {
 	const config = readConfig();
 	if (!config.baseUrl) return;
-	const payload = parsePayload();
+	const payload = await parsePayload();
 	const eventName =
 		(typeof payload.hook_event_name === "string" &&
 			payload.hook_event_name.trim()) ||

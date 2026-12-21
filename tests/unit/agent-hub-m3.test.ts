@@ -2610,7 +2610,9 @@ describe("M3 access control, portability, and lifecycle", () => {
 			expect(existsSync(absolute), script).toBe(true);
 			const source = readFileSync(absolute, "utf8");
 			expect(source.startsWith("#!/usr/bin/env node\n"), script).toBe(true);
-			expect(statSync(absolute).mode & 0o111, script).not.toBe(0);
+			if (process.platform !== "win32") {
+				expect(statSync(absolute).mode & 0o111, script).not.toBe(0);
+			}
 			const specifiers = [
 				...source.matchAll(/from\s+["']([^"']+)["']/g),
 			].map((match) => match[1] ?? "");
