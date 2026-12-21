@@ -2169,7 +2169,57 @@ export class PathIndexService {
 		const nodeIds = [...movedPathById.keys()];
 		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 2);
 
-		if (this.hasTable("agent_workspace_claims")) {
+		if (this.hasTable("leases")) {
+			const updateLeaseStmt = this.db.query<unknown, [string, string]>(
+				`UPDATE leases SET metadata_json = ? WHERE lease_id = ?`,
+			);
+			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
+				const chunk = nodeIds.slice(offset, offset + chunkSize);
+				const pathValues = chunk.map((nodeId) => JSON.stringify([nodeId]));
+				const placeholders = pathValues.map(() => "?").join(", ");
+				const rows = this.db
+					.query<
+						{
+							lease_id: string;
+							path_json: string;
+							metadata_json: string | null;
+						},
+						string[]
+					>(
+						`SELECT lease_id, path_json, metadata_json
+						 FROM leases
+						 WHERE space IN (?, ?)
+						   AND kind = 'claim'
+						   AND status IN ('claimed', 'updating')
+						   AND path_json IN (${placeholders})`,
+					)
+					.all(table.id, table.identifier, ...pathValues);
+				for (const row of rows) {
+					let nodeId: string | undefined;
+					try {
+						const parsed = JSON.parse(row.path_json) as unknown;
+						if (
+							Array.isArray(parsed) &&
+							typeof parsed[0] === "string"
+						) {
+							nodeId = parsed[0];
+						}
+					} catch {
+						// Ignore malformed stored paths.
+					}
+					if (nodeId === undefined) continue;
+					const nextPath = movedPathById.get(nodeId);
+					if (nextPath === undefined || !row.metadata_json) continue;
+					const updatedJson = rewriteJsonPathField(
+						row.metadata_json,
+						nextPath,
+					);
+					if (updatedJson !== null) {
+						updateLeaseStmt.run(updatedJson, row.lease_id);
+					}
+				}
+			}
+		} else if (this.hasTable("agent_workspace_claims")) {
 			const updateClaimStmt = this.db.query<unknown, [string, string]>(
 				`UPDATE agent_workspace_claims SET metadata_json = ? WHERE claim_id = ?`,
 			);
@@ -2262,7 +2312,38 @@ export class PathIndexService {
 		const reason = "Path overwritten by move";
 		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 4);
 
-		if (this.hasTable("agent_workspace_claims")) {
+		if (this.hasTable("leases")) {
+			const leaseChunkSize = Math.max(1, getMaxBindParams(this.db) - 6);
+			for (let offset = 0; offset < nodeIds.length; offset += leaseChunkSize) {
+				const chunk = nodeIds.slice(offset, offset + leaseChunkSize);
+				const pathValues = chunk.map((nodeId) => JSON.stringify([nodeId]));
+				const placeholders = pathValues.map(() => "?").join(", ");
+				const statement = this.db.query<
+					unknown,
+					[string, string, string, string, string, string, ...string[]]
+				>(
+					`UPDATE leases
+					 SET status = 'aborted',
+					     notice = ?,
+					     handoff_summary = ?,
+					     updated_at = ?,
+					     released_at = ?
+					 WHERE space IN (?, ?)
+					   AND kind = 'claim'
+					   AND status IN ('claimed', 'updating')
+					   AND path_json IN (${placeholders})`,
+				);
+				statement.run(
+					reason,
+					reason,
+					nowIso,
+					nowIso,
+					table.id,
+					table.identifier,
+					...pathValues,
+				);
+			}
+		} else if (this.hasTable("agent_workspace_claims")) {
 			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
 				const chunk = nodeIds.slice(offset, offset + chunkSize);
 				const placeholders = chunk.map(() => "?").join(", ");
@@ -2314,7 +2395,24 @@ export class PathIndexService {
 			}
 		}
 
-		if (this.hasTable("node_locks")) {
+		if (this.hasTable("leases")) {
+			const leaseChunkSize = Math.max(1, getMaxBindParams(this.db) - 4);
+			for (let offset = 0; offset < nodeIds.length; offset += leaseChunkSize) {
+				const chunk = nodeIds.slice(offset, offset + leaseChunkSize);
+				const pathValues = chunk.map((nodeId) => JSON.stringify([nodeId]));
+				const placeholders = pathValues.map(() => "?").join(", ");
+				const statement = this.db.query<
+					unknown,
+					[string, string, ...string[]]
+				>(
+					`DELETE FROM leases
+					 WHERE space IN (?, ?)
+					   AND kind = 'lock'
+					   AND path_json IN (${placeholders})`,
+				);
+				statement.run(table.id, table.identifier, ...pathValues);
+			}
+		} else if (this.hasTable("node_locks")) {
 			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
 				const chunk = nodeIds.slice(offset, offset + chunkSize);
 				const placeholders = chunk.map(() => "?").join(", ");

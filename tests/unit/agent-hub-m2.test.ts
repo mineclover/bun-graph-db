@@ -2149,12 +2149,28 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 		if (!overwrittenClaim || !sourcePlan || !overwrittenPlan) {
 			throw new Error("Expected seeded claims and plans");
 		}
-		const overwrittenLock = env.db
-			.query<{ owner_id: string }, [string]>(
-				`SELECT owner_id FROM node_locks WHERE node_id = ?`,
+		const overwrittenLeases = env.db
+			.query<
+				{ kind: string; holder_agent_id: string; facets_json: string },
+				[string]
+			>(
+				`SELECT kind, holder_agent_id, facets_json FROM leases WHERE lease_id = ?`,
 			)
-			.get(overwrittenClaim.nodeId);
-		expect(overwrittenLock?.owner_id).toBe("agent-dst");
+			.all(overwrittenClaim.claimId);
+		expect(overwrittenLeases).toEqual([
+			{
+				kind: "claim",
+				holder_agent_id: "agent-dst",
+				facets_json: '"*"',
+			},
+		]);
+		expect(
+			env.db
+				.query<{ lease_id: string }, [string]>(
+					`SELECT lease_id FROM leases WHERE kind = 'lock' AND path_json = ?`,
+				)
+				.get(JSON.stringify([overwrittenClaim.nodeId])),
+		).toBeNull();
 
 		env.pathIndex.applyMirrorChanges(
 			space.tableId,
@@ -2204,7 +2220,7 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 
 		const claimRow = env.db
 			.query<{ status: string }, [string]>(
-				`SELECT status FROM agent_workspace_claims WHERE claim_id = ?`,
+				`SELECT status FROM leases WHERE lease_id = ?`,
 			)
 			.get(overwrittenClaim.claimId);
 		expect(claimRow?.status).toBe("aborted");
@@ -2223,10 +2239,10 @@ describe("M2 P1 regressions (F-03, F-04)", () => {
 		expect(intentRow?.phase).toBe("aborted");
 		expect(
 			env.db
-				.query<{ node_id: string }, [string]>(
-					`SELECT node_id FROM node_locks WHERE node_id = ?`,
+				.query<{ lease_id: string }, [string]>(
+					`SELECT lease_id FROM leases WHERE kind = 'lock' AND path_json = ?`,
 				)
-				.get(overwrittenClaim.nodeId),
+				.get(JSON.stringify([overwrittenClaim.nodeId])),
 		).toBeNull();
 	});
 });

@@ -1,8 +1,15 @@
 import {
 	createTableLockScope,
 	createTableRowScope,
+	overlappingFacets,
 	type Scope,
 } from "@/application/occupancy/core/index.js";
+import {
+	createLockLeaseId,
+	isLeaseExpired,
+	isActiveLeaseStatus,
+	LeaseStore,
+} from "@/application/occupancy/store/index.js";
 import {
 	buildOccupancyReport,
 	DEFAULT_OCCUPANCY_MODE,
@@ -50,6 +57,8 @@ const SCHEMA_STATEMENTS = [
   updated_at TEXT NOT NULL
 );`,
 	`CREATE INDEX IF NOT EXISTS idx_node_revisions_table ON node_revisions(table_id);`,
+	// Legacy lock table kept for pre-WP3 databases until Checkpoint B retires it;
+	// new locks are written only to the unified `leases` store.
 	`CREATE TABLE IF NOT EXISTS node_locks (
   node_id TEXT PRIMARY KEY,
   table_id TEXT NOT NULL,
@@ -198,8 +207,30 @@ export interface RowConcurrencyServiceOptions {
 	occupancyMode?: OccupancyMode;
 	/** Additional occupancy source, such as agent workspace property claims. */
 	occupancyInspector?: OccupancyInspector;
+	/** Shared authoritative lease store; defaults to one bound to the service DB. */
+	leaseStore?: LeaseStore;
 	/** Receives lock and revision events once their transaction commits. */
 	events?: WorkspaceEventSink;
+}
+
+export interface TableLockRecord {
+	tableId: string;
+	ownerId: string;
+	acquiredAt: string;
+	expiresAt: string;
+	note: string | null;
+}
+
+export interface ClaimTableLockInput extends OccupancyControls {
+	tableId: string;
+	ownerId: string;
+	ttlMs?: number;
+	note?: string;
+	nowIso?: string;
+}
+
+export interface ClaimTableLockResult extends TableLockRecord {
+	occupancy: OccupancyReport;
 }
 
 export interface HeartbeatLockInput {
@@ -249,15 +280,6 @@ interface NodeRevisionRow {
 	updated_at: string;
 }
 
-interface NodeLockRow {
-	node_id: string;
-	table_id: string;
-	owner_id: string;
-	acquired_at: string;
-	expires_at: string;
-	note: string | null;
-}
-
 interface NodeChangeLogRow {
 	seq: number | bigint;
 	table_id: string;
@@ -303,11 +325,6 @@ function resolveNow(nowIso?: string): { nowIso: string; nowMs: number } {
 	return { nowIso, nowMs };
 }
 
-function isLockExpired(expiresAt: string, nowMs: number): boolean {
-	const expiresMs = Date.parse(expiresAt);
-	return Number.isNaN(expiresMs) || expiresMs <= nowMs;
-}
-
 function resolveChangeLimit(limit: number | undefined): number {
 	if (limit === undefined) {
 		return DEFAULT_CHANGE_LIMIT;
@@ -343,17 +360,6 @@ function toRevisionRecord(row: NodeRevisionRow): NodeRevisionRecord {
 	};
 }
 
-function toLockRecord(row: NodeLockRow): RowLockRecord {
-	return {
-		nodeId: row.node_id,
-		tableId: row.table_id,
-		ownerId: row.owner_id,
-		acquiredAt: row.acquired_at,
-		expiresAt: row.expires_at,
-		note: row.note,
-	};
-}
-
 function toChangeEntry(row: NodeChangeLogRow): NodeChangeEntry {
 	return {
 		seq: Number(row.seq),
@@ -372,8 +378,8 @@ function toChangeEntry(row: NodeChangeLogRow): NodeChangeEntry {
  * `ISqliteDatabase` port (Node 26 `node:sqlite`, `sql.js`, Cloudflare DO SQLite).
  *
  * It never alters existing `nodes` DDL; instead it adds optimistic version
- * tracking (`node_revisions`), time-bounded advisory row leases (`node_locks`),
- * and an append-only change ledger (`node_change_log`).
+ * tracking (`node_revisions`), time-bounded row/table locks in the unified
+ * `leases` store, and an append-only change ledger (`node_change_log`).
  */
 export class RowConcurrencyService {
 	private schemaReady = false;
@@ -381,6 +387,8 @@ export class RowConcurrencyService {
 	private readonly db: ISqliteDatabase;
 
 	private readonly tableKeys: TableKeyResolver;
+
+	private readonly leaseStore: LeaseStore;
 
 	private readonly occupancyMode: OccupancyMode;
 
@@ -391,6 +399,7 @@ export class RowConcurrencyService {
 	constructor(db: ISqliteDatabase, options: RowConcurrencyServiceOptions = {}) {
 		this.db = db;
 		this.tableKeys = new TableKeyResolver(db);
+		this.leaseStore = options.leaseStore ?? new LeaseStore(db);
 		const mode = options.occupancyMode ?? DEFAULT_OCCUPANCY_MODE;
 		if (!isOccupancyMode(mode)) {
 			throw new RangeError("occupancyMode must be 'advisory' or 'enforce'");
@@ -408,6 +417,18 @@ export class RowConcurrencyService {
 	/** The service-wide occupancy floor. */
 	getOccupancyMode(): OccupancyMode {
 		return this.occupancyMode;
+	}
+
+	/** Hub path metadata attached to lock events for a row node. */
+	getLockEventPathExtras(
+		tableId: string | null,
+		nodeId: string,
+	): {
+		path?: string;
+		scope?: "subtree";
+		metadata?: Record<string, unknown>;
+	} {
+		return this.lockEventPathExtras(tableId, nodeId);
 	}
 
 	/**
@@ -453,6 +474,7 @@ export class RowConcurrencyService {
 			for (const statement of SCHEMA_STATEMENTS) {
 				this.db.exec(statement);
 			}
+			this.leaseStore.ensureSchema();
 			const propertyRevisionsExisted = this.db
 				.query<{ name: string }, [string]>(
 					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
@@ -485,7 +507,6 @@ export class RowConcurrencyService {
 		const tables = [
 			"node_revisions",
 			PROPERTY_REVISION_TABLE,
-			"node_locks",
 			"node_change_log",
 		];
 		for (const table of tables) {
@@ -525,42 +546,55 @@ export class RowConcurrencyService {
 	): OccupancyViolation[] {
 		const violations: OccupancyViolation[] = [];
 		if (includeRowLocks) {
-			const lock = this.db
-				.query<NodeLockRow, [string]>(
-					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
-					 FROM node_locks
-					 WHERE node_id = ?`,
-				)
-				.get(scope.nodeId);
-			if (
-				lock &&
-				!isLockExpired(lock.expires_at, scope.nowMs) &&
-				lock.owner_id !== scope.actorId
-			) {
+			const locks = this.leaseStore.findOverlappingLeases(scope.coreScope, {
+				nowIso: scope.nowIso,
+				kinds: ["lock"],
+			});
+			for (const lock of locks) {
+				if (lock.holderAgentId === scope.actorId) {
+					continue;
+				}
+				const overlap = overlappingFacets(
+					scope.coreScope.facets,
+					lock.scope.facets,
+				);
 				violations.push({
 					kind: "row-lock",
-					tableId: lock.table_id,
-					nodeId: lock.node_id,
-					holderId: lock.owner_id,
+					tableId: lock.space,
+					nodeId: lock.path[0] ?? scope.nodeId,
+					holderId: lock.holderAgentId,
 					holderClaimId: null,
 					holderPlanId: null,
-					overlappingProperties: [...scope.properties],
-					notice: lock.note,
-					expiresAt: lock.expires_at,
+					overlappingProperties:
+						overlap.length > 0 ? overlap : [...scope.properties],
+					notice: lock.notice,
+					expiresAt: lock.expiresAt,
 				});
 			}
 		}
 		if (this.occupancyInspector) {
-			violations.push(
-				...this.occupancyInspector.findViolations({
-					tableId: scope.tableId,
-					nodeId: scope.nodeId,
-					actorId: scope.actorId,
-					properties: scope.properties,
-					scope: scope.coreScope,
-					nowIso: scope.nowIso,
-				}),
-			);
+			const inspected = this.occupancyInspector.findViolations({
+				tableId: scope.tableId,
+				nodeId: scope.nodeId,
+				actorId: scope.actorId,
+				properties: scope.properties,
+				scope: scope.coreScope,
+				nowIso: scope.nowIso,
+			});
+			for (const violation of inspected) {
+				const duplicate = violations.some(
+					(existing) =>
+						existing.kind === violation.kind &&
+						existing.holderId === violation.holderId &&
+						existing.tableId === violation.tableId &&
+						existing.nodeId === violation.nodeId &&
+						existing.holderClaimId === violation.holderClaimId &&
+						existing.expiresAt === violation.expiresAt,
+				);
+				if (!duplicate) {
+					violations.push(violation);
+				}
+			}
 		}
 		return violations;
 	}
@@ -649,21 +683,22 @@ export class RowConcurrencyService {
 
 	reapExpiredLocks(nowIso?: string): number {
 		this.ensureSchema();
-		const { nowMs } = resolveNow(nowIso);
+		const { nowIso: resolvedNowIso, nowMs } = resolveNow(nowIso);
 		return this.db.transaction(() => {
-			const rows = this.db
-				.query<Pick<NodeLockRow, "node_id" | "expires_at">, []>(
-					`SELECT node_id, expires_at FROM node_locks`,
-				)
-				.all();
+			const rows = this.leaseStore.listLeases({
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+			});
 			let reaped = 0;
 			for (const row of rows) {
-				if (!isLockExpired(row.expires_at, nowMs)) {
+				if (!isLeaseExpired(row.expiresAt, nowMs)) {
 					continue;
 				}
-				this.db.run(`DELETE FROM node_locks WHERE node_id = ?`, [
-					row.node_id,
-				]);
+				this.leaseStore.updateLease(row.leaseId, {
+					status: "expired",
+					releasedAt: resolvedNowIso,
+					updatedAt: resolvedNowIso,
+				});
 				reaped += 1;
 			}
 			return reaped;
@@ -688,25 +723,53 @@ export class RowConcurrencyService {
 		const dryRun = input.dryRun === true;
 		const properties = [WILDCARD_PROPERTY];
 		const coreScope = createTableLockScope(tableId, [nodeId]);
+		const lockId = createLockLeaseId(tableId, [nodeId]);
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.db
-				.query<NodeLockRow, [string]>(
-					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
-					 FROM node_locks
-					 WHERE node_id = ?`,
-				)
-				.get(nodeId);
+			const existingLease = this.leaseStore.getLease(lockId);
+			const existing =
+				existingLease && existingLease.kind === "lock"
+					? existingLease
+					: null;
 
 			if (
 				existing &&
-				!isLockExpired(existing.expires_at, nowMs) &&
-				existing.owner_id !== ownerId
+				isActiveLeaseStatus(existing.status) &&
+				!isLeaseExpired(existing.expiresAt, nowMs) &&
+				existing.holderAgentId !== ownerId
 			) {
 				throw new RowLockConflictError(
 					nodeId,
-					existing.owner_id,
-					existing.expires_at,
+					existing.holderAgentId,
+					existing.expiresAt,
+				);
+			}
+			const overlappingLocks = this.leaseStore.findOverlappingLeases(
+				coreScope,
+				{ nowIso, kinds: ["lock"] },
+			);
+			for (const lease of overlappingLocks) {
+				if (lease.leaseId === lockId) continue;
+				if (lease.holderAgentId === ownerId) continue;
+				throw new RowLockConflictError(
+					nodeId,
+					lease.holderAgentId,
+					lease.expiresAt,
+				);
+			}
+			const wholeNodeClaim = this.leaseStore
+				.findOverlappingLeases(coreScope, { nowIso, kinds: ["claim"] })
+				.find(
+					(lease) =>
+						lease.holderAgentId !== ownerId &&
+						lease.depth === "self" &&
+						lease.facets === "*",
+				);
+			if (wholeNodeClaim) {
+				throw new RowLockConflictError(
+					nodeId,
+					wholeNodeClaim.holderAgentId,
+					wholeNodeClaim.expiresAt,
 				);
 			}
 
@@ -731,8 +794,10 @@ export class RowConcurrencyService {
 			const note =
 				input.note !== undefined
 					? input.note
-					: existing && existing.owner_id === ownerId
-						? existing.note
+					: existing &&
+						  isActiveLeaseStatus(existing.status) &&
+						  existing.holderAgentId === ownerId
+						? existing.notice
 						: null;
 
 			const lock: ClaimLockResult = {
@@ -748,18 +813,28 @@ export class RowConcurrencyService {
 				return lock;
 			}
 
-			this.db.run(
-				`INSERT INTO node_locks (
-					node_id, table_id, owner_id, acquired_at, expires_at, note
-				 ) VALUES (?, ?, ?, ?, ?, ?)
-				 ON CONFLICT(node_id) DO UPDATE SET
-					table_id = excluded.table_id,
-					owner_id = excluded.owner_id,
-					acquired_at = excluded.acquired_at,
-					expires_at = excluded.expires_at,
-					note = excluded.note`,
-				[nodeId, tableId, ownerId, nowIso, expiresAt, note],
-			);
+			this.leaseStore.saveLease({
+				leaseId: lockId,
+				kind: "lock",
+				space: tableId,
+				path: [nodeId],
+				depth: "subtree",
+				facets: "*",
+				holderSubjectId: existing?.holderSubjectId ?? null,
+				holderAgentId: ownerId,
+				planId: null,
+				status: "claimed",
+				expiresAt,
+				acquiredAt: nowIso,
+				updatedAt: nowIso,
+				releasedAt: null,
+				epoch: existing?.epoch ?? 1,
+				notice: note,
+				metadata: null,
+				handoffSummary: null,
+				resultingVersion: null,
+				lamport: 0,
+			});
 			this.events.publish({
 				type: "lock",
 				state: "held",
@@ -779,49 +854,46 @@ export class RowConcurrencyService {
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
 		const ttlMs = resolveTtlMs(input.ttlMs);
-		const { nowMs } = resolveNow(input.nowIso);
+		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.db
-				.query<NodeLockRow, [string]>(
-					`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
-					 FROM node_locks
-					 WHERE node_id = ?`,
-				)
-				.get(nodeId);
+			const existing = this.leaseStore.listLeases({
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+				nodeId,
+			})[0];
 
 			if (
 				!existing ||
-				existing.owner_id !== ownerId ||
-				isLockExpired(existing.expires_at, nowMs)
+				existing.holderAgentId !== ownerId ||
+				isLeaseExpired(existing.expiresAt, nowMs)
 			) {
 				throw new RowLockNotOwnedError(nodeId, ownerId);
 			}
 
-			this.db.run(
-				`UPDATE node_locks
-				 SET expires_at = ?
-				 WHERE node_id = ? AND owner_id = ?`,
-				[expiresAt, nodeId, ownerId],
-			);
+			this.leaseStore.updateLease(existing.leaseId, {
+				expiresAt,
+				updatedAt: nowIso,
+			});
+			const tableId = existing.space;
 			this.events.publish({
 				type: "lock",
 				state: "held",
-				tableId: existing.table_id,
+				tableId,
 				nodeId,
 				ownerId,
 				expiresAt,
-				...this.lockEventPathExtras(existing.table_id, nodeId),
+				...this.lockEventPathExtras(tableId, nodeId),
 			});
 
 			return {
-				nodeId: existing.node_id,
-				tableId: existing.table_id,
-				ownerId: existing.owner_id,
-				acquiredAt: existing.acquired_at,
+				nodeId: existing.path[0] ?? nodeId,
+				tableId,
+				ownerId: existing.holderAgentId,
+				acquiredAt: existing.acquiredAt,
 				expiresAt,
-				note: existing.note,
+				note: existing.notice,
 			};
 		}));
 	}
@@ -834,29 +906,31 @@ export class RowConcurrencyService {
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
 
 		return this.events.atomically(this.db.transaction(() => {
-			const existing = this.db
-				.query<Pick<NodeLockRow, "owner_id" | "table_id">, [string]>(
-					`SELECT owner_id, table_id FROM node_locks WHERE node_id = ?`,
-				)
-				.get(nodeId);
+			const existing = this.leaseStore.listLeases({
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+				nodeId,
+			})[0];
 			if (!existing) {
 				return { released: false };
 			}
-			if (existing.owner_id !== ownerId) {
+			if (existing.holderAgentId !== ownerId) {
 				throw new RowLockNotOwnedError(nodeId, ownerId);
 			}
-			this.db.run(
-				`DELETE FROM node_locks WHERE node_id = ? AND owner_id = ?`,
-				[nodeId, ownerId],
-			);
+			const releasedAt = new Date().toISOString();
+			this.leaseStore.updateLease(existing.leaseId, {
+				status: "released",
+				releasedAt,
+				updatedAt: releasedAt,
+			});
 			this.events.publish({
 				type: "lock",
 				state: "released",
-				tableId: existing.table_id,
+				tableId: existing.space,
 				nodeId,
 				ownerId,
 				expiresAt: null,
-				...this.lockEventPathExtras(existing.table_id, nodeId),
+				...this.lockEventPathExtras(existing.space, nodeId),
 			});
 			return { released: true };
 		}));
@@ -870,25 +944,240 @@ export class RowConcurrencyService {
 		const tableId = options.tableId
 			? this.tableKeys.resolve(options.tableId)
 			: undefined;
-		const rows = tableId
-			? this.db
-					.query<NodeLockRow, [string]>(
-						`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
-						 FROM node_locks
-						 WHERE table_id = ?
-						 ORDER BY expires_at ASC, node_id ASC`,
-					)
-					.all(tableId)
-			: this.db
-					.query<NodeLockRow, []>(
-						`SELECT node_id, table_id, owner_id, acquired_at, expires_at, note
-						 FROM node_locks
-						 ORDER BY expires_at ASC, node_id ASC`,
-					)
-					.all();
-		return rows
-			.filter((row) => !isLockExpired(row.expires_at, nowMs))
-			.map(toLockRecord);
+		const scope = tableId !== undefined ? { space: tableId } : {};
+		const lockLeases = this.leaseStore
+			.listLeases({
+				...scope,
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+			})
+			.filter(
+				(lease) =>
+					lease.path.length === 1 &&
+					!isLeaseExpired(lease.expiresAt, nowMs),
+			);
+		const claimLeases = this.leaseStore
+			.listLeases({
+				...scope,
+				kind: "claim",
+				statuses: ["claimed", "updating"],
+			})
+			.filter(
+				(lease) =>
+					lease.path.length === 1 &&
+					lease.depth === "self" &&
+					lease.facets === "*" &&
+					!isLeaseExpired(lease.expiresAt, nowMs),
+			);
+		const byNode = new Map<string, RowLockRecord>();
+		for (const lease of lockLeases) {
+			const nodeId = lease.path[0];
+			if (nodeId === undefined) continue;
+			byNode.set(`${lease.space}\0${nodeId}`, {
+				nodeId,
+				tableId: lease.space,
+				ownerId: lease.holderAgentId,
+				acquiredAt: lease.acquiredAt,
+				expiresAt: lease.expiresAt,
+				note: lease.notice,
+			});
+		}
+		for (const lease of claimLeases) {
+			const nodeId = lease.path[0];
+			if (nodeId === undefined) continue;
+			const key = `${lease.space}\0${nodeId}`;
+			if (byNode.has(key)) continue;
+			byNode.set(key, {
+				nodeId,
+				tableId: lease.space,
+				ownerId: lease.holderAgentId,
+				acquiredAt: lease.acquiredAt,
+				expiresAt: lease.expiresAt,
+				note:
+					lease.notice ??
+					(lease.planId ? `plan:${lease.planId}` : null),
+			});
+		}
+		return [...byNode.values()].sort(
+			(left, right) =>
+				left.expiresAt.localeCompare(right.expiresAt) ||
+				left.nodeId.localeCompare(right.nodeId),
+		);
+	}
+
+	/**
+	 * Acquires a table-wide lock (`path: []`, `subtree`, `"*"`) that excludes
+	 * every row/cell claim and row/table lock in the same table.
+	 */
+	claimTableLock(input: ClaimTableLockInput): ClaimTableLockResult {
+		this.ensureSchema();
+		const tableId = this.tableKeys.resolve(
+			requireIdentifier(input.tableId, "tableId"),
+		);
+		const ownerId = requireIdentifier(input.ownerId, "ownerId");
+		const ttlMs = resolveTtlMs(input.ttlMs);
+		const { nowIso, nowMs } = resolveNow(input.nowIso);
+		const expiresAt = new Date(nowMs + ttlMs).toISOString();
+		const dryRun = input.dryRun === true;
+		const tableScope = createTableLockScope(tableId, []);
+		const lockId = createLockLeaseId(tableId, []);
+
+		return this.events.atomically(this.db.transaction(() => {
+			const existingLease = this.leaseStore.getLease(lockId);
+			const existing =
+				existingLease && existingLease.kind === "lock"
+					? existingLease
+					: null;
+			const overlapping = this.leaseStore.findOverlappingLeases(tableScope, {
+				nowIso,
+			});
+			for (const lease of overlapping) {
+				if (lease.leaseId === lockId && lease.holderAgentId === ownerId) {
+					continue;
+				}
+				if (lease.leaseId === lockId) continue;
+				if (lease.holderAgentId === ownerId) continue;
+				throw new RowLockConflictError(
+					tableId,
+					lease.holderAgentId,
+					lease.expiresAt,
+				);
+			}
+			if (
+				existing &&
+				isActiveLeaseStatus(existing.status) &&
+				!isLeaseExpired(existing.expiresAt, nowMs) &&
+				existing.holderAgentId !== ownerId
+			) {
+				throw new RowLockConflictError(
+					tableId,
+					existing.holderAgentId,
+					existing.expiresAt,
+				);
+			}
+			const occupancy = this.applyOccupancyPolicy(
+				input.occupancy,
+				dryRun,
+				[WILDCARD_PROPERTY],
+				[],
+			);
+			const note =
+				input.note !== undefined
+					? input.note
+					: existing &&
+						  isActiveLeaseStatus(existing.status) &&
+						  existing.holderAgentId === ownerId
+						? existing.notice
+						: null;
+			const lock: ClaimTableLockResult = {
+				tableId,
+				ownerId,
+				acquiredAt: nowIso,
+				expiresAt,
+				note,
+				occupancy,
+			};
+			if (dryRun) {
+				return lock;
+			}
+			this.leaseStore.saveLease({
+				leaseId: lockId,
+				kind: "lock",
+				space: tableId,
+				path: [],
+				depth: "subtree",
+				facets: "*",
+				holderSubjectId: existing?.holderSubjectId ?? null,
+				holderAgentId: ownerId,
+				planId: null,
+				status: "claimed",
+				expiresAt,
+				acquiredAt: nowIso,
+				updatedAt: nowIso,
+				releasedAt: null,
+				epoch: existing?.epoch ?? 1,
+				notice: note,
+				metadata: null,
+				handoffSummary: null,
+				resultingVersion: null,
+				lamport: 0,
+			});
+			this.events.publish({
+				type: "lock",
+				state: "held",
+				tableId,
+				nodeId: "",
+				ownerId,
+				expiresAt,
+			});
+			return lock;
+		}));
+	}
+
+	/** Releases a table-wide lock owned by `ownerId`. */
+	releaseTableLock(input: { tableId: string; ownerId: string }): {
+		released: boolean;
+	} {
+		this.ensureSchema();
+		const tableId = this.tableKeys.resolve(
+			requireIdentifier(input.tableId, "tableId"),
+		);
+		const ownerId = requireIdentifier(input.ownerId, "ownerId");
+		const lockId = createLockLeaseId(tableId, []);
+		return this.events.atomically(this.db.transaction(() => {
+			const existing = this.leaseStore.getLease(lockId);
+			if (
+				existing?.kind !== "lock" ||
+				!isActiveLeaseStatus(existing?.status ?? "")
+			) {
+				return { released: false };
+			}
+			if (existing.holderAgentId !== ownerId) {
+				throw new RowLockNotOwnedError(tableId, ownerId);
+			}
+			const releasedAt = new Date().toISOString();
+			this.leaseStore.updateLease(lockId, {
+				status: "released",
+				releasedAt,
+				updatedAt: releasedAt,
+			});
+			this.events.publish({
+				type: "lock",
+				state: "released",
+				tableId,
+				nodeId: "",
+				ownerId,
+				expiresAt: null,
+			});
+			return { released: true };
+		}));
+	}
+
+	/** Lists active table-wide locks, optionally restricted to one table. */
+	listActiveTableLocks(
+		options: { tableId?: string; nowIso?: string } = {},
+	): TableLockRecord[] {
+		this.ensureSchema();
+		const { nowMs } = resolveNow(options.nowIso);
+		const leases = this.leaseStore
+			.listLeases({
+				...(options.tableId !== undefined
+					? { space: this.tableKeys.resolve(options.tableId) }
+					: {}),
+				kind: "lock",
+				statuses: ["claimed", "updating"],
+			})
+			.filter(
+				(lease) =>
+					lease.path.length === 0 && !isLeaseExpired(lease.expiresAt, nowMs),
+			);
+		return leases.map((lease) => ({
+			tableId: lease.space,
+			ownerId: lease.holderAgentId,
+			acquiredAt: lease.acquiredAt,
+			expiresAt: lease.expiresAt,
+			note: lease.notice,
+		}));
 	}
 
 	commitWithVersionCheck<T>(
@@ -934,18 +1223,20 @@ export class RowConcurrencyService {
 
 		return this.events.atomically(this.db.transaction(() => {
 			if (requireLockByOwner !== undefined) {
-				const lock = this.db
-					.query<Pick<NodeLockRow, "owner_id" | "expires_at">, [string]>(
-						`SELECT owner_id, expires_at
-						 FROM node_locks
-						 WHERE node_id = ?`,
-					)
-					.get(nodeId);
-				if (
-					!lock ||
-					lock.owner_id !== requireLockByOwner ||
-					isLockExpired(lock.expires_at, nowMs)
-				) {
+				const lockScope = createTableRowScope(tableId, nodeId, [
+					WILDCARD_PROPERTY,
+				]);
+				const lock = this.leaseStore
+					.findOverlappingLeases(lockScope, { nowIso })
+					.find(
+						(lease) =>
+							lease.holderAgentId === requireLockByOwner &&
+							(lease.kind === "lock" ||
+								(lease.kind === "claim" &&
+									lease.depth === "self" &&
+									lease.facets === "*")),
+					);
+				if (!lock) {
 					throw new RowLockNotOwnedError(nodeId, requireLockByOwner);
 				}
 			}
