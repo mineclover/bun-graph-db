@@ -7,6 +7,7 @@ import {
 	computeVerdict,
 	countDefects,
 	countQaFeatures,
+	generateHubQaReport,
 	parseFeatureList,
 	type DefectCounts,
 	type GateId,
@@ -225,5 +226,36 @@ describe("hub QA report", () => {
 		expect(markdown).toContain("Open/partial items: none");
 		expect(markdown).toContain("`QA-13`");
 		expect(markdown).not.toContain("\u2026");
+	});
+
+	it("runs hook and pre-commit suites in full-mode G5 while keeping fast mode lean", async () => {
+		const fast = await generateHubQaReport({
+			mode: "fast",
+			dryRun: true,
+			skipBrowser: false,
+			skipBenchmarks: false,
+		});
+		const full = await generateHubQaReport({
+			mode: "full",
+			dryRun: true,
+			skipBrowser: false,
+			skipBenchmarks: false,
+		});
+
+		expect(fast.gates.G5.checks.map((check) => check.name)).toEqual([
+			"check:mcp-spec",
+		]);
+		expect(full.gates.G5.checks.map((check) => check.name)).toEqual([
+			"check:mcp-spec",
+			"agent-hub-hook-faults.test.ts",
+			"agent-hub-m3.test.ts",
+		]);
+		const fullCommands = full.gates.G5.checks.map((check) => check.command);
+		expect(fullCommands).toEqual(
+			expect.arrayContaining([
+				expect.stringContaining("agent-hub-hook-faults.test.ts"),
+				expect.stringContaining("agent-hub-m3.test.ts"),
+			]),
+		);
 	});
 });

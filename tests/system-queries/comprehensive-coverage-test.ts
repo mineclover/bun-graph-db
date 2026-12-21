@@ -247,7 +247,7 @@ if (process.argv.includes('--help') || process.argv.includes('-h')) {
   console.log(`
 🧪 Comprehensive Coverage Test Runner
 
-Usage: bun tests/system-queries/comprehensive-coverage-test.ts [command]
+Usage: node --import tsx tests/system-queries/comprehensive-coverage-test.ts [command]
 
 Commands:
   all          Run all validation tests (default)
@@ -258,9 +258,9 @@ Commands:
   errors       Validate error handling
 
 Examples:
-  bun tests/system-queries/comprehensive-coverage-test.ts
-  bun tests/system-queries/comprehensive-coverage-test.ts coverage
-  bun tests/system-queries/comprehensive-coverage-test.ts entities
+  node --import tsx tests/system-queries/comprehensive-coverage-test.ts
+  node --import tsx tests/system-queries/comprehensive-coverage-test.ts coverage
+  node --import tsx tests/system-queries/comprehensive-coverage-test.ts entities
 `)
   process.exit(0)
 }

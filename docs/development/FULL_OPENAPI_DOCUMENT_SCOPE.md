@@ -25,6 +25,16 @@ tables are data. Their attributes and attribute types can change after server
 startup, so their exact schemas belong in projection exports, not in the static
 API document.
 
+## Current Static Document Boundary
+
+The static builder `buildBunGraphDbOpenApiDocument()` in
+`src/core/schema/BunGraphDbOpenApiDocument.ts` documents the core stable API
+surface: OpenAPI projection export, table schema-audit, node embedding,
+hybrid-search, and root/table-scoped MCP JSON-RPC endpoints. Domain routes
+(`/api/hub/*`, `/api/workspace/*`, `/api/concurrency/*`, `/api/keys/*`,
+`/api/diagrams/*`) are documented in their domain guides instead of being
+inlined into this static document.
+
 ## Runtime Table Schema Access
 
 Runtime table schemas remain available through table projection endpoints:
