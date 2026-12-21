@@ -1,4 +1,9 @@
 import {
+	createTableLockScope,
+	createTableRowScope,
+	type Scope,
+} from "@/application/occupancy/core/index.js";
+import {
 	buildOccupancyReport,
 	DEFAULT_OCCUPANCY_MODE,
 	isOccupancyMode,
@@ -512,6 +517,7 @@ export class RowConcurrencyService {
 			nodeId: string;
 			actorId: string | null;
 			properties: string[];
+			coreScope: Scope;
 			nowIso: string;
 			nowMs: number;
 		},
@@ -551,6 +557,7 @@ export class RowConcurrencyService {
 					nodeId: scope.nodeId,
 					actorId: scope.actorId,
 					properties: scope.properties,
+					scope: scope.coreScope,
 					nowIso: scope.nowIso,
 				}),
 			);
@@ -593,13 +600,22 @@ export class RowConcurrencyService {
 				? requireIdentifier(input.actorId, "actorId")
 				: null;
 		const properties = normalizePropertyScope(input.properties);
+		const coreScope = createTableRowScope(tableId, nodeId, properties);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		return buildOccupancyReport({
 			mode: resolveOccupancyMode(this.occupancyMode, input.occupancy),
 			dryRun: true,
 			properties,
 			violations: this.collectViolations(
-				{ tableId, nodeId, actorId, properties, nowIso, nowMs },
+				{
+					tableId,
+					nodeId,
+					actorId,
+					properties,
+					coreScope,
+					nowIso,
+					nowMs,
+				},
 				true,
 			),
 		});
@@ -671,6 +687,7 @@ export class RowConcurrencyService {
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 		const dryRun = input.dryRun === true;
 		const properties = [WILDCARD_PROPERTY];
+		const coreScope = createTableLockScope(tableId, [nodeId]);
 
 		return this.events.atomically(this.db.transaction(() => {
 			const existing = this.db
@@ -698,7 +715,15 @@ export class RowConcurrencyService {
 				dryRun,
 				properties,
 				this.collectViolations(
-					{ tableId, nodeId, actorId: ownerId, properties, nowIso, nowMs },
+					{
+						tableId,
+						nodeId,
+						actorId: ownerId,
+						properties,
+						coreScope,
+						nowIso,
+						nowMs,
+					},
 					false,
 				),
 			);
@@ -899,6 +924,7 @@ export class RowConcurrencyService {
 				: DEFAULT_CHANGE_OP;
 		const actorId = input.actorId ?? null;
 		const properties = normalizePropertyScope(input.properties);
+		const coreScope = createTableRowScope(tableId, nodeId, properties);
 		const dryRun = input.dryRun === true;
 		let summaryJson: string | null = null;
 		if (input.summary !== undefined) {
@@ -934,6 +960,7 @@ export class RowConcurrencyService {
 						nodeId,
 						actorId: actorId ?? requireLockByOwner ?? null,
 						properties,
+						coreScope,
 						nowIso,
 						nowMs,
 					},
