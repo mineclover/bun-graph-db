@@ -8,6 +8,8 @@
 
 import { debugMcp } from '@/shared/utils/debugLog.js'
 import { deriveDefaultToolAnnotations, type McpToolAnnotations } from '../../mcp/http-server/modern-protocol.js'
+import type { AccessControl } from '../security/AccessControl.js'
+import type { SecurityAuditLog } from '../security/SecurityAuditLog.js'
 
 export interface McpToolInputSchema {
   type?: unknown
@@ -63,6 +65,18 @@ export interface McpToolAudience {
   id?: string
   role: AccessRole
   tableIds?: readonly string[]
+  /** Per-subject agent id allowlist carried by an authenticated AccessPrincipal. */
+  agentIds?: readonly string[]
+  /** Whether `<subjectId>:<session>` agent ids are allowed for the subject. */
+  allowSessionAgents?: boolean
+  /** Credential expiry carried by an authenticated AccessPrincipal. */
+  expiresAt?: string | number
+  /** Explicit marker that the audience is an authenticated principal. */
+  authenticated?: boolean
+  /** Access control instance backing agent id binding and audit records. */
+  accessControl?: AccessControl
+  /** Optional audit sink used when an AccessControl instance is not supplied. */
+  securityAuditLog?: SecurityAuditLog
 }
 
 type AccessRole = 'reader' | 'writer' | 'admin'
@@ -3380,6 +3394,29 @@ export class McpToolRegistry {
       openWorldHint: false,
     }
     const outputSchemaBase = 'https://json-schema.org/draft/2020-12/schema'
+    const leaseFencingFields = {
+      leaseTokens: {
+        type: 'array',
+        description:
+          'Presented lease fencing tokens as { claimId, epoch } objects or "<claimId>:<epoch>" wire strings. Invalid tokens fail with LEASE_TOKEN_INVALID.',
+        items: {
+          description:
+            'Structured { claimId, epoch } token object or "<claimId>:<epoch>" wire string.',
+          anyOf: [{ type: 'string' }, { type: 'object' }],
+        },
+      },
+      leaseToken: {
+        anyOf: [{ type: 'string' }, { type: 'object' }],
+        description:
+          'Optional singular lease fencing token ({ claimId, epoch } or "<claimId>:<epoch>") merged with leaseTokens.',
+      },
+      epoch: {
+        type: 'integer',
+        minimum: 1,
+        description:
+          'Expected lease grant epoch paired with the target claim ids for fencing checks; responses include the preserved epoch and leaseToken.',
+      },
+    }
 
     this.register({
       name: 'hub_tree',
@@ -3415,7 +3452,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_plan',
-      description: 'Announce planned path intents in a hub space and list overlapping claims.',
+      description:
+        'Announce planned path intents in a hub space and list overlapping claims. Disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table', tableIdArgument: 'space' },
       annotations: hubWriteAnnotations,
@@ -3450,7 +3488,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_claim',
-      description: 'Claim one or more hub paths atomically for an agent.',
+      description:
+        'Claim one or more hub paths atomically for an agent. Responses include each claim epoch and leaseToken; optional leaseTokens and epoch fence re-claims. Disallowed agentId fails with AGENT_ID_FORBIDDEN and invalid tokens with LEASE_TOKEN_INVALID.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table', tableIdArgument: 'space' },
       annotations: hubWriteAnnotations,
@@ -3479,6 +3518,7 @@ export class McpToolRegistry {
           },
           ttlMs: { type: 'integer', minimum: 1 },
           notice: { type: 'string' },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3486,6 +3526,9 @@ export class McpToolRegistry {
         type: 'object',
         properties: {
           space: { type: 'object' },
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           claims: { type: 'array', items: { type: 'object' } },
           overlappingPlans: { type: 'array', items: { type: 'object' } },
         },
@@ -3496,7 +3539,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_heartbeat',
-      description: 'Extend one or more active hub path claims.',
+      description:
+        'Extend one or more active hub path claims. Optional leaseTokens, leaseToken, and epoch fence the lifecycle call; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
@@ -3508,12 +3552,16 @@ export class McpToolRegistry {
           agentId: { type: 'string', minLength: 1 },
           claimIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
           ttlMs: { type: 'integer', minimum: 1 },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
         $schema: outputSchemaBase,
         type: 'object',
         properties: {
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           claims: { type: 'array', items: { type: 'object' } },
         },
         additionalProperties: true,
@@ -3523,7 +3571,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_complete',
-      description: 'Complete active hub path claims with a handoff summary.',
+      description:
+        'Complete active hub path claims with a handoff summary. Optional leaseTokens, leaseToken, and epoch fence completion; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
@@ -3536,12 +3585,16 @@ export class McpToolRegistry {
           claimIds: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
           handoffSummary: { type: 'string', minLength: 1 },
           changedPaths: { type: 'array', items: { type: 'string' } },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
         $schema: outputSchemaBase,
         type: 'object',
         properties: {
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           claims: { type: 'array', items: { type: 'object' } },
         },
         additionalProperties: true,
@@ -3551,7 +3604,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_abort',
-      description: 'Abort selected hub path claims or every active claim of an agent.',
+      description:
+        'Abort selected hub path claims or every active claim of an agent. Optional leaseTokens, leaseToken, and epoch fence the lifecycle call; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table' },
       annotations: hubWriteAnnotations,
@@ -3564,12 +3618,16 @@ export class McpToolRegistry {
           all: { type: 'boolean' },
           space: { type: 'string', minLength: 1 },
           reason: { type: 'string' },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
         $schema: outputSchemaBase,
         type: 'object',
         properties: {
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           claims: { type: 'array', items: { type: 'object' } },
         },
         additionalProperties: true,
@@ -3579,7 +3637,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'hub_check',
-      description: 'Evaluate whether a write, delete, or move conflicts with hub path occupancy.',
+      description:
+        'Evaluate whether a write, delete, or move conflicts with hub path occupancy. Optional leaseTokens, leaseToken, and epoch verify presented fencing tokens; invalid tokens return decision deny with reason LEASE_TOKEN_INVALID instead of throwing, malformed token syntax fails with VALIDATION_ERROR, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'query',
       access: { action: 'read', scope: 'table', tableIdArgument: 'space' },
       annotations: hubReadAnnotations,
@@ -3596,6 +3655,7 @@ export class McpToolRegistry {
           mode: { type: 'string', enum: ['advisory', 'enforce'] },
           properties: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
           anchors: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 } },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3606,6 +3666,7 @@ export class McpToolRegistry {
           path: { type: 'string' },
           op: { type: 'string' },
           decision: { type: 'string' },
+          reason: { type: 'string' },
           report: { type: 'object' },
         },
         additionalProperties: true,
@@ -3673,6 +3734,29 @@ export class McpToolRegistry {
       openWorldHint: false,
     }
     const outputSchemaBase = 'https://json-schema.org/draft/2020-12/schema'
+    const leaseFencingFields = {
+      leaseTokens: {
+        type: 'array',
+        description:
+          'Presented lease fencing tokens as { claimId, epoch } objects or "<claimId>:<epoch>" wire strings. Invalid tokens fail with LEASE_TOKEN_INVALID.',
+        items: {
+          description:
+            'Structured { claimId, epoch } token object or "<claimId>:<epoch>" wire string.',
+          anyOf: [{ type: 'string' }, { type: 'object' }],
+        },
+      },
+      leaseToken: {
+        anyOf: [{ type: 'string' }, { type: 'object' }],
+        description:
+          'Optional singular lease fencing token ({ claimId, epoch } or "<claimId>:<epoch>") merged with leaseTokens.',
+      },
+      epoch: {
+        type: 'integer',
+        minimum: 1,
+        description:
+          'Expected lease grant epoch paired with claimId for fencing checks; responses preserve and return epoch and leaseToken.',
+      },
+    }
     const metadataSchema = {
       type: 'object',
       additionalProperties: true,
@@ -3708,6 +3792,8 @@ export class McpToolRegistry {
       expiresAt: { type: 'string' },
       updatedAt: { type: 'string' },
       releasedAt: { type: ['string', 'null'] },
+      epoch: { type: 'integer' },
+      leaseToken: { type: 'string' },
     }
 
     this.register({
@@ -3804,7 +3890,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_plan',
-      description: 'Announce a non-blocking workspace plan intent for a table node and property scope.',
+      description:
+        'Announce a non-blocking workspace plan intent for a table node and property scope. Disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table', tableIdArgument: 'tableId' },
       annotations: workspaceIdempotentWriteAnnotations,
@@ -3834,7 +3921,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_claim',
-      description: 'Claim workspace properties on a table node for an agent plan.',
+      description:
+        'Claim workspace properties on a table node for an agent plan. Responses include claimId, epoch, and leaseToken; optional leaseTokens and epoch fence re-claims, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'table', tableIdArgument: 'tableId' },
       annotations: workspaceWriteAnnotations,
@@ -3852,6 +3940,7 @@ export class McpToolRegistry {
           ttlMs: { type: 'integer', minimum: 1 },
           notice: { type: 'string' },
           metadata: metadataSchema,
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3859,6 +3948,9 @@ export class McpToolRegistry {
         type: 'object',
         properties: {
           claim: { type: 'object', properties: claimProperties },
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           lamportClock: { type: 'integer' },
           rowLockAcquired: { type: 'boolean' },
           overlappingPlans: { type: 'array', items: { type: 'object', properties: registerProperties } },
@@ -3870,7 +3962,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_heartbeat',
-      description: 'Extend the lease of an active workspace claim.',
+      description:
+        'Extend the lease of an active workspace claim. Optional leaseTokens, leaseToken, and epoch fence the lifecycle call; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'global' },
       annotations: workspaceIdempotentWriteAnnotations,
@@ -3882,6 +3975,7 @@ export class McpToolRegistry {
           claimId: { type: 'string', minLength: 1 },
           agentId: { type: 'string', minLength: 1 },
           ttlMs: { type: 'integer', minimum: 1 },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3895,7 +3989,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_update',
-      description: 'Record an in-progress workspace update under an active claim.',
+      description:
+        'Record an in-progress workspace update under an active claim. Optional leaseTokens, leaseToken, and epoch fence the call; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'global' },
       annotations: workspaceWriteAnnotations,
@@ -3912,6 +4007,7 @@ export class McpToolRegistry {
           op: { type: 'string' },
           commitRevision: { type: 'boolean' },
           ttlMs: { type: 'integer', minimum: 1 },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3919,6 +4015,9 @@ export class McpToolRegistry {
         type: 'object',
         properties: {
           claim: { type: 'object', properties: claimProperties },
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           version: { type: ['integer', 'null'] },
           seq: { type: ['integer', 'null'] },
           lamportClock: { type: 'integer' },
@@ -3931,7 +4030,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_complete',
-      description: 'Complete an active workspace claim with a required handoff summary and release occupancy.',
+      description:
+        'Complete an active workspace claim with a required handoff summary and release occupancy. Optional leaseTokens, leaseToken, and epoch fence completion; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'global' },
       annotations: workspaceWriteAnnotations,
@@ -3948,6 +4048,7 @@ export class McpToolRegistry {
           metadata: metadataSchema,
           expectedVersion: { type: 'integer', minimum: 0 },
           commitRevision: { type: 'boolean' },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3955,6 +4056,9 @@ export class McpToolRegistry {
         type: 'object',
         properties: {
           claim: { type: 'object', properties: claimProperties },
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           version: { type: ['integer', 'null'] },
           seq: { type: ['integer', 'null'] },
           lamportClock: { type: 'integer' },
@@ -3968,7 +4072,8 @@ export class McpToolRegistry {
 
     this.register({
       name: 'workspace_abort',
-      description: 'Abort an active workspace claim and record a tombstone in the CRDT map.',
+      description:
+        'Abort an active workspace claim and record a tombstone in the CRDT map. Optional leaseTokens, leaseToken, and epoch fence the call; responses preserve and return epoch and leaseToken, invalid tokens fail with LEASE_TOKEN_INVALID, and disallowed agentId fails with AGENT_ID_FORBIDDEN.',
       operationType: 'mutation',
       access: { action: 'write', scope: 'global' },
       annotations: workspaceDestructiveAnnotations,
@@ -3980,6 +4085,7 @@ export class McpToolRegistry {
           claimId: { type: 'string', minLength: 1 },
           agentId: { type: 'string', minLength: 1 },
           reason: { type: 'string' },
+          ...leaseFencingFields,
         },
       },
       outputSchema: {
@@ -3987,6 +4093,9 @@ export class McpToolRegistry {
         type: 'object',
         properties: {
           claim: { type: 'object', properties: claimProperties },
+          claimId: { type: 'string' },
+          epoch: { type: 'integer' },
+          leaseToken: { type: 'string' },
           lamportClock: { type: 'integer' },
           rowLockReleased: { type: 'boolean' },
         },

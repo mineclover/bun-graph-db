@@ -19,11 +19,16 @@ import type {
 } from "../../application/hub/PathOccupancyService.js";
 import {
 	type AgentWorkspaceCrdtService,
+	type WorkspaceClaimRecord,
 	WorkspaceClaimConflictError,
 	WorkspaceClaimNotFoundError,
 	WorkspaceClaimNotOwnedError,
 } from "../../application/services/AgentWorkspaceCrdtService.js";
-import { OccupancyViolationError } from "../../application/services/OccupancyPolicy.js";
+import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+	OccupancyViolationError,
+} from "../../application/services/OccupancyPolicy.js";
 import {
 	ConcurrencyConflictError,
 	RowLockConflictError,
@@ -58,6 +63,25 @@ import type {
 	McpToolAudience,
 	McpToolRegistry,
 } from "../../application/services/McpToolRegistry.ts";
+import {
+	AccessControl,
+	type AccessAction,
+	type AccessPrincipal,
+	type AccessRequirement,
+	isAgentIdAllowed,
+	resolveDefaultAgentId,
+} from "../../application/security/AccessControl.js";
+import {
+	SecurityAuditLog,
+	type SecurityAuditEvent,
+} from "../../application/security/SecurityAuditLog.js";
+import {
+	type LeaseToken,
+	type LeaseTokenSetVerification,
+	LeaseTokenSyntaxError,
+	LeaseStore,
+	mergeLeaseTokenInputs,
+} from "../../application/occupancy/store/index.js";
 import type { RestApiClient } from "../../application/services/RestApiClient.js";
 import type { SequenceLedgerService } from "../../application/services/SequenceLedgerService.js";
 import type {
@@ -158,6 +182,12 @@ export interface McpHubServices {
 	occupancy: PathOccupancyService;
 	mirror?: McpHubMirrorPort;
 	metrics?: McpHubMetrics;
+	/** Optional lease authority override; defaults to the occupancy service store. */
+	leaseStore?: LeaseStore;
+	/** Optional AccessControl instance used for authenticated agent binding. */
+	accessControl?: AccessControl;
+	/** Optional audit sink used when an AccessControl instance is not supplied. */
+	securityAuditLog?: SecurityAuditLog;
 }
 
 class McpHubPathValidationUnavailableError extends Error {
@@ -184,6 +214,10 @@ export interface McpWorkspaceMetrics {
 export interface McpWorkspaceServices {
 	workspace: AgentWorkspaceCrdtService;
 	metrics?: McpWorkspaceMetrics;
+	/** Optional AccessControl instance used for authenticated agent binding. */
+	accessControl?: AccessControl;
+	/** Optional audit sink used when an AccessControl instance is not supplied. */
+	securityAuditLog?: SecurityAuditLog;
 }
 
 export type McpWorkspaceServicesInput =
@@ -366,6 +400,10 @@ export interface McpRootToolHost {
 	readonly keyIssuanceService?: KeyIssuanceService;
 	readonly hubServices?: McpHubServices;
 	readonly workspaceServices?: McpWorkspaceServices;
+	/** Optional AccessControl instance used for authenticated agent binding. */
+	readonly accessControl?: AccessControl;
+	/** Optional audit sink used when an AccessControl instance is not supplied. */
+	readonly securityAuditLog?: SecurityAuditLog;
 	createErrorMcpResponse(
 		id: string | number | undefined | null,
 		code: number,
@@ -555,6 +593,458 @@ export async function handleRootCustomTool(
 	}
 }
 
+/** Structured MCP identity-binding error (`403 AGENT_ID_FORBIDDEN`). */
+export class McpAgentIdForbiddenError extends Error {
+	readonly code = "AGENT_ID_FORBIDDEN" as const;
+	readonly statusCode = 403;
+	readonly details: { agentId: string | null; subjectId: string };
+
+	constructor(
+		details: { agentId: string | null; subjectId: string },
+		message?: string,
+	) {
+		super(
+			message ??
+				`Agent id '${details.agentId ?? ""}' is not allowed for authenticated principal '${details.subjectId}'.`,
+		);
+		this.name = "McpAgentIdForbiddenError";
+		this.details = details;
+	}
+}
+
+const mcpSecurityAuditLog = new SecurityAuditLog({ maxEvents: 1_000 });
+
+/** Shared audit sink for identity-binding denials without an injected control. */
+export function getMcpSecurityAuditLog(): SecurityAuditLog {
+	return mcpSecurityAuditLog;
+}
+
+/**
+ * Bridges authenticated principals back to the AccessControl instance that
+ * authorized them. MCP tool handlers receive the audience principal only, so
+ * the control is remembered when AccessControl resolves or authorizes it.
+ */
+const accessControlByPrincipal = new WeakMap<object, AccessControl>();
+let accessControlPrincipalCaptureInstalled = false;
+
+interface AccessControlPrototypePatch {
+	authorize(
+		this: AccessControl,
+		request: Request,
+		requirement: AccessRequirement,
+		preResolvedPrincipal?: AccessPrincipal,
+	): ReturnType<AccessControl["authorize"]>;
+	principalFor(
+		this: AccessControl,
+		request: Request,
+	): AccessPrincipal | undefined;
+	authorizeAgentId(
+		this: AccessControl,
+		principal: AccessPrincipal | undefined,
+		requestedAgentId: string | null | undefined,
+		context: Parameters<AccessControl["authorizeAgentId"]>[2],
+	): ReturnType<AccessControl["authorizeAgentId"]>;
+}
+
+function rememberPrincipalControl(
+	control: AccessControl,
+	principal: AccessPrincipal | undefined | null,
+): void {
+	if (principal && typeof principal === "object") {
+		accessControlByPrincipal.set(principal, control);
+	}
+}
+
+function installAccessControlPrincipalCapture(): void {
+	if (accessControlPrincipalCaptureInstalled) return;
+	accessControlPrincipalCaptureInstalled = true;
+	const prototype =
+		AccessControl.prototype as unknown as AccessControlPrototypePatch;
+	const originalPrincipalFor = prototype.principalFor;
+	const originalAuthorize = prototype.authorize;
+	const originalAuthorizeAgentId = prototype.authorizeAgentId;
+	prototype.authorizeAgentId = function (
+		this: AccessControl,
+		principal: AccessPrincipal | undefined,
+		requestedAgentId: string | null | undefined,
+		context: Parameters<AccessControl["authorizeAgentId"]>[2],
+	) {
+		rememberPrincipalControl(this, principal);
+		return originalAuthorizeAgentId.call(
+			this,
+			principal,
+			requestedAgentId,
+			context,
+		);
+	};
+	prototype.principalFor = function (
+		this: AccessControl,
+		request: Request,
+	) {
+		const principal = originalPrincipalFor.call(this, request);
+		rememberPrincipalControl(this, principal);
+		return principal;
+	};
+	prototype.authorize = function (
+		this: AccessControl,
+		request: Request,
+		requirement: AccessRequirement,
+		preResolvedPrincipal?: AccessPrincipal,
+	) {
+		const decision = originalAuthorize.call(
+			this,
+			request,
+			requirement,
+			preResolvedPrincipal,
+		);
+		if (decision.allowed) {
+			rememberPrincipalControl(this, decision.principal);
+		} else if (preResolvedPrincipal) {
+			rememberPrincipalControl(this, preResolvedPrincipal);
+		}
+		return decision;
+	};
+}
+
+installAccessControlPrincipalCapture();
+
+interface McpResolvedAgentIdentity {
+	agentId: string;
+	subjectId?: string;
+	authenticated: boolean;
+}
+
+interface McpAgentResolutionContext {
+	endpoint: string;
+	action: AccessAction;
+	accessControl?: AccessControl;
+	securityAuditLog?: SecurityAuditLog;
+}
+
+function isEnvironmentAuthRequired(): boolean {
+	return process.env.BUN_GRAPH_DB_AUTH_REQUIRED === "true";
+}
+
+function trimmedRequestedAgentId(
+	args: McpCustomToolArgs,
+): string | undefined {
+	return typeof args.agentId === "string" && args.agentId.trim().length > 0
+		? args.agentId.trim()
+		: undefined;
+}
+
+function legacyAgentIdentity(
+	requested: string | undefined,
+	principalId: string,
+): McpResolvedAgentIdentity {
+	return {
+		agentId:
+			requested ??
+			(principalId.length > 0 ? principalId : "mcp-agent"),
+		authenticated: false,
+	};
+}
+
+function normalizeAudiencePrincipal(
+	audience: McpToolAudience | undefined,
+	principalId: string,
+): AccessPrincipal {
+	const record = audience as
+		| (McpToolAudience & Partial<AccessPrincipal>)
+		| undefined;
+	return {
+		id: principalId,
+		role: record?.role ?? "reader",
+		tableIds: record?.tableIds ?? ["*"],
+		...(record?.expiresAt !== undefined
+			? { expiresAt: record.expiresAt }
+			: {}),
+		...(record?.agentIds !== undefined
+			? { agentIds: record.agentIds }
+			: {}),
+		...(record?.allowSessionAgents !== undefined
+			? { allowSessionAgents: record.allowSessionAgents }
+			: {}),
+	};
+}
+
+function auditAgentIdDenied(
+	auditLog: SecurityAuditLog,
+	principal: AccessPrincipal,
+	agentId: string | null,
+	context: { endpoint: string; action: AccessAction },
+): void {
+	const event: SecurityAuditEvent = {
+		timestamp: new Date().toISOString(),
+		outcome: "denied",
+		code: "AGENT_ID_FORBIDDEN",
+		action: context.action,
+		endpoint: context.endpoint,
+		principalId: principal.id,
+		principalRole: principal.role,
+		subjectId: principal.id,
+		agentId,
+		reason: "impersonation_denied",
+		agentIdDecision: "agent_id_forbidden",
+	};
+	auditLog.record(event);
+}
+
+function resolveAuthenticatedAgentIdentity(
+	args: McpCustomToolArgs,
+	audience: McpToolAudience | undefined,
+	context: McpAgentResolutionContext,
+): McpResolvedAgentIdentity {
+	const requested = trimmedRequestedAgentId(args);
+	const record = audience as
+		| (McpToolAudience & Partial<AccessPrincipal>)
+		| undefined;
+	const principalId =
+		typeof record?.id === "string" ? record.id.trim() : "";
+	const control =
+		context.accessControl ??
+		record?.accessControl ??
+		(record ? accessControlByPrincipal.get(record) : undefined);
+	if (control) {
+		const enabled =
+			typeof control.isAuthenticationRequired === "function"
+				? control.isAuthenticationRequired()
+				: true;
+		if (!enabled) {
+			return legacyAgentIdentity(requested, principalId);
+		}
+		const principal =
+			principalId.length > 0
+				? normalizeAudiencePrincipal(audience, principalId)
+				: undefined;
+		const decision = control.authorizeAgentId(principal, requested, {
+			endpoint: context.endpoint,
+			action: context.action,
+		});
+		if (!decision.allowed) {
+			throw new McpAgentIdForbiddenError(
+				decision.details,
+				decision.error,
+			);
+		}
+		return {
+			agentId: decision.agentId,
+			...(decision.subjectId !== undefined
+				? { subjectId: decision.subjectId }
+				: {}),
+			authenticated: true,
+		};
+	}
+	const explicitAuth =
+		record?.authenticated === true ||
+		record?.accessControl !== undefined ||
+		record?.securityAuditLog !== undefined ||
+		record?.agentIds !== undefined ||
+		record?.allowSessionAgents !== undefined ||
+		record?.expiresAt !== undefined;
+	if (
+		!explicitAuth &&
+		!(principalId.length > 0 && isEnvironmentAuthRequired())
+	) {
+		return legacyAgentIdentity(requested, principalId);
+	}
+	if (principalId.length === 0) {
+		throw new McpAgentIdForbiddenError({
+			agentId: requested ?? null,
+			subjectId: "",
+		});
+	}
+	const principal = normalizeAudiencePrincipal(audience, principalId);
+	const agentId = requested ?? resolveDefaultAgentId(principal);
+	if (isAgentIdAllowed(principal, agentId)) {
+		return { agentId, subjectId: principal.id, authenticated: true };
+	}
+	const deniedAgentId = requested ?? agentId;
+	const details = { agentId: deniedAgentId, subjectId: principal.id };
+	const auditLog =
+		context.securityAuditLog ??
+		record?.securityAuditLog ??
+		mcpSecurityAuditLog;
+	auditAgentIdDenied(auditLog, principal, deniedAgentId, context);
+	throw new McpAgentIdForbiddenError(details);
+}
+
+function readMcpLeaseTokens(args: McpCustomToolArgs): LeaseToken[] {
+	return mergeLeaseTokenInputs(
+		args.leaseToken,
+		args.leaseTokens as readonly unknown[] | null | undefined,
+	);
+}
+
+function readMcpEpoch(args: McpCustomToolArgs): number | undefined {
+	const raw = args.epoch;
+	if (raw === undefined || raw === null) return undefined;
+	if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw <= 0) {
+		throw new RangeError("epoch must be a positive safe integer");
+	}
+	return raw;
+}
+
+const fallbackHubLeaseStores = new WeakMap<object, LeaseStore>();
+
+function resolveHubLeaseStore(hub: McpHubServices): LeaseStore | undefined {
+	if (hub.leaseStore) return hub.leaseStore;
+	const occupancy = hub.occupancy as unknown as {
+		leaseStore?: LeaseStore;
+		workspace?: { leaseStore?: LeaseStore };
+		db?: ConstructorParameters<typeof LeaseStore>[0];
+	};
+	if (occupancy.leaseStore) return occupancy.leaseStore;
+	if (occupancy.workspace?.leaseStore) return occupancy.workspace.leaseStore;
+	if (!occupancy.db) return undefined;
+	const cached = fallbackHubLeaseStores.get(hub.occupancy);
+	if (cached) return cached;
+	const leaseStore = new LeaseStore(occupancy.db);
+	fallbackHubLeaseStores.set(hub.occupancy, leaseStore);
+	return leaseStore;
+}
+
+function verifyHubLifecycleTokens(
+	hub: McpHubServices,
+	identity: McpResolvedAgentIdentity,
+	tokens: readonly LeaseToken[],
+	options: { claimIds?: readonly string[]; epoch?: number } = {},
+): void {
+	const presented: LeaseToken[] = [...tokens];
+	if (options.epoch !== undefined) {
+		if (options.claimIds && options.claimIds.length > 0) {
+			for (const claimId of options.claimIds) {
+				presented.push({ claimId, epoch: options.epoch });
+			}
+		} else if (presented.length === 0) {
+			throw new RangeError(
+				"epoch requires claimIds or leaseTokens",
+			);
+		}
+	}
+	if (presented.length === 0) return;
+	const leaseStore = resolveHubLeaseStore(hub);
+	if (!leaseStore) {
+		const first = presented[0];
+		throw new LeaseTokenInvalidError({
+			reason: "unknown",
+			claimId: first?.claimId ?? "",
+			epoch: first?.epoch ?? 0,
+			message: "Lease authority is unavailable for token verification",
+		});
+	}
+	const verification = leaseStore.verifyLeaseTokens(presented, {
+		holderAgentId: identity.agentId,
+		...(identity.subjectId !== undefined
+			? { holderSubjectId: identity.subjectId }
+			: {}),
+	});
+	if (!verification.valid) {
+		if (verification.reason === "coverage") {
+			throw new LeaseRequiredError({
+				scopes: verification.uncoveredScopes ?? [],
+				message: verification.message,
+			});
+		}
+		throw new LeaseTokenInvalidError({
+			reason: verification.reason,
+			claimId: verification.token.claimId,
+			epoch: verification.token.epoch,
+			message: verification.message,
+		});
+	}
+	if (options.claimIds && options.claimIds.length > 0) {
+		for (const claimId of options.claimIds) {
+			if (
+				!verification.tokens.some((token) => token.claimId === claimId)
+			) {
+				const first = verification.tokens[0];
+				if (first) {
+					throw new LeaseTokenInvalidError({
+						reason: "unknown",
+						claimId: first.claimId,
+						epoch: first.epoch,
+						message: `Lease token '${first.claimId}:${first.epoch}' does not match claim '${claimId}'`,
+					});
+				}
+			}
+		}
+	}
+}
+
+function verifyHubCheckTokens(
+	hub: McpHubServices,
+	identity: McpResolvedAgentIdentity,
+	tokens: readonly LeaseToken[],
+): LeaseTokenSetVerification | undefined {
+	if (tokens.length === 0) return undefined;
+	const leaseStore = resolveHubLeaseStore(hub);
+	if (!leaseStore) {
+		return {
+			valid: false,
+			reason: "unknown",
+			message: "Lease authority is unavailable for token verification",
+			token: tokens[0] ?? { claimId: "", epoch: 0 },
+		};
+	}
+	return leaseStore.verifyLeaseTokens(tokens, {
+		holderAgentId: identity.agentId,
+		...(identity.subjectId !== undefined
+			? { holderSubjectId: identity.subjectId }
+			: {}),
+	});
+}
+
+function buildHubCheckTokenDenial(
+	result: ReturnType<PathOccupancyService["check"]>,
+	failure: Extract<LeaseTokenSetVerification, { valid: false }>,
+): Record<string, unknown> {
+	const reason =
+		failure.reason === "coverage"
+			? ("LEASE_REQUIRED" as const)
+			: ("LEASE_TOKEN_INVALID" as const);
+	const leaseTokenError =
+		failure.reason === "coverage"
+			? undefined
+			: {
+					reason: failure.reason,
+					claimId: failure.token.claimId,
+					epoch: failure.token.epoch,
+					message: failure.message,
+				};
+	const reportExtra =
+		leaseTokenError === undefined
+			? { reason }
+			: { reason, leaseTokenError };
+	return {
+		...result,
+		decision: "deny" as const,
+		reason,
+		...(leaseTokenError !== undefined ? { leaseTokenError } : {}),
+		report: {
+			...result.report,
+			allowed: false,
+			decision: "deny" as const,
+			...reportExtra,
+		},
+	};
+}
+
+function addClaimFencingFields<
+	T extends { claims?: readonly WorkspaceClaimRecord[] },
+>(
+	result: T,
+): T & { claimId?: string; epoch?: number; leaseToken?: string } {
+	const first = result.claims?.[0];
+	if (!first) return result;
+	return {
+		...result,
+		claimId: first.claimId,
+		epoch: first.epoch,
+		leaseToken: first.leaseToken,
+	};
+}
+
 type HubToolName =
 	| "hub_tree"
 	| "hub_plan"
@@ -568,13 +1058,22 @@ type HubToolName =
 function resolveHubAgentId(
 	args: McpCustomToolArgs,
 	audience?: McpToolAudience,
-): string {
-	if (typeof args.agentId === "string" && args.agentId.trim()) {
-		return args.agentId.trim();
-	}
-	const principalId = audience?.id?.trim();
-	if (principalId) return principalId;
-	return "mcp-agent";
+	host?: McpRootToolHost,
+	toolName?: HubToolName,
+): McpResolvedAgentIdentity {
+	const action: AccessAction =
+		toolName === "hub_check" ||
+		toolName === "hub_tree" ||
+		toolName === "hub_context"
+			? "read"
+			: "write";
+	return resolveAuthenticatedAgentIdentity(args, audience, {
+		endpoint: `mcp:${toolName ?? "hub"}`,
+		action,
+		accessControl: host?.accessControl ?? host?.hubServices?.accessControl,
+		securityAuditLog:
+			host?.securityAuditLog ?? host?.hubServices?.securityAuditLog,
+	});
 }
 
 interface ResolvedMcpHubCheckTarget {
@@ -727,7 +1226,8 @@ async function handleHubTool(
 			}
 		},
 		execute: async (hub) => {
-			const agentId = resolveHubAgentId(args, audience);
+			const identity = resolveHubAgentId(args, audience, host, toolName);
+			const agentId = identity.agentId;
 			switch (toolName) {
 				case "hub_tree": {
 					const target = await validateMcpHubTreePath(
@@ -772,6 +1272,14 @@ async function handleHubTool(
 				}
 				case "hub_claim": {
 					await validateMcpHubSpacePaths(hub, args.space, args.paths);
+					const leaseTokens = readMcpLeaseTokens(args);
+					const epoch = readMcpEpoch(args);
+					if (epoch !== undefined && leaseTokens.length === 0) {
+						throw new RangeError(
+							"epoch requires leaseTokens or leaseToken",
+						);
+					}
+					verifyHubLifecycleTokens(hub, identity, leaseTokens);
 					const anchorSnapshots = args.anchorSnapshots as
 						| Record<string, string>
 						| undefined;
@@ -835,7 +1343,7 @@ async function handleHubTool(
 							// Leave snapshots unset; claim validation still runs below.
 						}
 					}
-					return hub.occupancy.claim({
+					const claimed = hub.occupancy.claim({
 						space: args.space as string,
 						paths: args.paths as string[],
 						agentId,
@@ -858,34 +1366,72 @@ async function handleHubTool(
 						...(typeof args.notice === "string" ? { notice: args.notice } : {}),
 						...(typeof args.planId === "string" ? { planId: args.planId } : {}),
 					});
+					return addClaimFencingFields(claimed);
 				}
-				case "hub_heartbeat":
-					return hub.occupancy.heartbeat({
+				case "hub_heartbeat": {
+					const leaseTokens = readMcpLeaseTokens(args);
+					const epoch = readMcpEpoch(args);
+					const claimIds = args.claimIds as string[];
+					verifyHubLifecycleTokens(hub, identity, leaseTokens, {
+						...(Array.isArray(claimIds) ? { claimIds } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
+					});
+					const result = hub.occupancy.heartbeat({
 						agentId,
-						claimIds: args.claimIds as string[],
+						claimIds,
 						...(typeof args.ttlMs === "number" ? { ttlMs: args.ttlMs } : {}),
 					});
-				case "hub_complete":
-					return hub.occupancy.complete({
+					return addClaimFencingFields(result);
+				}
+				case "hub_complete": {
+					const leaseTokens = readMcpLeaseTokens(args);
+					const epoch = readMcpEpoch(args);
+					const claimIds = args.claimIds as string[];
+					verifyHubLifecycleTokens(hub, identity, leaseTokens, {
+						...(Array.isArray(claimIds) ? { claimIds } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
+					});
+					const result = hub.occupancy.complete({
 						agentId,
-						claimIds: args.claimIds as string[],
+						claimIds,
 						handoffSummary: args.handoffSummary as string,
 						...(Array.isArray(args.changedPaths)
 							? { changedPaths: args.changedPaths as string[] }
 							: {}),
 					});
-				case "hub_abort":
-					return hub.occupancy.abort({
+					return addClaimFencingFields(result);
+				}
+				case "hub_abort": {
+					const leaseTokens = readMcpLeaseTokens(args);
+					const epoch = readMcpEpoch(args);
+					const claimIds = Array.isArray(args.claimIds)
+						? (args.claimIds as string[])
+						: undefined;
+					verifyHubLifecycleTokens(hub, identity, leaseTokens, {
+						...(claimIds ? { claimIds } : {}),
+						...(epoch !== undefined ? { epoch } : {}),
+					});
+					const result = hub.occupancy.abort({
 						agentId,
-						...(Array.isArray(args.claimIds)
-							? { claimIds: args.claimIds as string[] }
-							: {}),
+						...(claimIds ? { claimIds } : {}),
 						...(typeof args.all === "boolean" ? { all: args.all } : {}),
 						...(typeof args.space === "string" ? { space: args.space } : {}),
 						...(typeof args.reason === "string" ? { reason: args.reason } : {}),
 					});
+					return addClaimFencingFields(result);
+				}
 				case "hub_check": {
 					const target = await resolveMcpHubCheckTarget(hub, args);
+					const leaseTokens = readMcpLeaseTokens(args);
+					readMcpEpoch(args);
+					const tokenVerification = verifyHubCheckTokens(
+						hub,
+						identity,
+						leaseTokens,
+					);
+					const tokenDenied =
+						tokenVerification !== undefined &&
+						!tokenVerification.valid;
 					const result = hub.occupancy.check({
 						agentId,
 						op: args.op as "write" | "delete" | "move",
@@ -900,7 +1446,17 @@ async function handleHubTool(
 						...(Array.isArray(args.anchors)
 							? { anchors: args.anchors as string[] }
 							: {}),
+						...(tokenDenied ? { recordTelemetry: false } : {}),
 					});
+					if (
+						tokenVerification !== undefined &&
+						!tokenVerification.valid
+					) {
+						return buildHubCheckTokenDenial(
+							result,
+							tokenVerification,
+						);
+					}
 					if (!hub.occupancy.hasDecisionTelemetry?.()) {
 						const reason =
 							result.reason === "LEASE_REQUIRED"
@@ -960,13 +1516,21 @@ const WORKSPACE_READ_TOOL_NAMES: ReadonlySet<WorkspaceToolName> = new Set([
 function resolveWorkspaceAgentId(
 	args: McpCustomToolArgs,
 	audience?: McpToolAudience,
-): string {
-	if (typeof args.agentId === "string" && args.agentId.trim()) {
-		return args.agentId.trim();
-	}
-	const principalId = audience?.id?.trim();
-	if (principalId) return principalId;
-	return "mcp-agent";
+	host?: McpRootToolHost,
+	toolName?: WorkspaceToolName,
+): McpResolvedAgentIdentity {
+	return resolveAuthenticatedAgentIdentity(args, audience, {
+		endpoint: `mcp:${toolName ?? "workspace"}`,
+		action:
+			toolName !== undefined && WORKSPACE_READ_TOOL_NAMES.has(toolName)
+				? "read"
+				: "write",
+		accessControl:
+			host?.accessControl ?? host?.workspaceServices?.accessControl,
+		securityAuditLog:
+			host?.securityAuditLog ??
+			host?.workspaceServices?.securityAuditLog,
+	});
 }
 
 function isWorkspaceObjectRecord(
@@ -1211,6 +1775,37 @@ function workspaceErrorPayload(
 			details: error.report,
 		};
 	}
+	if (error instanceof LeaseTokenInvalidError) {
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details: error.details,
+		};
+	}
+	if (error instanceof LeaseRequiredError) {
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details: error.details,
+		};
+	}
+	if (error instanceof LeaseTokenSyntaxError) {
+		return {
+			...base,
+			error: error.message,
+			code: "VALIDATION_ERROR",
+		};
+	}
+	if (error instanceof McpAgentIdForbiddenError) {
+		return {
+			...base,
+			error: error.message,
+			code: error.code,
+			details: error.details,
+		};
+	}
 	if (error instanceof RangeError) {
 		return {
 			...base,
@@ -1331,8 +1926,18 @@ async function handleWorkspaceTool(
 				return createWorkspaceScopeDeniedResponse(id, toolName);
 			}
 			const workspace = services.workspace;
-			const agentId = resolveWorkspaceAgentId(args, audience);
 			try {
+				const identity = resolveWorkspaceAgentId(
+					args,
+					audience,
+					host,
+					toolName,
+				);
+				const agentId = identity.agentId;
+				const subjectFields =
+					identity.subjectId !== undefined
+						? { subjectId: identity.subjectId }
+						: {};
 				switch (toolName) {
 					case "workspace_context":
 						return workspace.inspectContext({
@@ -1375,11 +1980,31 @@ async function handleWorkspaceTool(
 							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
 						});
 					case "workspace_claim":
+						{
+							const leaseTokens = readMcpLeaseTokens(args);
+							const epoch = readMcpEpoch(args);
+							const claimId = optionalWorkspaceString(
+								args,
+								"claimId",
+							);
+							let effectiveLeaseTokens = leaseTokens;
+							if (epoch !== undefined) {
+								if (claimId !== undefined) {
+									effectiveLeaseTokens = [
+										...leaseTokens,
+										{ claimId, epoch },
+									];
+								} else if (leaseTokens.length === 0) {
+									throw new RangeError(
+										"epoch requires claimId or leaseTokens",
+									);
+								}
+							}
 						return workspace.claimWorkspace({
 							tableId: requiredWorkspaceString(args, "tableId"),
 							nodeId: requiredWorkspaceString(args, "nodeId"),
 							planId: requiredWorkspaceString(args, "planId"),
-							claimId: optionalWorkspaceString(args, "claimId"),
+							claimId,
 							agentId,
 							properties: optionalWorkspaceStringArray(
 								args,
@@ -1388,14 +2013,27 @@ async function handleWorkspaceTool(
 							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
 							notice: optionalWorkspaceString(args, "notice"),
 							metadata: optionalWorkspaceRecord(args, "metadata"),
+							leaseTokens: effectiveLeaseTokens,
+							...subjectFields,
 						});
+						}
 					case "workspace_heartbeat":
+						{
+							const leaseTokens = readMcpLeaseTokens(args);
+							const epoch = readMcpEpoch(args);
 						return workspace.heartbeatClaim({
 							claimId: requiredWorkspaceString(args, "claimId"),
 							agentId,
 							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+							leaseTokens,
+							...(epoch !== undefined ? { epoch } : {}),
+							...subjectFields,
 						});
+						}
 					case "workspace_update":
+						{
+							const leaseTokens = readMcpLeaseTokens(args);
+							const epoch = readMcpEpoch(args);
 						return workspace.updateWorkspace({
 							claimId: requiredWorkspaceString(args, "claimId"),
 							agentId,
@@ -1410,8 +2048,15 @@ async function handleWorkspaceTool(
 								optionalWorkspaceBoolean(args, "commitRevision") ??
 								false,
 							ttlMs: optionalWorkspaceNumber(args, "ttlMs"),
+							leaseTokens,
+							...(epoch !== undefined ? { epoch } : {}),
+							...subjectFields,
 						});
+						}
 					case "workspace_complete":
+						{
+							const leaseTokens = readMcpLeaseTokens(args);
+							const epoch = readMcpEpoch(args);
 						return workspace.completeWorkspace({
 							claimId: requiredWorkspaceString(args, "claimId"),
 							handoffSummary: requiredWorkspaceString(
@@ -1432,13 +2077,24 @@ async function handleWorkspaceTool(
 							commitRevision:
 								optionalWorkspaceBoolean(args, "commitRevision") ??
 								false,
+							leaseTokens,
+							...(epoch !== undefined ? { epoch } : {}),
+							...subjectFields,
 						});
+						}
 					case "workspace_abort":
+						{
+							const leaseTokens = readMcpLeaseTokens(args);
+							const epoch = readMcpEpoch(args);
 						return workspace.abortWorkspace({
 							claimId: requiredWorkspaceString(args, "claimId"),
 							agentId,
 							reason: optionalWorkspaceString(args, "reason"),
+							leaseTokens,
+							...(epoch !== undefined ? { epoch } : {}),
+							...subjectFields,
 						});
+						}
 					case "workspace_crdt_merge": {
 						const schemaVersion = args.schemaVersion;
 						if (
