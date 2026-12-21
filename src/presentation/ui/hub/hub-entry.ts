@@ -19,6 +19,7 @@ import { EventStreamClient, type StreamMessage } from "../occupancy/EventStreamC
 import {
 	AGENT_COLOR_COUNT,
 	FLASH_MS,
+	formatEpochSuffix,
 	type LogFilter,
 } from "../occupancy/OccupancyBoardState.js";
 import {
@@ -27,6 +28,9 @@ import {
 	type FlatTreeRow,
 	formatEventToApplyDiagnostic,
 	formatEventToApplyMs,
+	formatHubClaimDetail,
+	formatHubLockDetail,
+	formatHubPlanDetail,
 	type HubBoardSnapshot,
 	type HubTreeLogEntry,
 	HubTreeState,
@@ -147,11 +151,6 @@ function clockTime(ms: number): string {
 	return [date.getHours(), date.getMinutes(), date.getSeconds()]
 		.map((part) => String(part).padStart(2, "0"))
 		.join(":");
-}
-
-function secondsLeft(expiresAtMs: number, nowMs: number): string {
-	if (!Number.isFinite(expiresAtMs)) return "만료 없음";
-	return `${Math.max(0, Math.round((expiresAtMs - nowMs) / 1000))}초 남음`;
 }
 
 interface RowSlot {
@@ -563,6 +562,10 @@ class HubTreeViewer {
 			`/api/hub/events?space=${encodeURIComponent(this.spaceKey)}`,
 			{
 				onMessage: (message) => this.onStreamMessage(message),
+				onEvent: (event) => this.onStreamEvent(event),
+				onResync: () => {
+					void this.loadSnapshot();
+				},
 				onFailure: (failure) => {
 					this.loadAbort?.abort();
 					if (failure.kind === "unauthorized") {
@@ -575,7 +578,10 @@ class HubTreeViewer {
 					);
 				},
 			},
-			{ headers: authHeaders },
+			{
+				headers: authHeaders,
+				eventCursor: this.state.eventCursor > 0 ? this.state.eventCursor : null,
+			},
 		);
 		this.stream = stream;
 		stream.open();
@@ -584,19 +590,18 @@ class HubTreeViewer {
 	private onStreamMessage(message: StreamMessage): void {
 		if (message.event === "ready") {
 			void this.loadSnapshot();
+		}
+	}
+
+	private onStreamEvent(event: Record<string, unknown>): void {
+		const type = typeof event.type === "string" ? event.type : "";
+		if (type === "resync" || !EVENT_TYPE_SET.has(type)) return;
+		const workspaceEvent = event as unknown as WorkspaceEvent;
+		if (this.loading) {
+			this.queued.push(workspaceEvent);
 			return;
 		}
-		if (!EVENT_TYPE_SET.has(message.event)) return;
-		try {
-			const event = JSON.parse(message.data) as WorkspaceEvent;
-			if (this.loading) {
-				this.queued.push(event);
-				return;
-			}
-			this.applyEvent(event);
-		} catch {
-			// A malformed frame is skipped; the next snapshot reload covers it.
-		}
+		this.applyEvent(workspaceEvent);
 	}
 
 	private needAuth(reason: string): void {
@@ -621,6 +626,7 @@ class HubTreeViewer {
 			);
 			if (abort.signal.aborted) return;
 			this.state.loadSnapshot(snapshot);
+			this.stream?.seedCursor(snapshot.eventCursor);
 			this.loading = false;
 			const queued = this.queued;
 			this.queued = [];
@@ -938,7 +944,7 @@ class HubTreeViewer {
 			const chip = el("span", "hub-chip claim");
 			chip.style.setProperty("--agent", agentColor(this.state.agentColor(claim.agentId)));
 			chip.dataset.agent = claim.agentId;
-			chip.title = `점유: ${claim.agentId} · ${claim.scope}${claim.notice ? ` · ${claim.notice}` : ""}`;
+			chip.title = `점유: ${claim.agentId}${formatEpochSuffix(claim.epoch)} · ${claim.scope}${claim.notice ? ` · ${claim.notice}` : ""}`;
 			chip.append(el("span", "dot"), document.createTextNode(`${initials(claim.agentId)} ${claim.scope}`));
 			chips.append(chip);
 		}
@@ -946,13 +952,13 @@ class HubTreeViewer {
 			const chip = el("span", "hub-chip plan");
 			chip.style.setProperty("--agent", agentColor(this.state.agentColor(plan.agentId)));
 			chip.dataset.agent = plan.agentId;
-			chip.title = `계획: ${plan.agentId} · ${plan.scope}${plan.notice ? ` · ${plan.notice}` : ""}`;
+			chip.title = formatHubPlanDetail(plan);
 			chip.textContent = `계획 ${initials(plan.agentId)}`;
 			chips.append(chip);
 		}
 		if (row.lock) {
 			const chip = el("span", "hub-chip lock", `락 ${row.lock.ownerId}`);
-			chip.title = `행 락: ${row.lock.ownerId} (${secondsLeft(row.lock.expiresAtMs, nowMs)})`;
+			chip.title = formatHubLockDetail(row.lock, nowMs);
 			chips.append(chip);
 		}
 		if (flash) {
@@ -963,7 +969,7 @@ class HubTreeViewer {
 						? "경고"
 						: "쓰기";
 			const chip = el("span", `hub-chip flash-${flash.outcome}`, label);
-			chip.title = `최근 ${label}: ${flash.actorId ?? "익명"} (${flash.source})`;
+			chip.title = `최근 ${label}: ${flash.actorId ?? "익명"}${formatEpochSuffix(flash.epoch)} (${flash.source})`;
 			chips.append(chip);
 		}
 		if (row.untracked) {
@@ -1251,18 +1257,14 @@ class HubTreeViewer {
 		];
 		for (const claim of row.claims) {
 			lines.push(
-				`점유: ${claim.agentId} (${claim.scope}, ${secondsLeft(claim.expiresAtMs, nowMs)})${claim.notice ? ` · ${claim.notice}` : ""}`,
+				formatHubClaimDetail(claim, nowMs),
 			);
 		}
 		for (const plan of row.plans) {
-			lines.push(
-				`계획: ${plan.agentId} (${plan.scope})${plan.notice ? ` · ${plan.notice}` : ""}`,
-			);
+			lines.push(formatHubPlanDetail(plan));
 		}
 		if (row.lock) {
-			lines.push(
-				`행 락: ${row.lock.ownerId} (${secondsLeft(row.lock.expiresAtMs, nowMs)})`,
-			);
+			lines.push(formatHubLockDetail(row.lock, nowMs));
 		}
 		if (row.flash) {
 			const label =
@@ -1272,7 +1274,7 @@ class HubTreeViewer {
 						? "경고 후 쓰기"
 						: "쓰기";
 			lines.push(
-				`최근 ${label}: ${row.flash.actorId ?? "익명"} (${row.flash.source})${row.flash.holders.length > 0 ? ` · 점유: ${row.flash.holders.join(", ")}` : ""}`,
+				`최근 ${label}: ${row.flash.actorId ?? "익명"}${formatEpochSuffix(row.flash.epoch)} (${row.flash.source})${row.flash.holders.length > 0 ? ` · 점유: ${row.flash.holders.join(", ")}` : ""}`,
 			);
 		}
 		if (row.untracked) {

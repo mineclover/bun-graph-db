@@ -33,6 +33,7 @@ export function renderOccupancyViewerHtml(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="light dark" />
   <title>${escapeHtml(title)}</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%237f77dd'/%3E%3Cpath d='M4 12V4h2v6h6v2H4z' fill='%23fff'/%3E%3C/svg%3E" />
   <link rel="stylesheet" href="${OCCUPANCY_VIEWER_CSS_PATH}" />
 </head>
 <body data-studio-version="${escapeHtml(version)}">

@@ -22,6 +22,9 @@ import {
 	type BoardLogEntry,
 	type CellView,
 	FLASH_MS,
+	formatBoardClaimDetail,
+	formatBoardLockDetail,
+	formatEpochSuffix,
 	type LogFilter,
 	OccupancyBoardState,
 } from "./OccupancyBoardState.js";
@@ -138,11 +141,6 @@ function clockTime(ms: number): string {
 	return [date.getHours(), date.getMinutes(), date.getSeconds()]
 		.map((part) => String(part).padStart(2, "0"))
 		.join(":");
-}
-
-function secondsLeft(expiresAtMs: number, nowMs: number): string {
-	if (!Number.isFinite(expiresAtMs)) return "만료 없음";
-	return `${Math.max(0, Math.round((expiresAtMs - nowMs) / 1000))}초 남음`;
 }
 
 interface CellSlot {
@@ -430,6 +428,10 @@ class OccupancyViewer {
 			`/api/workspace/events?tableId=${encodeURIComponent(this.tableKey)}`,
 			{
 				onMessage: (message) => this.onStreamMessage(message),
+				onEvent: (event) => this.onStreamEvent(event),
+				onResync: () => {
+					void this.loadSnapshot();
+				},
 				onFailure: (failure) => {
 					this.loadAbort?.abort();
 					if (failure.kind === "unauthorized") {
@@ -442,7 +444,10 @@ class OccupancyViewer {
 					);
 				},
 			},
-			{ headers: authHeaders },
+			{
+				headers: authHeaders,
+				eventCursor: this.state.eventCursor > 0 ? this.state.eventCursor : null,
+			},
 		);
 		this.stream = stream;
 		stream.open();
@@ -451,14 +456,13 @@ class OccupancyViewer {
 	private onStreamMessage(message: StreamMessage): void {
 		if (message.event === "ready") {
 			void this.loadSnapshot();
-			return;
 		}
-		if (!EVENT_TYPE_SET.has(message.event)) return;
-		try {
-			this.onEvent(JSON.parse(message.data) as WorkspaceEvent);
-		} catch {
-			// A malformed frame is skipped; the next snapshot reload covers it.
-		}
+	}
+
+	private onStreamEvent(event: Record<string, unknown>): void {
+		const type = typeof event.type === "string" ? event.type : "";
+		if (type === "resync" || !EVENT_TYPE_SET.has(type)) return;
+		this.onEvent(event as unknown as WorkspaceEvent);
 	}
 
 	private needAuth(reason: string): void {
@@ -486,6 +490,7 @@ class OccupancyViewer {
 				abort.signal,
 			);
 			this.state.loadSnapshot(first);
+			this.stream?.seedCursor(first.eventCursor);
 			this.loading = false;
 			const queued = this.queued;
 			this.queued = [];
@@ -1006,15 +1011,17 @@ class OccupancyViewer {
 		const nowMs = this.state.now();
 		const lines: string[] = [`#${nodeId} · ${property}`];
 		if (view.claim) {
-			lines.push(`점유: ${view.claim.agentId} (${secondsLeft(view.claim.expiresAtMs, nowMs)})${view.claim.notice ? ` · ${view.claim.notice}` : ""}`);
+			lines.push(formatBoardClaimDetail(view.claim, nowMs));
 		}
 		for (const plan of view.plans) {
 			lines.push(`계획: ${plan.agentId}${plan.notice ? ` · ${plan.notice}` : ""}`);
 		}
-		if (view.lock) lines.push(`행 락: ${view.lock.ownerId} (${secondsLeft(view.lock.expiresAtMs, nowMs)})`);
+		if (view.lock) lines.push(formatBoardLockDetail(view.lock, nowMs));
 		if (view.flash) {
 			const label = view.flash.outcome === "blocked" ? "차단" : view.flash.outcome === "warned" ? "경고 후 쓰기" : "쓰기";
-			lines.push(`최근 ${label}: ${view.flash.actorId ?? "익명"}`);
+			lines.push(
+				`최근 ${label}: ${view.flash.actorId ?? "익명"}${formatEpochSuffix(view.flash.epoch)}`,
+			);
 		}
 		if (view.contested) lines.push("여러 에이전트가 이 칸을 노립니다");
 		if (lines.length === 1) {
