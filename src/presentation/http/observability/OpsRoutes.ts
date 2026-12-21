@@ -32,6 +32,7 @@ import {
 	classifyHttpSurface,
 	type MetricsExtraGauges,
 	type MetricsRegistry,
+	normalizeHttpRouteTemplate,
 } from "./MetricsRegistry.js";
 
 const STUDIO_CSP =
@@ -357,12 +358,14 @@ export function recordHttpResponseMetric(
 	const isMutation =
 		pathname.startsWith("/api/") &&
 		!["GET", "HEAD", "OPTIONS"].includes(request.method.toUpperCase());
+	const durationMs = Math.max(0, Date.now() - startedAtMs);
 	metrics.recordHttpRequest({
 		method: request.method,
 		surface: classifyHttpSurface(pathname),
 		status: response.status,
-		durationMs: Math.max(0, Date.now() - startedAtMs),
+		durationMs,
 		isMutation,
+		route: normalizeHttpRouteTemplate(pathname),
 	});
 	return response;
 }

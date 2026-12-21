@@ -192,6 +192,11 @@ export class WriteReportService {
 		);
 	}
 
+	/** Number of pending unmatched watcher writes awaiting untracked timeout. */
+	getPendingUntrackedCount(): number {
+		return this.pendingTimers.size;
+	}
+
 	private resolveSpace(space: HubSpaceRecord | string): HubSpaceRecord {
 		if (typeof space === "string") {
 			const key = space.trim();

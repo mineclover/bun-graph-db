@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { monitorEventLoopDelay } from "node:perf_hooks";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
@@ -28,6 +29,7 @@ import { WorkspaceBoardService } from "@/application/services/WorkspaceBoard.js"
 import { setDatabasePath } from "@/config/database.js";
 import { createGraphQLConfig } from "@/config/graphql.js";
 import { BUN_GRAPH_DB_API_VERSION } from "@/core/contracts/RestRouteContract.js";
+import { PerformanceMonitor } from "@/core/utils/PerformanceMonitor.js";
 import type { AutoPersistenceService } from "@/domain/services/AutoPersistenceService.js";
 import {
 	createContainer,
@@ -45,7 +47,10 @@ import {
 	checkPortAvailable,
 	startFetchHttpServer,
 } from "@/presentation/http/NodeHttpServer.js";
-import { MetricsRegistry } from "@/presentation/http/observability/MetricsRegistry.js";
+import {
+	MetricsRegistry,
+	normalizeHttpRouteTemplate,
+} from "@/presentation/http/observability/MetricsRegistry.js";
 import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
 import {
 	AGENT_ID_HEADER,
@@ -83,6 +88,41 @@ const MCP_BACKUP_TOOLS = new Set([
 	"exportJsonl",
 	"importJsonl",
 ]);
+
+const EVENT_LOOP_DELAY_RESOLUTION_MS = 20;
+
+function parseSlowOperationThresholdMs(
+	raw: string | undefined,
+): number | undefined {
+	if (typeof raw !== "string") return undefined;
+	const trimmed = raw.trim();
+	if (trimmed.length === 0) return undefined;
+	const parsed = Number(trimmed);
+	if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
+	return parsed;
+}
+
+function readSqliteWalSizeBytes(databasePath: string): number {
+	const trimmed = databasePath.trim();
+	if (
+		trimmed.length === 0 ||
+		trimmed === ":memory:" ||
+		trimmed.startsWith("file::memory:")
+	) {
+		return 0;
+	}
+	try {
+		return statSync(`${trimmed}-wal`).size;
+	} catch {
+		return 0;
+	}
+}
+
+function readEventLoopLagMs(histogram: { mean: number }): number {
+	const rawMs = histogram.mean / 1e6;
+	if (!Number.isFinite(rawMs)) return 0;
+	return Math.round(Math.max(0, rawMs) * 1000) / 1000;
+}
 
 const HUB_MUTATING_POST_PATHS = new Set([
 	"/api/hub/spaces",
@@ -205,6 +245,42 @@ export async function startStandaloneServer(
 	const logger = await container.resolve<ILogger>(CommonTokens.LOGGER);
 	const accessControl = AccessControl.fromEnvironment(process.env, logger);
 	const metrics = new MetricsRegistry();
+	const slowOperationThresholdMs = parseSlowOperationThresholdMs(
+		process.env.BUN_GRAPH_DB_SLOW_OP_THRESHOLD_MS,
+	);
+	const performanceMonitor =
+		slowOperationThresholdMs !== undefined
+			? new PerformanceMonitor({
+					slowThresholdMs: slowOperationThresholdMs,
+				})
+			: null;
+	if (performanceMonitor && slowOperationThresholdMs !== undefined) {
+		metrics.attachPerformanceMonitor(performanceMonitor, {
+			slowThresholdMs: slowOperationThresholdMs,
+		});
+	}
+	const recordSlowOperation = performanceMonitor
+		? (
+				operation: string,
+				durationMs: number,
+				success = true,
+				metadata?: Record<string, unknown>,
+			): void => {
+				metrics.recordOperationTiming(
+					operation,
+					durationMs,
+					success,
+					metadata,
+				);
+			}
+		: undefined;
+	const effectiveDatabasePath =
+		finalOptions.databasePath ??
+		process.env.DATABASE_PATH ??
+		"./data/bun-graph-db.sqlite";
+	const eventLoopDelay = monitorEventLoopDelay({
+		resolution: EVENT_LOOP_DELAY_RESOLUTION_MS,
+	});
 	const internalBridgeToken =
 		process.env.BUN_GRAPH_DB_INTERNAL_BRIDGE_TOKEN?.trim();
 	if (
@@ -402,9 +478,20 @@ export async function startStandaloneServer(
 				dirs: event.dirs,
 				skipped: event.skipped,
 			});
+			recordSlowOperation?.("hub.scan", event.durationMs, true, {
+				files: event.files,
+				dirs: event.dirs,
+				skipped: event.skipped,
+			});
 		},
 		onReconcile: (event) => {
 			metrics.recordHubWatchReconcile(event.mode, event.durationMs);
+			recordSlowOperation?.(
+				"hub.watch.reconcile",
+				event.durationMs,
+				true,
+				{ mode: event.mode },
+			);
 		},
 		onPendingPaths: (count) => {
 			metrics.recordHubWatchPendingPaths(count);
@@ -562,7 +649,36 @@ export async function startStandaloneServer(
 			if (corsObject?.credentials) headers.set("Access-Control-Allow-Credentials", "true");
 			return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 		};
-		const record = (...args: unknown[]) => recordHttpResponseMetric(metrics, request, pathname, withCors((args.length === 1 ? args[0] : args[3]) as Response), startedAt);
+		const record = (...args: unknown[]) => {
+			const response = withCors(
+				(args.length === 1 ? args[0] : args[3]) as Response,
+			);
+			if (recordSlowOperation) {
+				const durationMs = Math.max(0, Date.now() - startedAt);
+				recordSlowOperation(
+					"http.request",
+					durationMs,
+					response.status < 500,
+					{
+						method: request.method,
+						route: normalizeHttpRouteTemplate(pathname),
+						status: response.status,
+					},
+				);
+				if (pathname === "/api/hub/check") {
+					recordSlowOperation("hub.check", durationMs, response.status < 500, {
+						status: response.status,
+					});
+				}
+			}
+			return recordHttpResponseMetric(
+				metrics,
+				request,
+				pathname,
+				response,
+				startedAt,
+			);
+		};
 		if (request.method === "OPTIONS") {
 			if (origin && !originAllowed) return record(new Response(JSON.stringify({ error: "forbidden" }), { status: 403, headers: { "Content-Type": "application/json" } }));
 			return record(new Response(null, { status: 204 }));
@@ -640,6 +756,13 @@ export async function startStandaloneServer(
 					hubWatchedSpaces: watcherStats.watchedSpaces,
 					hubOsWatchers: watcherStats.activeOsWatchers,
 					hubReusedWatchers: watcherStats.reusedWatchers,
+					hubPendingUntrackedTimers:
+						writeReportService.getPendingUntrackedCount(),
+					processResidentMemoryBytes: process.memoryUsage().rss,
+					eventLoopLagMs: readEventLoopLagMs(eventLoopDelay),
+					sqliteWalSizeBytes: readSqliteWalSizeBytes(
+						effectiveDatabasePath,
+					),
 				};
 			},
 		);
@@ -953,6 +1076,7 @@ export async function startStandaloneServer(
 		port: graphqlConfig.port,
 		hostname: finalOptions.host || "0.0.0.0",
 	});
+	eventLoopDelay.enable();
 	const actualPort = server.port;
 	const hostname = finalOptions.host || "0.0.0.0";
 	const displayHost = hostname === "0.0.0.0" ? "localhost" : hostname;
@@ -984,6 +1108,7 @@ export async function startStandaloneServer(
 	);
 
 	const cleanup = async (): Promise<void> => {
+		eventLoopDelay.disable();
 		const backupResult = await autoPersistence.shutdown();
 		if (backupResult.backed) {
 			logger.info(`✅ Auto-backup completed: ${backupResult.backupPath}`);
