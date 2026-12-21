@@ -90,6 +90,6 @@ bindings:
 
 ### Implemented By
 
-- mountSchemaBuilderDialog (REQ-DOC-003) → src/presentation/ui/components/SchemaBuilderDialog.ts:45
+- mountSchemaBuilderDialog (REQ-DOC-003) → src/presentation/ui/components/SchemaBuilderDialog.ts:54
 - createDocsViewPlugin (REQ-DOC-001) → src/presentation/ui/views/DocsViewPlugin.ts:140
 

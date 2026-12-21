@@ -110,6 +110,6 @@ bindings:
 
 ### Implemented By
 
-- createHeadlessGraphDb (REQ-CORE-001) → src/core/HeadlessGraphDb.ts:158
-- mountGraphPlatformWorkspace (REQ-UI-001) → src/presentation/ui/GraphPlatformWorkspace.ts:158
+- createHeadlessGraphDb (REQ-CORE-001) → src/core/HeadlessGraphDb.ts:169
+- decodeRowAttributes (REQ-UI-001) → src/presentation/ui/GraphPlatformWorkspace.ts:105
 

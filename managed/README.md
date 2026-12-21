@@ -18,6 +18,7 @@ source: index.ts
   - [에이전트 워크스페이스 CRDT v2 · 점유 · 이벤트 스트림 명세](./specs/06-workspace-crdt-spec.md): [[WorkspaceCrdtSpec]]
   - [워크스페이스 MCP 도구 명세 (`workspace_*`)](./specs/07-workspace-mcp-tools-spec.md): [[WorkspaceMcpToolsSpec]]
   - [워크스페이스 시각화 · 브라우저 QA · 거버넌스 정렬 명세](./specs/08-workspace-visualizer-qa-spec.md): [[WorkspaceVisualizerQaSpec]]
+  - [에이전트 허브 경로 점유 · 점유 프로토콜 v1 명세](./specs/09-agent-hub-and-occupancy-v1-spec.md): [[AgentHubOccupancySpec]]
 - [시스템 구현 (`engineering/`)](./engineering/01-system-implementation.md): [[SystemImplementation]]
 - [레퍼런스 카탈로그 (`reference/`)](./reference/README.md): [[ReferenceCatalog]]
 
