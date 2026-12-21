@@ -625,6 +625,7 @@ export async function startStandaloneServer(
 		writeContextError: string | null,
 	): Promise<Response> => {
 		const startedAt = Date.now();
+		const perfStartedAt = performance.now();
 		const url = new URL(request.url);
 		const pathname = url.pathname;
 		const origin = request.headers.get("Origin");
@@ -654,7 +655,7 @@ export async function startStandaloneServer(
 				(args.length === 1 ? args[0] : args[3]) as Response,
 			);
 			if (recordSlowOperation) {
-				const durationMs = Math.max(0, Date.now() - startedAt);
+				const durationMs = Math.max(0, performance.now() - perfStartedAt);
 				recordSlowOperation(
 					"http.request",
 					durationMs,

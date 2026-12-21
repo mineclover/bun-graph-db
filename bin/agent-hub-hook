@@ -2,7 +2,10 @@
 import { createHash } from "node:crypto";
 import { readFileSync, realpathSync, statSync, writeSync } from "node:fs";
 import {
+	basename,
+	dirname,
 	isAbsolute as isAbsolutePath,
+	join as joinPath,
 	relative as relativePath,
 	resolve as resolvePath,
 	sep,
@@ -460,18 +463,40 @@ async function handlePostToolUse(payload, config) {
 	}
 }
 
-function canonicalPath(path) {
-	try {
-		return typeof realpathSync.native === "function"
-			? realpathSync.native(path)
-			: realpathSync(path);
-	} catch {
-		return resolvePath(path);
+function realPathNative(targetPath) {
+	return typeof realpathSync.native === "function"
+		? realpathSync.native(targetPath)
+		: realpathSync(targetPath);
+}
+
+function canonicalPath(inputPath) {
+	const resolved = resolvePath(inputPath);
+	const trailingSegments = [];
+	let current = resolved;
+	for (;;) {
+		try {
+			const real = realPathNative(current);
+			return trailingSegments.length === 0
+				? real
+				: joinPath(real, ...trailingSegments.reverse());
+		} catch {
+			const parent = dirname(current);
+			if (parent === current) return resolved;
+			trailingSegments.push(basename(current));
+			current = parent;
+		}
 	}
 }
 
+function normalizeForRootComparison(value) {
+	return process.platform === "win32" ? value.toLowerCase() : value;
+}
+
 function isInsideRoot(root, target) {
-	const relative = relativePath(root, target);
+	const relative = relativePath(
+		normalizeForRootComparison(root),
+		normalizeForRootComparison(target),
+	);
 	if (relative === "") return true;
 	if (relative === ".." || relative.startsWith(`..${sep}`)) return false;
 	return !isAbsolutePath(relative);
@@ -479,9 +504,14 @@ function isInsideRoot(root, target) {
 
 function relativePathInsideRoot(root, target) {
 	if (!isInsideRoot(root, target)) return "";
-	const relative = relativePath(root, target);
-	if (relative === "") return "";
-	return relative.split(/[\\/]+/).filter(Boolean).join("/");
+	const normalizedRel = relativePath(
+		normalizeForRootComparison(root),
+		normalizeForRootComparison(target),
+	);
+	if (normalizedRel === "") return "";
+	const segmentCount = normalizedRel.split(/[\\/]+/).filter(Boolean).length;
+	const targetSegments = target.split(/[\\/]+/).filter(Boolean);
+	return targetSegments.slice(targetSegments.length - segmentCount).join("/");
 }
 
 async function handleSessionStart(payload, config) {
