@@ -11,6 +11,14 @@
  */
 
 import type { HubSpaceRecord, PathIndexNode, PathNodeKind } from "@/application/hub/PathIndexService.js";
+import {
+	isPrefix,
+	normalizeScope,
+	type Scope,
+	type ScopeDepth,
+	type ScopeFacets,
+	WILDCARD_FACET,
+} from "@/application/occupancy/core/index.js";
 import type {
 	CrdtRegisterRecord,
 	WorkspaceClaimRecord,
@@ -33,7 +41,10 @@ import {
 	FLASH_MS,
 	type LogFilter,
 	type LogTone,
+	formatEpochSuffix,
+	formatSecondsLeft,
 	isConflictTone,
+	readEpochValue,
 } from "../occupancy/OccupancyBoardState.js";
 
 const ACTIVE_CLAIM_STATUSES = new Set(["claimed", "updating"]);
@@ -71,6 +82,10 @@ export interface HubTreeClaim {
 	status: string;
 	notice: string | null;
 	scope: HubOccupancyScope;
+	/** Canonical WP2 protocol scope parsed from Q13 fields when available. */
+	protocolScope?: Scope;
+	/** Protocol v1 lease epoch when known (`WP4`). */
+	epoch: number | null;
 	expiresAtMs: number;
 }
 
@@ -83,6 +98,8 @@ export interface HubTreePlan {
 	properties: string[];
 	notice: string | null;
 	scope: HubOccupancyScope;
+	/** Canonical WP2 protocol scope parsed from Q13 fields when available. */
+	protocolScope?: Scope;
 	expiresAtMs: number;
 }
 
@@ -90,6 +107,10 @@ export interface HubTreeLock {
 	nodeId: string;
 	path: string;
 	ownerId: string;
+	/** Canonical WP2 protocol scope for the lock (`subtree`, `"*"`). */
+	protocolScope?: Scope;
+	/** Protocol v1 lease epoch when known (`WP4`). */
+	epoch: number | null;
 	expiresAtMs: number;
 }
 
@@ -100,6 +121,8 @@ export interface HubTreeFlash {
 	source: HubWriteSource;
 	path: string;
 	properties: string[];
+	/** Protocol v1 lease epoch when the write event carries one (`WP4`). */
+	epoch: number | null;
 	startedMs: number;
 }
 
@@ -292,44 +315,222 @@ function propertyList(properties: readonly string[]): string {
 	return properties.includes("*") ? "경로 전체" : properties.join(", ");
 }
 
+function pathSegments(path: string | null | undefined): string[] {
+	if (path === null || path === undefined || path.length === 0) return [];
+	return path.split("/").filter((segment) => segment.length > 0);
+}
+
+/** Segment-wise prefix via WP2 core (`src` is not a prefix of `src2`). */
+function isPathWithin(prefixPath: string, targetPath: string): boolean {
+	return isPrefix(pathSegments(prefixPath), pathSegments(targetPath));
+}
+
+function isScopeObject(value: unknown): value is Record<string, unknown> {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		return false;
+	}
+	const record = value as Record<string, unknown>;
+	if (typeof record.space === "string") return true;
+	return (
+		Array.isArray(record.path) &&
+		(record.depth !== undefined || record.facets !== undefined)
+	);
+}
+
+function readScopePathFromObject(value: unknown): string | null {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) {
+		return null;
+	}
+	const record = value as Record<string, unknown>;
+	for (const key of ["protocolScope", "scope"] as const) {
+		const candidate = record[key];
+		if (!isScopeObject(candidate)) continue;
+		const path = candidate.path;
+		if (
+			Array.isArray(path) &&
+			path.every((segment) => typeof segment === "string")
+		) {
+			return (path as string[]).join("/");
+		}
+	}
+	return null;
+}
+
 function readPathFromObject(value: unknown): string | null {
 	if (!value || typeof value !== "object" || Array.isArray(value)) return null;
 	const record = value as Record<string, unknown>;
 	if (typeof record.path === "string") return record.path;
+	const scopePath = readScopePathFromObject(record);
+	if (scopePath !== null) return scopePath;
 	const nestedValue = readPathFromObject(record.value);
 	if (nestedValue !== null) return nestedValue;
 	const metadata = record.metadata;
 	if (
 		metadata &&
 		typeof metadata === "object" &&
-		!Array.isArray(metadata) &&
-		typeof (metadata as Record<string, unknown>).path === "string"
+		!Array.isArray(metadata)
 	) {
-		return (metadata as Record<string, unknown>).path as string;
+		const metadataRecord = metadata as Record<string, unknown>;
+		if (typeof metadataRecord.path === "string") return metadataRecord.path;
+		const metadataScopePath = readScopePathFromObject(metadataRecord);
+		if (metadataScopePath !== null) return metadataScopePath;
 	}
 	return null;
 }
 
-function readScopeFromObject(value: unknown): unknown {
-	if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const record = value as Record<string, unknown>;
-	const scope = record.scope;
-	if (scope === "node" || scope === "subtree") return scope;
-	const metadata = record.metadata;
-	if (metadata && typeof metadata === "object" && !Array.isArray(metadata)) {
-		const nested = (metadata as Record<string, unknown>).scope;
-		if (nested === "node" || nested === "subtree") return nested;
-	}
-	return undefined;
+function collectScopeSources(...values: readonly unknown[]): unknown[] {
+	const sources: unknown[] = [];
+	const seen = new Set<unknown>();
+	const visit = (value: unknown): void => {
+		if (value === null || typeof value !== "object" || Array.isArray(value)) {
+			return;
+		}
+		if (seen.has(value)) return;
+		seen.add(value);
+		sources.push(value);
+		const record = value as Record<string, unknown>;
+		if (record.value !== null && typeof record.value === "object") {
+			visit(record.value);
+		}
+		if (record.metadata !== null && typeof record.metadata === "object") {
+			visit(record.metadata);
+		}
+		if (record.claim !== null && typeof record.claim === "object") {
+			visit(record.claim);
+		}
+	};
+	for (const value of values) visit(value);
+	return sources;
 }
 
-function resolveScope(
-	raw: unknown,
-	kind: PathNodeKind | undefined,
-): HubOccupancyScope {
-	if (raw === "subtree") return kind === "file" ? "node" : "subtree";
-	if (raw === "node") return "node";
-	return kind === "dir" ? "subtree" : "node";
+interface HubScopeResolution {
+	scope: HubOccupancyScope;
+	protocolScope: Scope;
+}
+
+/**
+ * Q13 dual-read: structured WP2 `Scope` (`protocolScope` or object `scope`)
+ * first, then legacy `"node" | "subtree"` string + additive `depth`.
+ */
+function resolveHubScope(input: {
+	space: string | null | undefined;
+	path: string | null;
+	kind?: PathNodeKind;
+	sources: readonly unknown[];
+	defaultDepth?: ScopeDepth;
+}): HubScopeResolution {
+	const fallbackSpace =
+		typeof input.space === "string" && input.space.trim().length > 0
+			? input.space
+			: "hub-space";
+	const fallbackPath = pathSegments(input.path);
+	let explicit: Scope | null = null;
+	let depthHint: ScopeDepth | null = null;
+	for (const source of input.sources) {
+		if (source === null || typeof source !== "object" || Array.isArray(source)) {
+			continue;
+		}
+		const record = source as Record<string, unknown>;
+		if (explicit === null) {
+			for (const candidate of [record.protocolScope, record.scope]) {
+				if (!isScopeObject(candidate)) continue;
+				try {
+					const candidateSpace =
+						typeof candidate.space === "string" &&
+						candidate.space.trim().length > 0
+							? candidate.space
+							: fallbackSpace;
+					const candidatePath = Array.isArray(candidate.path)
+						? (candidate.path as unknown[]).filter(
+								(segment): segment is string =>
+									typeof segment === "string" && segment.length > 0,
+							)
+						: fallbackPath;
+					const candidateDepth =
+						candidate.depth === "self" || candidate.depth === "subtree"
+							? candidate.depth
+							: "self";
+					explicit = normalizeScope({
+						space: candidateSpace,
+						path: candidatePath,
+						depth: candidateDepth,
+						facets:
+							candidate.facets === undefined
+								? (WILDCARD_FACET as ScopeFacets)
+								: (candidate.facets as ScopeFacets),
+					});
+					break;
+				} catch {
+					explicit = null;
+				}
+			}
+		}
+		if (depthHint === null) {
+			if (record.depth === "self" || record.depth === "subtree") {
+				depthHint = record.depth;
+			} else if (record.scope === "subtree") {
+				depthHint = "subtree";
+			} else if (record.scope === "node") {
+				depthHint = "self";
+			}
+		}
+	}
+	const baseDepth =
+		explicit?.depth ??
+		depthHint ??
+		input.defaultDepth ??
+		(input.kind === "dir" ? "subtree" : "self");
+	const effectiveDepth: ScopeDepth =
+		baseDepth === "subtree" && input.kind === "file" ? "self" : baseDepth;
+	let protocolScope: Scope;
+	if (explicit !== null) {
+		protocolScope =
+			explicit.depth === effectiveDepth
+				? explicit
+				: normalizeScope({
+						space: explicit.space,
+						path: explicit.path,
+						depth: effectiveDepth,
+						facets: effectiveDepth === "subtree" ? "*" : explicit.facets,
+					});
+	} else {
+		protocolScope = normalizeScope({
+			space: fallbackSpace,
+			path: fallbackPath,
+			depth: effectiveDepth,
+			facets: WILDCARD_FACET,
+		});
+	}
+	return {
+		scope: effectiveDepth === "subtree" ? "subtree" : "node",
+		protocolScope,
+	};
+}
+
+/** Tooltip/detail line for one tree claim, surfacing `epoch` when present. */
+export function formatHubClaimDetail(
+	claim: Pick<
+		HubTreeClaim,
+		"agentId" | "scope" | "epoch" | "notice" | "expiresAtMs"
+	>,
+	nowMs: number,
+): string {
+	return `점유: ${claim.agentId}${formatEpochSuffix(claim.epoch)} (${claim.scope}, ${formatSecondsLeft(claim.expiresAtMs, nowMs)})${claim.notice ? ` · ${claim.notice}` : ""}`;
+}
+
+/** Tooltip/detail line for one tree plan. */
+export function formatHubPlanDetail(
+	plan: Pick<HubTreePlan, "agentId" | "scope" | "notice">,
+): string {
+	return `계획: ${plan.agentId} (${plan.scope})${plan.notice ? ` · ${plan.notice}` : ""}`;
+}
+
+/** Tooltip/detail line for one tree row lock, surfacing `epoch` when present. */
+export function formatHubLockDetail(
+	lock: Pick<HubTreeLock, "ownerId" | "epoch" | "expiresAtMs">,
+	nowMs: number,
+): string {
+	return `행 락: ${lock.ownerId}${formatEpochSuffix(lock.epoch)} (${formatSecondsLeft(lock.expiresAtMs, nowMs)})`;
 }
 
 function compareTreeNodes(
@@ -710,9 +911,12 @@ export class HubTreeState {
 			resync: false,
 			changed: false,
 		};
-		if (event.id <= this.eventCursor) return result;
+		const syntheticResync =
+			event.type === "resync" &&
+			(event.reason === "cursor_expired" || event.reason === "invalid_cursor");
+		if (event.id <= this.eventCursor && !syntheticResync) return result;
 		this.eventCount += 1;
-		this.eventCursor = event.id;
+		if (event.id > this.eventCursor) this.eventCursor = event.id;
 		const nowMs = this.now(localMs);
 		const eventAtMs =
 			typeof event.at === "string" ? Date.parse(event.at) : Number.NaN;
@@ -728,10 +932,12 @@ export class HubTreeState {
 				if (path !== null) {
 					this.syncSyntheticNodeId(path, raw.nodeId);
 					const nodeKind = this.nodesByPath.get(path)?.kind;
-					const scope = resolveScope(
-						readScopeFromObject(raw.value) ?? readScopeFromObject(raw.metadata),
-						nodeKind,
-					);
+					const resolved = resolveHubScope({
+						space: raw.tableId ?? this.space?.tableId ?? null,
+						path,
+						kind: nodeKind,
+						sources: collectScopeSources(raw),
+					});
 					const plan: HubTreePlan = {
 						key: planKey(raw.nodeId, agentId, raw.planId),
 						nodeId: raw.nodeId,
@@ -740,7 +946,8 @@ export class HubTreeState {
 						planId: raw.planId,
 						properties: raw.properties ?? ["*"],
 						notice: raw.notice,
-						scope,
+						scope: resolved.scope,
+						protocolScope: resolved.protocolScope,
 						expiresAtMs: parseMs(raw.expiresAt),
 					};
 					this.putPlan(plan);
@@ -770,7 +977,7 @@ export class HubTreeState {
 			}
 			case "claim": {
 				const raw = event.claim as ClaimEventExtras;
-				const path = this.resolveClaimEventPath(raw);
+				const path = this.resolveClaimEventPath(raw, event);
 				const agentId = raw.agentId;
 				this.seen(agentId, nowMs);
 				if (path !== null) {
@@ -782,6 +989,12 @@ export class HubTreeState {
 					this.plans.delete(matchingPlanKey);
 					if (path !== null) {
 						const nodeKind = this.nodesByPath.get(path)?.kind;
+						const resolved = resolveHubScope({
+							space: raw.tableId ?? this.space?.tableId ?? null,
+							path,
+							kind: nodeKind,
+							sources: collectScopeSources(event),
+						});
 						const claim: HubTreeClaim = {
 							claimId: raw.claimId,
 							nodeId: raw.nodeId,
@@ -791,10 +1004,9 @@ export class HubTreeState {
 							properties: raw.properties ?? ["*"],
 							status: raw.status,
 							notice: raw.notice,
-							scope: resolveScope(
-								readScopeFromObject(raw.metadata),
-								nodeKind,
-							),
+							scope: resolved.scope,
+							protocolScope: resolved.protocolScope,
+							epoch: readEpochValue(event, raw, raw.metadata),
 							expiresAtMs: parseMs(raw.expiresAt),
 						};
 						this.putClaim(claim);
@@ -854,9 +1066,9 @@ export class HubTreeState {
 			case "lock": {
 				const raw = event as LockEventExtras;
 				const path =
-					typeof raw.path === "string"
-						? raw.path
-						: (this.nodeIdToPath.get(raw.nodeId) ?? null);
+					readPathFromObject(raw) ??
+					this.nodeIdToPath.get(raw.nodeId) ??
+					null;
 				this.seen(raw.ownerId, nowMs);
 				if (path !== null) {
 					this.syncSyntheticNodeId(path, raw.nodeId);
@@ -864,10 +1076,18 @@ export class HubTreeState {
 				if (raw.state === "held") {
 					const known = this.locks.has(raw.nodeId);
 					if (path !== null) {
+						const resolved = resolveHubScope({
+							space: raw.tableId ?? this.space?.tableId ?? null,
+							path,
+							defaultDepth: "subtree",
+							sources: collectScopeSources(event),
+						});
 						this.putLock({
 							nodeId: raw.nodeId,
 							path,
 							ownerId: raw.ownerId,
+							protocolScope: resolved.protocolScope,
+							epoch: readEpochValue(event, raw),
 							expiresAtMs: parseMs(raw.expiresAt),
 						});
 						this.recordActivity(path, raw.ownerId, nowMs);
@@ -953,6 +1173,7 @@ export class HubTreeState {
 					source,
 					path: path ?? "",
 					properties: raw.properties ?? ["*"],
+					epoch: readEpochValue(raw),
 					startedMs: nowMs,
 				};
 				if (path !== null) {
@@ -1525,8 +1746,8 @@ export class HubTreeState {
 	): boolean {
 		if (fromPath === toPath) return false;
 		if (fromPath === "" || toPath === "") return false;
-		if (toPath.startsWith(`${fromPath}/`)) return false;
-		if (fromPath.startsWith(`${toPath}/`)) {
+		if (toPath !== fromPath && isPathWithin(fromPath, toPath)) return false;
+		if (isPathWithin(toPath, fromPath)) {
 			this.removePathSubtree(toPath);
 		}
 		const source = this.nodesByPath.get(fromPath);
@@ -1595,22 +1816,22 @@ export class HubTreeState {
 			if (movedExpanded.has(oldPath)) this.expanded.add(newPath);
 		}
 		for (const claim of this.claims.values()) {
-			if (claim.path === fromPath || claim.path.startsWith(`${fromPath}/`)) {
+			if (isPathWithin(fromPath, claim.path)) {
 				claim.path = `${toPath}${claim.path.slice(fromPath.length)}`;
 			}
 		}
 		for (const plan of this.plans.values()) {
-			if (plan.path === fromPath || plan.path.startsWith(`${fromPath}/`)) {
+			if (isPathWithin(fromPath, plan.path)) {
 				plan.path = `${toPath}${plan.path.slice(fromPath.length)}`;
 			}
 		}
 		for (const lock of this.locks.values()) {
-			if (lock.path === fromPath || lock.path.startsWith(`${fromPath}/`)) {
+			if (isPathWithin(fromPath, lock.path)) {
 				lock.path = `${toPath}${lock.path.slice(fromPath.length)}`;
 			}
 		}
 		for (const point of this.activity) {
-			if (point.path === fromPath || point.path.startsWith(`${fromPath}/`)) {
+			if (isPathWithin(fromPath, point.path)) {
 				point.path = `${toPath}${point.path.slice(fromPath.length)}`;
 			}
 		}
@@ -2074,9 +2295,14 @@ export class HubTreeState {
 		return this.nodeIdToPath.get(claim.nodeId) ?? null;
 	}
 
-	private resolveClaimEventPath(claim: ClaimEventExtras): string | null {
+	private resolveClaimEventPath(
+		claim: ClaimEventExtras,
+		event?: unknown,
+	): string | null {
 		const fromObject = readPathFromObject(claim);
 		if (fromObject !== null) return fromObject;
+		const fromEvent = readPathFromObject(event);
+		if (fromEvent !== null) return fromEvent;
 		if (typeof claim.path === "string") return claim.path;
 		return this.nodeIdToPath.get(claim.nodeId) ?? null;
 	}
@@ -2103,6 +2329,12 @@ export class HubTreeState {
 		path: string,
 	): HubTreeClaim {
 		const nodeKind = this.nodesByPath.get(path)?.kind;
+		const resolved = resolveHubScope({
+			space: this.space?.tableId ?? claim.tableId ?? null,
+			path,
+			kind: nodeKind,
+			sources: collectScopeSources(claim),
+		});
 		return {
 			claimId: claim.claimId,
 			nodeId: claim.nodeId,
@@ -2112,10 +2344,9 @@ export class HubTreeState {
 			properties: claim.properties,
 			status: claim.status,
 			notice: claim.notice,
-			scope: resolveScope(
-				readScopeFromObject(claim.metadata),
-				nodeKind,
-			),
+			scope: resolved.scope,
+			protocolScope: resolved.protocolScope,
+			epoch: readEpochValue(claim),
 			expiresAtMs: parseMs(claim.expiresAt),
 		};
 	}
@@ -2125,6 +2356,12 @@ export class HubTreeState {
 		path: string,
 	): HubTreePlan {
 		const nodeKind = this.nodesByPath.get(path)?.kind;
+		const resolved = resolveHubScope({
+			space: this.space?.tableId ?? plan.tableId ?? null,
+			path,
+			kind: nodeKind,
+			sources: collectScopeSources(plan),
+		});
 		return {
 			key: planKey(plan.nodeId, plan.agentId, plan.planId),
 			nodeId: plan.nodeId,
@@ -2133,19 +2370,25 @@ export class HubTreeState {
 			planId: plan.planId,
 			properties: plan.targetProperties,
 			notice: plan.notice,
-			scope: resolveScope(
-				readScopeFromObject(plan.value),
-				nodeKind,
-			),
+			scope: resolved.scope,
+			protocolScope: resolved.protocolScope,
 			expiresAtMs: parseMs(plan.expiresAt),
 		};
 	}
 
 	private toTreeLock(lock: RowLockRecord, path: string): HubTreeLock {
+		const resolved = resolveHubScope({
+			space: this.space?.tableId ?? lock.tableId ?? null,
+			path,
+			defaultDepth: "subtree",
+			sources: collectScopeSources(lock),
+		});
 		return {
 			nodeId: lock.nodeId,
 			path,
 			ownerId: lock.ownerId,
+			protocolScope: resolved.protocolScope,
+			epoch: readEpochValue(lock),
 			expiresAtMs: parseMs(lock.expiresAt),
 		};
 	}

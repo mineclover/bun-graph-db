@@ -245,6 +245,28 @@ export class EventStreamClient {
 		this.setLastEventId(cursor);
 	}
 
+	/**
+	 * Seeds or advances the resume cursor from a snapshot (`eventCursor`)
+	 * without rewinding a newer live SSE id already observed.
+	 */
+	seedCursor(cursor: number | string | null | undefined): void {
+		const next = normalizeEventStreamCursor(cursor);
+		if (next === null) return;
+		const current = this.lastEventIdValue;
+		if (current === null) {
+			this.lastEventIdValue = next;
+			return;
+		}
+		const currentNumber = Number(current);
+		const nextNumber = Number(next);
+		if (
+			Number.isSafeInteger(currentNumber) &&
+			Number.isSafeInteger(nextNumber)
+		) {
+			if (nextNumber > currentNumber) this.lastEventIdValue = next;
+		}
+	}
+
 	open(cursor?: number | string | null): void {
 		if (cursor !== undefined) this.setLastEventId(cursor);
 		this.close();

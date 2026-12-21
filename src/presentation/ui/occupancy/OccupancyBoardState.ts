@@ -55,6 +55,8 @@ export interface BoardClaim {
 	properties: string[];
 	status: string;
 	notice: string | null;
+	/** Protocol v1 lease epoch when known (`WP4`). */
+	epoch: number | null;
 	expiresAtMs: number;
 }
 
@@ -71,6 +73,8 @@ export interface BoardPlan {
 export interface BoardLock {
 	nodeId: string;
 	ownerId: string;
+	/** Protocol v1 lease epoch when known (`WP4`). */
+	epoch: number | null;
 	expiresAtMs: number;
 }
 
@@ -78,6 +82,8 @@ export interface BoardFlash {
 	outcome: NodeWriteOutcome;
 	actorId: string | null;
 	holders: string[];
+	/** Protocol v1 lease epoch when the write event carries one (`WP4`). */
+	epoch: number | null;
 	startedMs: number;
 }
 
@@ -123,6 +129,75 @@ export interface ApplyResult {
 }
 
 export const AGENT_COLOR_COUNT = 12;
+
+/** Protocol v1 lease epoch as a positive safe integer, or `null`. */
+export function normalizeEpochValue(value: unknown): number | null {
+	return typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+		? value
+		: null;
+}
+
+function readEpochFromSource(source: unknown): number | null {
+	if (source === null || typeof source !== "object" || Array.isArray(source)) {
+		return null;
+	}
+	const record = source as Record<string, unknown>;
+	const direct = normalizeEpochValue(record.epoch);
+	if (direct !== null) return direct;
+	const claim = record.claim;
+	if (claim !== null && typeof claim === "object" && !Array.isArray(claim)) {
+		const claimEpoch = normalizeEpochValue(
+			(claim as Record<string, unknown>).epoch,
+		);
+		if (claimEpoch !== null) return claimEpoch;
+	}
+	const metadata = record.metadata;
+	if (
+		metadata !== null &&
+		typeof metadata === "object" &&
+		!Array.isArray(metadata)
+	) {
+		return normalizeEpochValue((metadata as Record<string, unknown>).epoch);
+	}
+	return null;
+}
+
+/** Reads `epoch` from event/record sources, including nested claim/metadata. */
+export function readEpochValue(...sources: readonly unknown[]): number | null {
+	for (const source of sources) {
+		const epoch = readEpochFromSource(source);
+		if (epoch !== null) return epoch;
+	}
+	return null;
+}
+
+/** Compact epoch label suffix; empty when absent so detail views stay clean. */
+export function formatEpochSuffix(epoch: number | null | undefined): string {
+	return typeof epoch === "number" && Number.isFinite(epoch)
+		? ` · epoch ${epoch}`
+		: "";
+}
+
+export function formatSecondsLeft(expiresAtMs: number, nowMs: number): string {
+	if (!Number.isFinite(expiresAtMs)) return "만료 없음";
+	return `${Math.max(0, Math.round((expiresAtMs - nowMs) / 1000))}초 남음`;
+}
+
+/** Tooltip/detail line for one board claim, surfacing `epoch` when present. */
+export function formatBoardClaimDetail(
+	claim: Pick<BoardClaim, "agentId" | "epoch" | "notice" | "expiresAtMs">,
+	nowMs: number,
+): string {
+	return `점유: ${claim.agentId}${formatEpochSuffix(claim.epoch)} (${formatSecondsLeft(claim.expiresAtMs, nowMs)})${claim.notice ? ` · ${claim.notice}` : ""}`;
+}
+
+/** Tooltip/detail line for one board lock, surfacing `epoch` when present. */
+export function formatBoardLockDetail(
+	lock: Pick<BoardLock, "ownerId" | "epoch" | "expiresAtMs">,
+	nowMs: number,
+): string {
+	return `행 락: ${lock.ownerId}${formatEpochSuffix(lock.epoch)} (${formatSecondsLeft(lock.expiresAtMs, nowMs)})`;
+}
 
 function parseMs(iso: string | null): number {
 	if (iso === null) return Number.POSITIVE_INFINITY;
@@ -202,7 +277,7 @@ export class OccupancyBoardState {
 	private activity: ActivityPoint[] = [];
 	private nextLogId = 1;
 	private clockOffsetMs = 0;
-	private eventCursor = 0;
+	eventCursor = 0;
 
 	/** Server-adjusted now. */
 	now(localMs: number = Date.now()): number {
@@ -290,7 +365,11 @@ export class OccupancyBoardState {
 	 */
 	apply(event: WorkspaceEvent, localMs: number = Date.now()): ApplyResult {
 		const result: ApplyResult = { refreshNodeIds: [], resync: false };
-		if (event.id <= this.eventCursor) return result;
+		const syntheticResync =
+			event.type === "resync" &&
+			(event.reason === "cursor_expired" || event.reason === "invalid_cursor");
+		if (event.id <= this.eventCursor && !syntheticResync) return result;
+		if (event.id > this.eventCursor) this.eventCursor = event.id;
 		this.eventCount += 1;
 		const nowMs = this.now(localMs);
 		this.recordActivity(event, nowMs);
@@ -316,7 +395,9 @@ export class OccupancyBoardState {
 				this.seen(claim.agentId, nowMs);
 				if (ACTIVE_CLAIM_STATUSES.has(claim.status)) {
 					const known = this.claims.has(claim.claimId);
-					this.putClaim(fromClaimEvent(claim));
+					this.putClaim(
+						fromClaimEvent(claim, readEpochValue(event, claim)),
+					);
 					this.plans.delete(planKey(claim.nodeId, claim.agentId, claim.planId));
 					if (!known) {
 						this.addLog(nowMs, "info", claim.agentId, claim.nodeId,
@@ -341,6 +422,7 @@ export class OccupancyBoardState {
 					this.putLock({
 						nodeId: event.nodeId,
 						ownerId: event.ownerId,
+						epoch: readEpochValue(event),
 						expiresAtMs: parseMs(event.expiresAt),
 					});
 					if (!known) {
@@ -373,6 +455,7 @@ export class OccupancyBoardState {
 					holders: [
 						...new Set(event.holders.map((holder) => holder.holderId)),
 					],
+					epoch: readEpochValue(event),
 					startedMs: nowMs,
 				};
 				const cells = event.properties.includes(WHOLE_ROW)
@@ -621,11 +704,15 @@ function fromClaimRecord(claim: WorkspaceClaimRecord): BoardClaim {
 		properties: claim.properties,
 		status: claim.status,
 		notice: claim.notice,
+		epoch: readEpochValue(claim),
 		expiresAtMs: parseMs(claim.expiresAt),
 	};
 }
 
-function fromClaimEvent(claim: WorkspaceClaimEventClaim): BoardClaim {
+function fromClaimEvent(
+	claim: WorkspaceClaimEventClaim,
+	epoch: number | null,
+): BoardClaim {
 	return {
 		claimId: claim.claimId,
 		nodeId: claim.nodeId,
@@ -634,6 +721,7 @@ function fromClaimEvent(claim: WorkspaceClaimEventClaim): BoardClaim {
 		properties: claim.properties,
 		status: claim.status,
 		notice: claim.notice,
+		epoch,
 		expiresAtMs: parseMs(claim.expiresAt),
 	};
 }
@@ -654,6 +742,7 @@ function fromLockRecord(lock: RowLockRecord): BoardLock {
 	return {
 		nodeId: lock.nodeId,
 		ownerId: lock.ownerId,
+		epoch: readEpochValue(lock),
 		expiresAtMs: parseMs(lock.expiresAt),
 	};
 }
