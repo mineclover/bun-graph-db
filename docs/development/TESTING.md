@@ -44,6 +44,26 @@ pnpm run test:lanes:audit
 pnpm exec vitest run tests/unit/backup-service.test.ts
 ```
 
+### Agent Hub, Occupancy Protocol v1 & QA
+```bash
+# 에이전트 허브 M1~M5 · 보안 · 텔레메트리 · 훅 장애 단위 스위트
+pnpm exec vitest run tests/unit/agent-hub-m1.test.ts tests/unit/agent-hub-m2.test.ts tests/unit/agent-hub-m3.test.ts tests/unit/agent-hub-m4.test.ts tests/unit/agent-hub-m5.test.ts
+pnpm exec vitest run tests/unit/agent-hub-security.test.ts tests/unit/agent-hub-telemetry.test.ts tests/unit/agent-hub-hook-faults.test.ts
+
+# 점유 프로토콜 v1(WP0~WP9) 단위 스위트
+pnpm exec vitest run tests/unit/occupancy-scope-core.test.ts tests/unit/occupancy-lease-store.test.ts tests/unit/occupancy-fencing.test.ts tests/unit/occupancy-durable-events.test.ts tests/unit/occupancy-identity.test.ts tests/unit/occupancy-mcp-tools.test.ts tests/unit/occupancy-folder-adapter.test.ts tests/unit/occupancy-tree-view.test.ts
+
+# 재기동 복구 E2E
+pnpm exec vitest run tests/e2e/agent-hub-restart.e2e.test.ts
+
+# QA-08 실제 브라우저 시각·가상화 QA 및 QA-14 통합 QA 리포트
+pnpm run qa:hub:browser
+pnpm run qa:hub:report
+
+# 50 에이전트 부하·감시자 소크 등 stress 레인
+pnpm run test:stress
+```
+
 ### Cleanup Test Environment
 ```bash
 # Suites using mkdtempSync clean their own temp dirs in afterEach/afterAll.
@@ -311,58 +331,55 @@ NODE_OPTIONS="--expose-gc" pnpm run test:unit
    console.log(db.prepare('SELECT * FROM tables').all())
    ```
 
-## 🔧 Migration Tools & CLI
+## 🔧 Lane Audit & Schema Migration Tooling
 
-The project includes migration tooling for converting legacy tests to the isolated testing strategy:
+테스트 레인 분류 감사와 스키마 마이그레이션 검증은 다음 도구로 수행합니다.
 
-### MigrationService CLI
+### Lane Audit CLI
 
 ```bash
-# Analyze migration feasibility
-node --import tsx src/migration-tools/cli/migration-cli.ts analyze tests/legacy/old-test.test.ts
+# 전체 레인 분류 감사 (186개 파일: parallel-safe 134 / serial-only 37 / e2e 5 / stress 10)
+pnpm run test:lanes:audit
 
-# Execute migration with options
-node --import tsx src/migration-tools/cli/migration-cli.ts execute tests/legacy/old-test.test.ts --backup --performance-monitoring
-
-# Validate migrated test
-node --import tsx src/migration-tools/cli/migration-cli.ts validate tests/migrated/new-test.test.ts --strict
-
-# Generate migration report
-node --import tsx src/migration-tools/cli/migration-cli.ts report --format json
+# 특정 레인만 실행
+node --import tsx scripts/test-lanes.ts --lane parallel-safe
+node --import tsx scripts/test-lanes.ts --lane serial-only
+node --import tsx scripts/test-lanes.ts --lane e2e
+node --import tsx scripts/test-lanes.ts --lane stress
 ```
 
-### Migration Features
+- `scripts/test-lanes.ts`가 모든 테스트 파일을 4개 레인 중 하나로 분류하고 중복·누락을 감사합니다.
+- 레거시 격리 하위 러너는 `node --import tsx tests/test-runner.ts unit` · `integration`으로 호환 제공됩니다.
 
-- **Code Transformation**: Automatic conversion from `:memory:` to file-based databases
-- **Performance Tolerance**: Adjusts timing expectations for file-based operations
-- **Schema Compatibility**: Handles schema differences between test and production
-- **Backup & Rollback**: Creates backups before migration with rollback capability
-- **Validation**: Comprehensive validation of migrated test files
-- **Batch Processing**: Support for migrating multiple test files simultaneously
+### Schema Migration Runner
+
+- `DatabaseMigrationRunner`가 `schema_migrations` 원장을 기준으로 `v1..v17` 마이그레이션을 각 버전별 단일 트랜잭션으로 적용합니다.
+- 마이그레이션 계약과 이관 동작은 `tests/unit/database-migration-runner.test.ts` 및 `tests/unit/occupancy-lease-store.test.ts`에서 검증합니다.
 
 ## 🔄 CI/CD Integration
 
 ### GitHub Actions
 
-Our `.github/workflows/test-isolation.yml` provides:
-- **Parallel unit tests** across matrix
-- **Isolated integration tests** with port management
-- **Sequential E2E tests** with full validation
-- **Performance benchmarking**
-- **Automatic cleanup** and reporting
+- **`.github/workflows/test-isolation.yml` (`Node 26 Validation Lanes`)**: Node 26 + pnpm 12.21.0으로 다음 잡을 실행합니다.
+  - `static`: `pnpm run check:static` (`check:embedded`·`check:docs`·`ci:versions`·`check:biome`·`typecheck`·`typecheck:contract`·`typecheck:benchmark`·`check:codegen`·`build`)
+  - `lane-audit`: `pnpm run test:lanes:audit`
+  - `unit-tests`: `pnpm run test:parallel-safe`
+  - `serial-tests`: `pnpm run build` 후 `pnpm run test:serial-only`
+  - `projection-contract`: `pnpm run projection:check` 및 `projection:export` 결정적 산출물 diff
+  - `e2e-tests`: `pnpm run test:e2e`
+  - `stress-tests`: 스케줄·수동 실행에서만 `pnpm run test:stress`와 `benchmark:hotpaths` 아티팩트 업로드
+  - `test-summary`: 레인 결과 집계와 필수 레인 실패 시 종료 코드 1
+- **`.github/workflows/cross-platform.yml` (`Cross-Platform Compatibility`)**: `ubuntu-latest`·`macos-latest`·`windows-latest` 매트릭스(`fail-fast: false`)에서 `check:docs`, `typecheck`, `node --check bin/agent-hub-hook`, `node --check scripts/hub-pre-commit`, `build` 및 크로스 플랫폼·허브 테스트를 실행합니다.
 
 ### Local CI Simulation
 
 ```bash
-# Simulate unit test matrix
-pnpm run test:unit:parallel
-
-# Simulate integration test matrix
+pnpm run test:lanes:audit
+pnpm run test:parallel-safe
+pnpm run test:serial-only
+pnpm run test:e2e
+pnpm run test:stress
 pnpm run test:integration
-
-# Simulate full CI pipeline
-rm -rf /tmp/bun-graph-db-tests && \
-pnpm run test
 ```
 
 ## 📝 Writing Tests
@@ -411,14 +428,14 @@ describe('Template Creation - Isolated Unit Tests', () => {
 
 #### Integration Test Example
 ```typescript
-// tests/integration/doc-system-isolated.test.ts
+// tests/integration/ai-metadata-integration.test.ts
 import { describe, test, expect, beforeAll, afterAll } from 'vitest'
 import { TestIsolationHelpers, type IsolatedTestContext } from '../fixtures/test-isolation-helpers'
 
-const SUITE_NAME = 'doc-system-isolated'
+const SUITE_NAME = 'ai-metadata-integration'
 let testContext: IsolatedTestContext
 
-describe('Doc System - Integration Tests', () => {
+describe('AI Metadata - Integration Tests', () => {
   beforeAll(async () => {
     testContext = await TestIsolationHelpers.setupIntegrationTest(SUITE_NAME)
   }, 30000)

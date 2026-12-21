@@ -1,9 +1,31 @@
 ---
 docType: explanation
 sourceLocale: ko
-canonical: false
+canonical: true
 status: implemented
+lastVerified: "2026-12-21"
 owner: "Bun Graph DB maintainers"
+sources:
+  - docs/architecture/occupancy-protocol.md
+  - src/application/hub/PathOccupancyService.ts
+  - src/application/hub/PathIndexService.ts
+  - src/application/hub/SpaceMirror.ts
+  - src/application/hub/AnchorExtractor.ts
+  - src/application/hub/WriteReportService.ts
+  - src/presentation/http/routes/HubRoutes.ts
+  - src/presentation/http/routes/WorkspaceRoutes.ts
+  - src/presentation/http/routes/ConcurrencyRoutes.ts
+  - bin/agent-hub-hook
+  - scripts/hub-pre-commit
+tests:
+  - tests/unit/agent-hub-m1.test.ts
+  - tests/unit/agent-hub-m2.test.ts
+  - tests/unit/agent-hub-m3.test.ts
+  - tests/unit/agent-hub-m4.test.ts
+  - tests/unit/agent-hub-m5.test.ts
+  - tests/unit/agent-hub-security.test.ts
+  - tests/unit/agent-hub-telemetry.test.ts
+  - tests/e2e/agent-hub-restart.e2e.test.ts
 ---
 
 # 에이전트 허브 기본 구성 설계
@@ -217,7 +239,10 @@ stateDiagram-v2
 |---|---|---|---|
 | `POST /api/hub/spaces` | 공간 등록 | `{identifier, rootPath, mode?, ignoreGlobs?, requireLease?, autoWatch?}` | 공간 + 초기 스캔 작업 id |
 | `GET /api/hub/spaces` | 공간 목록 | | |
+| `PATCH /api/hub/spaces/:space` | 공간 설정 변경 | `{mode?, requireLease?, ignoreGlobs?}` | 갱신된 공간 설정 |
 | `GET /api/hub/tree?space=&path=&depth=` | 하위 트리 (보기·에이전트 공용) | | 노드 + 추가(additive) `occupancy` 롤업 |
+| `GET /api/hub/board?space=` | 보드/트리 스냅숏 | | `{space, serverTime, eventCursor, nodes, claims, plans, locks}` |
+| `GET /api/hub/anchors?space=&path=` | 문서 앵커 목록 | | `{space, path, anchors}` (미러 앵커 추출 미구성 시 `501 NOT_IMPLEMENTED`) |
 | `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?, properties?, anchors?, scope?, leaseTokens?, leaseToken?, epoch?}` | 계획 + 이미 겹치는 점유 목록 |
 | `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?, properties?, anchors?, anchorSnapshots?, anchorSnapshotsByPath?, planId?, leaseTokens?, leaseToken?, epoch?}` | 점유 목록(각 claim에 `epoch`·`leaseToken`) 또는 `409` + 충돌 상대 |
 | `POST /api/hub/heartbeat` | 연장 | `{agentId, claimIds[], ttlMs?, leaseTokens?, leaseToken?, epoch?}` | 토큰 유지 |
@@ -225,6 +250,7 @@ stateDiagram-v2
 | `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, space?, reason?, leaseTokens?, leaseToken?, epoch?}` | |
 | `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?, properties?, anchors?, scope?, fromPath?, fromAbsPath?, allowOverwrite?, structural?, anchorEdit?, leaseTokens?, leaseToken?, epoch?}` | `{decision: "allow"\|"warn"\|"deny", report, reason?}` |
 | `POST /api/hub/report-write` | 쓰기 후 보고 (훅용) | `{absPath \| path, agentId, contentHash?}` | 쓰기 이벤트 발행 |
+| `POST /api/hub/hook-telemetry` | 훅 지연·실패 텔레메트리 기록 | `{samples?}` 또는 `{hookLatencyMs?, hashMs?, httpRttMs?, clientTotalMs?, hookFailure?}` (`X-Hub-Hook-*` 헤더 허용) | `{recorded}` |
 | `GET /api/hub/context?space=&path=` | 인계 문맥 | | 최근 인계·현재 점유 |
 | `GET /api/hub/events?space=` | SSE | | 지정 공간 표의 모든 공간 이벤트(`path`, `write`, `plan`, `claim`, `lock`, `change`, `untracked`, `resync`) |
 
@@ -315,7 +341,7 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 3. 셸로 고친 파일을 사후 감지(`untracked`)만 할지, 해당 세션의 다음 `PreToolUse`에서 경고로 알려 줄지 (기본: 사후 감지 + 보기 표시).
 4. 한 에이전트가 동시에 가질 수 있는 점유 수 상한 (기본: 없음, 메트릭으로만 관찰).
 5. 인계 문맥을 `SessionStart`에 자동 주입할지 (기본: 끔, `AGENT_HUB_INJECT_CONTEXT=true`로 켬).
-6. `agentId` 주체 바인딩 (F-16): 하나의 `AGENT_HUB_TOKEN`을 여러 Claude Code 세션(`session_id`별 `agentId`)이 공유하는 현재 모델을 유지할지, 인증 주체와 `agentId`를 엄격히 1:1로 묶을지. 현재는 공유 토큰을 허용하기 위해 훅의 `session_id`와 `agentId` 인자를 우선하고 인증 주체 id는 대체값으로만 쓴다.
+6. `agentId` 주체 바인딩: WP5 신원 바인딩을 따른다. 인증 주체마다 허용 `agentId` 목록(`agentIds`)과 세션 스코프 네임스페이스 허용(`allowSessionAgents`)을 설정하며, 허용된 `<subjectId>:<session>` 형태만 해당 주체가 쓸 수 있다. 허용 목록·세션 네임스페이스 밖의 `agentId`는 `403 AGENT_ID_FORBIDDEN`으로 거부하고 `SecurityAuditLog`에 기록한다. 인증이 꺼진 로컬 개발 모드에서는 단일 로컬 주체로 입력 `agentId`를 허용하되 운영 사용을 금지한다.
 
 ## 11. 재사용하는 기존 구성 요소
 

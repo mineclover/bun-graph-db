@@ -10,7 +10,6 @@
 [![Quality Gates](https://img.shields.io/badge/Build%20%2B%20Typecheck%20%2B%20Lint-Passing-brightgreen)](./docs/README.md)
 [![Test Status](https://img.shields.io/badge/pnpm%20run%20test-Passing-brightgreen)](./docs/development/TESTING.md)
 [![Documentation](https://img.shields.io/badge/Docs-Complete-blue)](./docs/README.md)
-[![Last Updated](https://img.shields.io/badge/Updated-2026--12--04-blue)](#)
 
 ## ⚡ 빠른 시작
 
@@ -33,6 +32,9 @@ curl -X POST http://localhost:4141/graphql -H "Content-Type: application/json" \
 
 **접속 주소:**
 - Web Studio / 플랫폼 UI: `http://localhost:4141/studio` (`사용자용: /studio/user` · `개발자용: /studio/dev` · `/studio.css` · `/studio.js`)
+- 에이전트 허브 실시간 보기: `http://localhost:4141/studio/hub` (`?space=<space>`)
+- 점유 보드 (워크스페이스): `http://localhost:4141/studio/occupancy` (`?tableId=<table>`)
+- 에이전트 허브 · 워크스페이스 · 동시성 REST: `http://localhost:4141/api/hub/*` · `http://localhost:4141/api/workspace/*` · `http://localhost:4141/api/concurrency/*`
 - 메인 GraphQL 인터페이스: `http://localhost:4141/graphql`
 - AI 전역 MCP: `http://localhost:4141/mcp` (테이블 격리: `/sub/:tableId/mcp`)
 - 키 설계·발급 REST API: `http://localhost:4141/api/keys/*` (`/rules`, `/allocate`, `/reserve`, `/commit`, `/void`, `/verify`, `/ledger`, `/stats`)
@@ -42,6 +44,7 @@ curl -X POST http://localhost:4141/graphql -H "Content-Type: application/json" \
 
 - `bun-graph-db/core` — 그래프·IA·5-신호 AI 메모리·Typed EAV 전용 **제로-의존(Zero External Deps, Zero `node:*`)** 헤드리스 SDK (`createHeadlessGraphDb`, `IndexedDbSnapshotStorage`)
 - `bun-graph-db/ui` — 제로-프레임워크 작성·시각화 플랫폼 UI 및 `<graph-memory-workspace>` Web Component (8대 뷰 `table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`, Self-Documentation 허브 + Schema/FK Builder + GraphQL Query Composer + Graphology Interactive, `createLocalHeadlessClient`/`createRemoteHttpClient`, `PLATFORM_UI_CSS`, [플랫폼 UI 가이드](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [시각화 계약 명세](docs/architecture/visualization-contract.md))
+- `bun-graph-db/feedback` — 제로 의존성(`0 node:*`, `0` 외부 npm) 범용 입력 검증·오류 정규화·UI 피드백 엔진 (`createFeedbackController`, `validateFeedback`, `normalizeErrorFeedback`, [입력 검증·UI 피드백 가이드](docs/guides/UNIVERSAL_VALIDATION_FEEDBACK.md))
 - `bun-graph-db/embedded` — Browser WASM (`sql.js`/`sqlite-wasm`) 및 Cloudflare DO 풀스택 임베디드 (`createEmbeddedWebGraphDb`, `createPortableGraphNode`)
 - `bun-graph-db/mcp-stdio` — Claude/Cursor용 line-delimited JSON-RPC 2.0 Stdio MCP (`startMcpStdioServer`)
 - `bun-graph-db/cli` (`graph-memory` / `bun-graph-db` 바이너리) — `init`, `inspect`, `mcp`, `serve`, `diagram`, `backup`, `restore`
@@ -62,9 +65,18 @@ pnpm run demo:all   # 6개 역할 데모 일괄 검증
 | **5. 그래프 & 스키마 ERD 다이어그램 (GraphiForge)** | `pnpm run demo:diagram` | [examples/graphiforge-styled-diagrams/](examples/graphiforge-styled-diagrams/README.md) · `diagram-export-dot` · `/api/diagrams/*` · `graph-memory diagram` |
 | **6. 쉬운 사내 문서 & 팀/개인 노트** | `pnpm run demo:docs-notes` | [examples/company-docs-and-notes/](examples/company-docs-and-notes/README.md) · `schema.tsp` + User Studio `:8415/studio/user` + `자동 채번` + 스프레드시트 양방향 게이트웨이 (`demo:docs-notes:xlsx/polish/sync/verify/gateway`) |
 
+### 🧭 에이전트 허브 & 점유 프로토콜 v1 (Agent Hub & Occupancy Protocol v1)
+
+- **실시간 보기 · 점유 보드**: `/studio/hub` (`?space=<space>`)와 `/studio/occupancy` (`?tableId=<table>`)에서 경로 트리·행·셀 점유, 계획, 충돌, 인계를 SSE로 확인합니다.
+- **REST 표면**: `/api/hub/*` (공간·경로 계획/점유/판정/보고/보드/트리/앵커/SSE), `/api/workspace/*` (워크스페이스 claim·CRDT·이벤트), `/api/concurrency/*` (행 락·버전 커밋·점유 판정)
+- **훅**: `bin/agent-hub-hook` (Claude Code `PreToolUse`·`PostToolUse`·`SessionStart`·`SessionEnd`)와 `scripts/hub-pre-commit` (Git `pre-commit`)이 `X-Agent-Id`·`X-Occupancy-Mode`·`X-Lease-Token`으로 사전 판정과 사후 보고를 수행합니다.
+- **마이그레이션 `v1..v17`**: 통합 `leases` 저장소(`v15`), 영속 `workspace_events`·`workspace_event_seq`(`v16`), 레거시 `agent_workspace_claims`·`node_locks` 테이블 퇴역(`v17`)을 포함합니다.
+- **실행 · 검증 명령**: `pnpm run demo:hub`, `pnpm run demo:occupancy`, `pnpm run qa:hub:browser`, `pnpm run qa:hub:report`, `pnpm run benchmark:hub:scan`, `pnpm run benchmark:hub:watch`, `pnpm run benchmark:hub:board`
+- **문서**: [에이전트 허브 기본 구성 설계](docs/architecture/agent-hub-design.md) · [점유 프로토콜 v1 정본 명세](docs/architecture/occupancy-protocol.md) · [성능 모니터링 및 QA 전문 영역](docs/qa/README.md) · [Agent Hub & Occupancy Protocol v1 명세 (`managed/specs/09`)](managed/specs/09-agent-hub-and-occupancy-v1-spec.md)
+
 ## 📌 검증 스냅샷
 
-2026-12-09 기준으로 다음 품질·성능·계약 게이트가 Node.js v26.13.1 + pnpm 12.21.0 환경에서 모두 통과합니다.
+다음 품질·성능·계약 게이트는 Node.js 26 LTS(`node:sqlite`) + pnpm 12.21.0 환경에서 모두 통과합니다.
 
 - `pnpm run check:static` (`check:embedded` + `check:docs` + `ci:versions` + `check:biome` + `typecheck` + `typecheck:contract` + `typecheck:benchmark` + `check:codegen` + `build` + `.d.ts` 생성) 통과
 - `pnpm run release:check` (`dist/core/index.js`·`dist/ui/index.js`·`dist/feedback/index.js` 도달 번들 그래프 외부 의존성 0개·`node:*` 0개·비보호 `process.env` 0개, `dist/embedded/index.js` `node:*` 0개와 `@oa-sdk/openapi-projection-contract` 번들 포함, `dist/index.js` 투영 계약 번들, 전체 exports/bin/`.d.ts` 계약) 통과
@@ -74,6 +86,7 @@ pnpm run demo:all   # 6개 역할 데모 일괄 검증
 - 플랫폼 UI (`bun-graph-db/ui` · `<graph-memory-workspace>`, 8대 뷰 · Self-Documentation 허브(`설명서`) · 선언적 외래 키 무결성 `ColumnConfig.reference` · Schema Builder · 자동 완성 GraphQL Query Composer · Graphology Interactive/JSON · `LocalHeadlessClient`/`RemoteHttpClient` 다중 페이지 · CORS · `memory-stats` 정합, 관계 보존 Undo/Redo, 전체 상태 Saved Views `ui_views`), Web Embedded (`bun-graph-db/core` + `IndexedDbSnapshotStorage` + `sql.js`/`sqlite-wasm`), 제로-임베딩 우선 IA, 5-신호 AI Agent Memory 검증 ([PLATFORM_UI_AND_WORKSPACE.md](docs/guides/PLATFORM_UI_AND_WORKSPACE.md), [EMBEDDED_WEB_AND_AI_MEMORY.md](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md))
 - `pnpm run projection:check` (`oa-sdk` OpenAPI 3.2 스키마 투영 계약) 통과
 - `pnpm run benchmark:hotpaths:enforce`, `pnpm run benchmark:hotpaths:ci` 및 `pnpm run benchmark:vector-storage` 통과
+- `pnpm run qa:hub:browser`(QA-08 실제 브라우저 CDP 시각·가상화 검증), `pnpm run qa:hub:report`(QA-14 통합 QA 리포트) 및 `pnpm run benchmark:hub:scan`, `pnpm run benchmark:hub:watch`, `pnpm run benchmark:hub:board` 통과
 - 배포 템플릿: [Dockerfile](Dockerfile), [deploy/cloudflare/wrangler.jsonc](deploy/cloudflare/wrangler.jsonc), [examples/](examples/README.md) 6종 실전 데모 제공
 
 운영 배포·권한·백업·마이그레이션 기준은 [운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)를, 초기 평가 이력(역사적 스냅샷)은 [초기 시스템 평가(2026-03-30)](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를 참고하세요.
@@ -190,6 +203,10 @@ tests/
 
 ### 개발자 및 운영자용
 - **[플랫폼 UI · 작성/시각화 워크스페이스 가이드 (`bun-graph-db/ui`)](docs/guides/PLATFORM_UI_AND_WORKSPACE.md)** - `<graph-memory-workspace>`, 8대 뷰 플러그인(`table`/`docs`/`outline`/`board`/`graph`/`timeline`/`query`/`audit`), Self-Documentation 허브(`설명서`), `FieldEditorRegistry`, Saved Views, CSS 토큰 커스터마이징
+- **[에이전트 허브 기본 구성 설계](docs/architecture/agent-hub-design.md)** - 경로 트리·점유·계획·인계·앵커·MCP `hub_*`·훅 계약
+- **[점유 프로토콜 v1 정본 명세](docs/architecture/occupancy-protocol.md)** - `Scope` 겹침·`leases`·`X-Lease-Token` 펜싱·신원 바인딩·`workspace_events`·SSE `Last-Event-ID`
+- **[성능 모니터링 및 QA 전문 영역](docs/qa/README.md)** - `PM-*`/`QA-*`/`DEF-*`, 기준선, 브라우저 QA, 통합 리포트
+- **[Agent Hub & Occupancy Protocol v1 명세 (`managed/specs/09`)](managed/specs/09-agent-hub-and-occupancy-v1-spec.md)** - `managed/` 4계층 SSOT 요구사항과 코드 바인딩
 - **[시각화 계약 명세 (`visualization-contract.md`)](docs/architecture/visualization-contract.md)** - `ViewDataSlice`, `IVisualizationPlugin.supports`, Graphology/GraphiForge 인코딩 및 `ViewIntent` 계약
 - **[Web Embedded · IA · AI Memory 가이드](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)** - `bun-graph-db/core`·`bun-graph-db/embedded`, IndexedDB, `google/embeddinggemma-2`, 5-신호 메모리
 - **[운영 및 관리 가이드](docs/guides/OPERATIONS_GUIDE.md)** - 기동, 역할·테이블 권한, 마이그레이션, 하이브리드 검색, JSONL 재해 복구, 품질 게이트
@@ -338,7 +355,3 @@ claude mcp add --transport http my-table http://localhost:4141/sub/my-table-id/m
 ## 📄 라이선스
 
 MIT License - 자세한 내용은 [LICENSE](LICENSE) 파일 참조
-
----
-
-**마지막 업데이트**: 2026-11-27

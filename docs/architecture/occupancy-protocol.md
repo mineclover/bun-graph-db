@@ -78,7 +78,7 @@ tests:
 > 관련 문서: [에이전트 허브 기본 구성 설계](./agent-hub-design.md), [운영 및 관리 가이드](../guides/OPERATIONS_GUIDE.md), [구현과 연결되는 문서 관리](../development/DOCUMENTATION_POLICY.md).
 > 프로토콜 코어(Scope 정규화, 겹침 판정, 상태 기계, 토큰 검증 규칙)는 `node:*`에 의존하지 않는 이식 가능한 코드로 둔다. 파일 시스템 감시·경로 실재 확인·훅 실행만 Node 바인딩에 둔다.
 
-규범 용어는 "해야 한다(MUST)", "하지 않아야 한다(MUST NOT)", "권장한다(SHOULD)", "할 수 있다(MAY)"로 쓴다. 제안 계약의 모든 충돌·거부 판정은 **하나의 겹침 규칙**과 **하나의 강제 방향**에서 파생한다.
+규범 용어는 "해야 한다(MUST)", "하지 않아야 한다(MUST NOT)", "권장한다(SHOULD)", "할 수 있다(MAY)"로 쓴다. 이 계약의 모든 충돌·거부 판정은 **하나의 겹침 규칙**과 **하나의 강제 방향**에서 파생한다.
 
 ## 1. 자원 주소(Scope)
 
@@ -216,7 +216,7 @@ stateDiagram-v2
 
 ### 4.2 TTL과 heartbeat
 
-| 대상 | 기본 TTL(제안) | heartbeat | 비고 |
+| 대상 | 기본 TTL | heartbeat | 비고 |
 |---|---|---|---|
 | 의도(`plan`) | 15분 | 없음(의도 재발행) | 현재 워크스페이스 서비스 기본값은 24시간, 허브 `plan`은 15분이다(12절). |
 | lease(`claim`) | 10분 | 권장 주기 TTL/3, 연장 시 `expiresAt = now + ttlMs` | 현재 워크스페이스 서비스 기본값은 60초, 허브 `claim`은 10분이다. |
@@ -465,11 +465,11 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 |---|---|---|---|
 | `VALIDATION_ERROR` | 400 | `isError` + `code` | 본문·필드·scope·패싯·TTL·모드·토큰 문법 등 입력 검증 실패 |
 | `PATH_OUTSIDE_SPACE` | 400 | `isError` + `code` | 경로 탈출, 절대 경로, 루트 밖 심볼릭 링크, 공간 밖 경로 |
-| `PATH_VALIDATION_UNAVAILABLE` | 503(제안; 현재 MCP 전용) | `isError` + `code` | 경로 검증기(미러)가 없어 fail-closed |
+| `PATH_VALIDATION_UNAVAILABLE` | MCP 전용(현재 HTTP 미구현) | `isError` + `code` | 경로 검증기(미러)가 없어 fail-closed |
 | `SPACE_NOT_FOUND` | 404 | `isError` + `code` | 알 수 없는 공간 키 |
 | `PATH_NOT_FOUND` | 404 | `isError` + `code` | 색인된 경로가 있어야 하는 조회·앵커 대상이 없음 |
 | `SPACE_ALREADY_EXISTS` | 409 | `isError` + `code` | 같은 공간 이름·루트가 이미 등록됨 |
-| `INVALID_OCCUPANCY_MODE` | 400 | `isError` + `code`(제안) | 모드 헤더·값이 `advisory`/`enforce`가 아님(본문 검증은 현재 `VALIDATION_ERROR`) |
+| `INVALID_OCCUPANCY_MODE` | 400 | `isError` + `code` | 구현됨: 모드 헤더·값이 `advisory`/`enforce`가 아님(`StandaloneServer.ts` 헤더 경로는 `400 INVALID_OCCUPANCY_MODE`; 본문 검증은 `VALIDATION_ERROR`) |
 | `WORKSPACE_CLAIM_CONFLICT` | 409 | `isError` + `conflicts[]`/`details` | lease·락 획득이 다른 주체 점유와 겹침. 모드와 무관 |
 | `WORKSPACE_CLAIM_NOT_FOUND` | 404 | `isError` + `code` | 수명주기 요청이 없는 claim을 참조 |
 | `WORKSPACE_CLAIM_NOT_OWNED` | 409 | `isError` + `details` | 남의 lease·종료/만료된 lease에 heartbeat·수정·완료·중단 시도 |
@@ -510,8 +510,8 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | 락 획득·연장·해제·목록 | `POST /api/concurrency/claim`, `/heartbeat`, `/release`, `GET /api/concurrency/locks` | 없음 | `lock` SSE. workspace `*` claim은 내부적으로 행 락을 연결 |
 | 버전 커밋·변경 조회 | `POST /api/concurrency/commit`, `GET /api/concurrency/changes`, `GET /api/concurrency/revisions/:nodeId` | `workspace_update`/`workspace_complete`의 `commitRevision`(MCP 전용 변경 조회 도구 없음) | `change` SSE |
 | CRDT 스냅숏·병합 | `GET /api/workspace/crdt/snapshot`, `POST /api/workspace/crdt/merge` | `workspace_crdt_snapshot`, `workspace_crdt_merge` | `resync` SSE |
-| 원시 노드·속성 쓰기 | GraphQL/REST/MCP 쓰기 + `NodeWriteOccupancyGuard`(`X-Agent-Id`, `X-Occupancy-Mode`, 응답 `X-Occupancy-Report`) | 같은 가드 적용(현재 토큰 없음) | `write` SSE |
-| 이벤트 스트림 | `GET /api/hub/events?space=`, `GET /api/workspace/events?tableId=` | 없음 | SSE `event/id/data`, `ready`, `Last-Event-ID`(제안), keep-alive |
+| 원시 노드·속성 쓰기 | GraphQL/REST/MCP 쓰기 + `NodeWriteOccupancyGuard`·`OccupancyHttp`(`X-Agent-Id`, `X-Occupancy-Mode`, `X-Lease-Token`, 응답 `X-Occupancy-Report`) | 같은 가드 적용(`X-Lease-Token` 제시 시 `claimId:epoch` 검증, 무효·만료·대체 토큰은 `409 LEASE_TOKEN_INVALID`) | `write` SSE |
+| 이벤트 스트림 | `GET /api/hub/events?space=`, `GET /api/workspace/events?tableId=` | 없음 | SSE `event/id/data`, `ready`, `Last-Event-ID` 재개, keep-alive |
 
 ### 10.2 훅 바인딩
 
@@ -524,13 +524,13 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | Git `pre-commit` | 커밋 전 | 스테이징 목록(`git diff --cached --name-status --find-copies-harder --diff-filter=ACMRDT -z`)을 읽어 이름 변경 이전 경로는 `delete`, `T`(typechange) 및 나머지 대상은 `write`로 `POST /api/hub/check`. `deny`가 하나라도 있으면 커밋 차단(종료 1) | HTTP 400/401/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증/권한 거부)과 `SPACE_NOT_FOUND` 이외의 404 및 `PATH_OUTSIDE_SPACE` 본문 코드는 차단. 네트워크 오류·시간 초과·5xx·비객체/무효 `decision` 200 응답은 경고 후 fail-open. 텔레메트리는 `hook-telemetry`에 배치 보고 |
 
 - 훅 공통 환경 변수: `AGENT_HUB_URL`(없으면 무동작), `AGENT_HUB_TOKEN`(Bearer), `AGENT_HUB_NAME`, `AGENT_HUB_TIMEOUT_MS`(기본 1500ms). Git 훅은 `AGENT_HUB_ID`도 읽고, 에이전트 id를 `AGENT_HUB_ID` → `AGENT_HUB_NAME` → `git config user.name` → `git-pre-commit` 순으로 정한다.
-- 제안 v1의 훅은 7절의 `agentId` 바인딩(Claude Code `session_id`를 세션 스코프 `agentId`로 매핑 등)과 6절의 `X-Lease-Token` 전달을 따른다. 토큰이 없으면 판정만 하고, 토큰이 있으면 제시된 토큰의 유효성·커버리지를 `check`가 검증한다.
+- 훅은 7절의 `agentId` 바인딩(Claude Code `session_id`를 세션 스코프 `agentId`로 매핑 등)과 6절의 `X-Lease-Token` 전달을 따른다. 토큰이 없으면 판정만 하고, 토큰이 있으면 제시된 토큰의 유효성·커버리지를 `check`가 검증한다.
 
 ### 10.3 SSE 바인딩
 
 - 허브 공간 스트림은 `GET /api/hub/events?space=<space>`이며, 그 공간 표의 이벤트를 `path`/`tableId` 필터로 보낸다. `space`를 생략하면 모든 이벤트를 보낸다(전역 읽기 권한 필요).
 - 워크스페이스 스트림은 `GET /api/workspace/events?tableId=<id 또는 identifier>`이며 해당 표 이벤트를 보낸다. `tableId`를 생략하면 전체다.
-- 현재 구현은 초기 `ready` 이벤트(`tableKeys`) 뒤 실시간 이벤트만 보내고 `Last-Event-ID` 재생·영속 시퀀스가 없다(8절, 12절). 제안 v1은 위 URL 모양을 유지하면서 8.4의 재개·보존을 추가한다.
+- 허브·워크스페이스 스트림은 `SqliteWorkspaceEventStore`의 영속 `workspace_events`·`workspace_event_seq`(`v16`) 시퀀스를 사용한다. 초기 `ready` 이벤트(`tableKeys`) 뒤 `Last-Event-ID` 커서로 보존 범위(24시간/최대 100,000개) 안의 이벤트를 재생하고, 보존 범위를 벗어난 커서에는 합성 `resync`를 보낸다(8.4절, 12절).
 
 ## 11. 어댑터
 
@@ -610,7 +610,7 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | 단계 | 목표 | 핵심 구현 파일 | 근거 테스트 | 상태 |
 |---|---|---|---|---|
 | **WP0 표 키 정본화** | 표 id/identifier 별칭 단일 정본 키 치환 | `TableKeyResolver.ts`, `AgentWorkspaceCrdtService.ts`, `RowConcurrencyService.ts`, `NodeWriteOccupancyGuard.ts`, `WorkspaceBoard.ts`, `WorkspaceEvents.ts`, `WorkspaceEventStream.ts` | `tests/unit/occupancy-table-key.test.ts` | 구현됨 |
-| **WP1 명세 확정** | v1 프로토콜 계약·Checkpoint A 결정 | `docs/architecture/occupancy-protocol.md` | `pnpm run check:docs` | 구현됨 |
+| **WP1 명세 확정** | v1 프로토콜 계약 확정 | `docs/architecture/occupancy-protocol.md` | `pnpm run check:docs` | 구현됨 |
 | **WP2 Scope 코어** | 포터블 `Scope`·겹침·`covers`·`rows` 패싯 규약(zero `node:*`) | `src/application/occupancy/core/{Scope,index}.ts`, `OccupancyPolicy.ts`, `AgentWorkspaceCrdtService.ts`, `RowConcurrencyService.ts`, `OccupancyBoardState.ts` | `tests/unit/occupancy-scope-core.test.ts` | 구현됨 |
 | **WP3 통합 lease 저장소** | 단일 `leases` 테이블(`v15`) 멱등 이관 및 이중 기록 제거(구 테이블 읽기 전용 스냅숏 보존) | `src/application/occupancy/store/{LeaseStore,index}.ts`, `DatabaseMigrationRunner.ts`, `CommonTokens.ts`, `RepositoryModule.ts`, `RuntimeSurfaceFactory.ts` | `tests/unit/occupancy-lease-store.test.ts`, `database-migration-runner.test.ts`, `cloudflare-do-sqlite-portability.test.ts` | 구현됨 |
 | **WP4 펜싱 토큰** | 영속 단조 `epoch`, `X-Lease-Token: <claimId>:<epoch>`, `409 LEASE_TOKEN_INVALID`(`advisory`에서도 무효 제출 토큰 거부), `Q3`/`Q8`/`Q11`/`Q18` | `src/application/occupancy/store/FencingToken.ts`, `LeaseStore.ts`, `OccupancyPolicy.ts`, `NodeWriteOccupancyGuard.ts`, `OccupancyHttp.ts`, `WorkspaceRoutes.ts`, `ConcurrencyRoutes.ts`, `DomainException.ts` | `tests/unit/occupancy-fencing.test.ts` | 구현됨 |
@@ -623,9 +623,9 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 - **전송·권한·보존**: 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)이 pre-`v15` 레거시 행을 `leases`로 이관한 뒤 구 테이블(`agent_workspace_claims`, `node_locks`)을 드롭한다. 신규 쓰기는 `leases`에만 기록하며 `Q11`/`Q13` 전환 기간 호환(토큰 없는 `claimId` 단독 수명주기 허용, 구 `"node" | "subtree"` 문자열과 `scope: Scope` 객체 이중 읽기)은 유지한다.
 - **후속 범위 상태**: 구 테이블 `DROP`은 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)에서 수행한다. `QA-13`(Ubuntu/macOS/Windows 경로·감시 매트릭스)은 원격 CI 3개 OS 통과로 구현 완료됐다.
 
-## 13. 확정 결정(`Q1`–`Q18`, Checkpoint A 승인)
+## 13. 확정 결정(`Q1`–`Q18`)
 
-아래 결정 지점은 Checkpoint A에서 기본값(및 `Q14`/`Q18` 번호 정렬)으로 확정됐다.
+아래 결정 지점은 v1 계약의 기본값(및 `Q14`/`Q18` 번호 정렬)으로 확정됐다.
 
 | 번호 | 질문 | 확정 결정 |
 |---|---|---|
@@ -642,7 +642,7 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | Q11 | 수명주기 변경에 토큰을 필수로 요구하는가? | `heartbeat`·`complete`·`abort`·`update`도 `{claimId, epoch}` 토큰을 요구한다. 전환 기간에는 `claimId`만 보내는 기존 호출을 허용하고 응답에 `epoch`를 실어 주며, 펜싱 강제 시점에 토큰 누락을 `LEASE_TOKEN_INVALID`/`LEASE_REQUIRED`로 거부한다. |
 | Q12 | 이벤트 보존 기간·용량·영속 범위 | 권위당 24시간, 최대 100,000개(먼저 도래하는 쪽)를 보존하고 오래된 것부터 정리한다. `ready`·keep-alive·커서 만료 합성 `resync`를 제외한 모든 종류를 영속 로그에 남긴다. 보존을 넘긴 커서는 `resync`로 복구한다. |
 | Q13 | 현재 이벤트의 문자열 `scope` 필드와 새 `Scope` 객체 | v1 표준은 공통 `scope: Scope` 객체로 하고, 기존 `node`/`subtree` 문자열은 `depth` 같은 별도 필드로 옮긴다. 전환 기간에는 클라이언트·보드가 두 모양을 모두 읽고, `eventSchemaVersion: 1`로 구분한다. |
-| Q14 | WP2~WP9 경계와 순서 | 12.3의 `PLAN.md` Wave 일정을 확정한다(`WP2` → `WP3` → Checkpoint B → `WP4` ‖ `WP6` → `WP5` ‖ `WP7` → `WP8` ‖ `WP9`). 각 단계 착수 전 범위 문서를 정렬한다. |
+| Q14 | WP0~WP9 경계와 순서 | `WP0` 표 키 정본화 → `WP1` 명세 확정 → `WP2` Scope 코어 → `WP3` 통합 `leases` 저장소(`v15`) → `WP4` 펜싱 토큰 ‖ `WP6` 영속 이벤트·SSE 재개(`v16`) → `WP5` 신원 바인딩 ‖ `WP7` MCP 확장 → `WP8` 폴더 트리·앵커 어댑터 → `WP9` 뷰어 트리 통합 순으로 구현됐으며, `v17` 레거시 점유 테이블 퇴역까지 완료됐다. |
 | Q15 | 이동·덮어쓰기의 쓰기 scope | 이동은 출발 `subtree` `"*"` + 양쪽 부모 `children`을 기본으로 하고, 대상이 이미 있거나 `pending` lease가 있으면 대상 `subtree` `"*"`를 추가한다. 덮어쓰기는 명시적 허용 플래그 없이는 거부한다(`WP8`에서 기존 `N-03` 덮어쓰기 동작 정렬). |
 | Q16 | 앵커 lease의 범위 편집 보장 | 앵커 lease는 앵커 이름·구조가 변하지 않음을 어댑터가 확인할 수 있는 편집에만 허용하고, 구조를 바꿀 수 있는 쓰기는 문서 `content` 또는 `"*"` lease를 요구한다. 현재 훅은 기본 `"*"`로 점검한다. |
 | Q17 | 새 오류 코드와 기존 응답 호환 | 기존 공개 코드(`WORKSPACE_CLAIM_CONFLICT`, `ROW_LOCK_CONFLICT`, `OCCUPANCY_VIOLATION`, `VALIDATION_ERROR` 등)는 이름·상태를 유지하고, `LEASE_TOKEN_INVALID`, `AGENT_ID_FORBIDDEN`만 새로 추가한다. `PATH_VALIDATION_UNAVAILABLE`은 HTTP에도 503으로 제안한다. `AccessControl`의 인증·권한 본문 코드(`authentication_required`, `forbidden`, `not_found` 등)는 기존 응답 호환을 위해 유지한다. |

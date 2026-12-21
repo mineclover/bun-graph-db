@@ -12,7 +12,7 @@ scope:
     - "외부 ID 공급자와 다중 테넌트 설계"
 decisionStatus: accepted
 owner: "Bun Graph DB maintainers"
-lastVerified: "2026-11-27"
+lastVerified: "2026-12-21"
 reviewDue: "2027-02-27"
 ---
 
@@ -112,6 +112,16 @@ SQLite는 테이블, 노드, 속성, 관계, 임베딩, 템플릿과 운영 상�
 동기화 알림은 `tabular_sync_jobs`에 테이블별 하나의 작업으로 합쳐져 영속된다. 작업은 `queued`, `running`, `retry_wait`, `paused`, `succeeded`, `failed` 상태, 시도 횟수, 다음 시도 시각, 오류, 개정 번호를 가진다. 새 알림은 개정 번호를 증가시켜 실행 중 도착한 변경도 다음 실행에서 전달되게 한다.
 
 작업자는 SQLite 트랜잭션에서 작업 하나를 60초 임대로 원자적으로 claim한다. 시작 시 남아 있는 `running` 작업과 만료된 임대는 재시도 대기열로 되돌아가므로, 프로세스 중단이 대기 작업을 버리지 않는다. 실패는 최대 다섯 번까지 1초부터 지수적으로 늘어나고 최대 60초로 제한된 지연 뒤 다시 시도하며, 한도를 넘으면 `failed`로 끝난다. 운영자는 `/api/tabular-sync-status/:tableIdentifier/pause`, `resume`, `retry`로 작업을 제어하고 상태·이벤트 이력에서 결과를 확인할 수 있다. 양방향 동기화와 외부 표를 원본 데이터베이스로 취급하는 동작은 범위 밖이다.
+
+## 에이전트 허브와 점유 프로토콜 v1
+
+실시간 협업과 멀티 에이전트 조율은 단일 프로세스 안의 에이전트 허브와 점유 프로토콜 v1로 구현된다.
+
+- **UI**: `/studio/hub`(공간 경로 트리·점유·인계)와 `/studio/occupancy`(표 행·셀 점유 보드)
+- **REST**: `/api/hub/*`(공간·트리·보드·앵커·계획·점유·판정·보고·SSE), `/api/workspace/*`(claim·CRDT·SSE), `/api/concurrency/*`(행 락·버전 커밋·점유 판정)
+- **저장소와 펜싱**: 통합 `leases` 테이블(`v15`)이 claim·락을 보관하고 `X-Lease-Token: <claimId>:<epoch>` 토큰으로 쓰기·수명주기를 검증한다. `v17`은 레거시 `agent_workspace_claims`·`node_locks`를 이관 후 드롭한다.
+- **이벤트**: SSE 스트림은 영속 `workspace_events`·`workspace_event_seq`(`v16`)를 사용하며 `Last-Event-ID` 재개와 보존 정리를 수행한다.
+- **상세 문서**: [에이전트 허브 기본 구성 설계](./agent-hub-design.md), [점유 프로토콜 v1](./occupancy-protocol.md), [QA 전문 영역](../qa/README.md), [managed/specs/09](../../managed/specs/09-agent-hub-and-occupancy-v1-spec.md)
 
 ## SSOT 계약 및 횡단 관심사(AOP)
 

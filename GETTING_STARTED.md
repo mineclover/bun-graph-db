@@ -4,7 +4,7 @@
 
 > 💡 **용어가 궁금하신가요?** [용어집(GLOSSARY.md)](GLOSSARY.md)에서 모든 용어를 자세히 설명합니다.
 
-> ✅ **2026-11-30 검증 스냅샷**: Node.js `>=26.0.0`(`node:sqlite`) + pnpm `12.21.0` 환경에서 **Web Studio (`/studio` 8대 뷰 · Schema/FK Builder · 자기 설명 허브 `설명서` · 자동 완성 Query Composer `간편 입력` · Graphology Interactive & GraphiForge ERD)**, 서버 기동·헬스체크(`/health`, `/api/health`), `createTable`, `createNode`, `searchNodes`, 계층 구조(`getSubtree`/`moveHierarchyNode`), MCP `2026-07-28`/`2025-11-25` LTS, Cloudflare DO SQLite Phase 1(`PortableBootstrap`), JSONL 백업·복원, 4-신호 하이브리드 검색, `pnpm run check:static` 및 `pnpm run test`까지 검증되었습니다. 초기 평가 이력은 [docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를, 운영 절차는 [docs/guides/OPERATIONS_GUIDE.md](docs/guides/OPERATIONS_GUIDE.md)를 참고하세요.
+> ✅ **현재 검증 환경**: Node.js `>=26.0.0`(`node:sqlite`) + pnpm `12.21.0` 환경에서 **Web Studio (`/studio` 8대 뷰 · Schema/FK Builder · 자기 설명 허브 `설명서` · 자동 완성 Query Composer `간편 입력` · Graphology Interactive & GraphiForge ERD)**, 서버 기동·헬스체크(`/health`, `/api/health`), `createTable`, `createNode`, `searchNodes`, 계층 구조(`getSubtree`/`moveHierarchyNode`), MCP `2026-07-28`/`2025-11-25` LTS, Cloudflare DO SQLite Phase 1(`PortableBootstrap`), JSONL 백업·복원, 4-신호 하이브리드 검색, `pnpm run check:static` 및 `pnpm run test`가 동작합니다. 초기 평가 이력은 [docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md](docs/archive/development/SYSTEM_EVALUATION_2026-03-30.md)를, 운영 절차는 [docs/guides/OPERATIONS_GUIDE.md](docs/guides/OPERATIONS_GUIDE.md)를 참고하세요.
 
 ---
 
@@ -339,6 +339,22 @@ claude mcp add --transport http notes http://localhost:4141/sub/1/mcp
 
 ---
 
+## 🧭 에이전트 허브 & 점유 보드
+
+여러 에이전트가 같은 저장소를 동시에 다룰 때 경로·행·셀 점유를 조율하는 **에이전트 허브**와 **점유 프로토콜 v1**을 제공합니다.
+
+- **에이전트 허브 보기**: `http://localhost:4141/studio/hub` (`?space=<space>`)
+- **점유 보드**: `http://localhost:4141/studio/occupancy` (`?tableId=<table>`)
+
+```bash
+pnpm run demo:hub        # 경로 트리 점유 시뮬레이터 (/studio/hub)
+pnpm run demo:occupancy  # 표 행·셀 점유 시뮬레이터 (/studio/occupancy)
+```
+
+상세 설계와 계약은 [에이전트 허브 기본 구성 설계](docs/architecture/agent-hub-design.md), [점유 프로토콜 v1](docs/architecture/occupancy-protocol.md)을 참고하세요.
+
+---
+
 ## 📖 자주 묻는 질문
 
 ### Q: SQL과 뭐가 다른가요?
@@ -379,7 +395,7 @@ claude mcp add --transport http notes http://localhost:4141/sub/1/mcp
 7. **[시스템 구조](docs/architecture/ARCHITECTURE_OVERVIEW.md)** - 전체 설계
 
 ### 실전 예제 & 핵심 기준
-- **[전체 실행 데모 허브](examples/README.md)** - 5대 역할 데모 실행 방법 및 포트 규약 (`pnpm run demo:all`)
+- **[전체 실행 데모 허브](examples/README.md)** - 6대 역할 데모 실행 방법 및 포트 규약 (`pnpm run demo:all`)
 - **[실전 활용 정의 및 8대 활용 시나리오](docs/guides/USE_CASES_AND_CAPABILITIES.md)** - 지식 그래프·계층 구조·스펙 계보·스키마 카탈로그·표 동기화·백업·노코드 Studio/FK/설명서
 - **[Web Embedded · EmbeddingGemma-2 · IA · AI Memory](docs/guides/EMBEDDED_WEB_AND_AI_MEMORY.md)** - 브라우저 WASM 임베딩·정보구조화·에이전트 장기 메모리
 - **[핵심 기능 골든 테스트 데이터셋](docs/development/GOLDEN_DATASET.md)** - `pnpm run test:golden` 기반 10대 기능군 교차 런타임 검증 기준
@@ -411,4 +427,3 @@ pnpm run dev
 ---
 
 **라이선스**: MIT
-**문서 업데이트**: 2026-11-30
