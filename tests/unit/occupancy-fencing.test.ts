@@ -1527,6 +1527,84 @@ describe("table lock and rows facet token coverage (Q18)", () => {
 			),
 		).toThrow(LeaseRequiredError);
 	});
+
+	it("blocks or warns row creation and deletion against another agent's table-root rows lease", async () => {
+		const env = await createEnv();
+		const rowsClaimId = generateClaimId();
+		const rowsEpoch = env.leaseStore.allocateEpoch();
+		env.leaseStore.saveLease({
+			leaseId: rowsClaimId,
+			kind: "claim",
+			space: env.tableId,
+			path: [],
+			depth: "self",
+			facets: ["rows"],
+			holderAgentId: "taylor",
+			status: "claimed",
+			expiresAt: T_FUTURE,
+			acquiredAt: T0,
+			updatedAt: T0,
+			epoch: rowsEpoch,
+		});
+		const createNode = await env.container.resolve<CreateNodeUseCase>(
+			UseCaseTokens.CREATE_NODE_USE_CASE,
+		);
+
+		const advisoryCreation = writeContext("bob", "advisory");
+		const created = await env.contexts.run(advisoryCreation, () =>
+			createNode.execute({
+				tableId: env.tableId,
+				content: "advisory-row-creation",
+			}),
+		);
+		expect(created.node.id).toBeTruthy();
+		expect(
+			advisoryCreation.reports.some((report) =>
+				report.violations.some(
+					(violation) =>
+						violation.holderId === "taylor" &&
+						violation.overlappingProperties.includes("rows"),
+				),
+			),
+		).toBe(true);
+
+		const enforceCreation = writeContext("bob", "enforce");
+		await expect(
+			env.contexts.run(enforceCreation, () =>
+				createNode.execute({
+					tableId: env.tableId,
+					content: "enforce-row-creation",
+				}),
+			),
+		).rejects.toBeInstanceOf(OccupancyViolationError);
+		const count = env.db
+			.query<{ count: number | bigint }, [string]>(
+				`SELECT COUNT(*) AS count FROM nodes WHERE table_id = ?`,
+			)
+			.get(env.tableId);
+		expect(Number(count?.count)).toBe(2);
+
+		const advisoryDeletion = writeContext("bob", "advisory");
+		env.contexts.run(advisoryDeletion, () =>
+			env.guard.checkWholeNodes([env.nodeId]),
+		);
+		expect(
+			advisoryDeletion.reports.some((report) =>
+				report.violations.some(
+					(violation) =>
+						violation.holderId === "taylor" &&
+						violation.overlappingProperties.includes("rows"),
+				),
+			),
+		).toBe(true);
+
+		const enforceDeletion = writeContext("bob", "enforce");
+		expect(() =>
+			env.contexts.run(enforceDeletion, () =>
+				env.guard.checkWholeNodes([env.nodeId]),
+			),
+		).toThrow(OccupancyViolationError);
+	});
 });
 
 describe("raw node write token verification", () => {

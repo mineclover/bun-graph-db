@@ -774,3 +774,47 @@ describe("CORS preflight contract for occupancy and MCP headers", () => {
 		expect(exposedHeaders).toContain("X-Occupancy-Report");
 	});
 });
+
+describe("raw write header validation codes", () => {
+	it("returns VALIDATION_ERROR for malformed X-Lease-Token and INVALID_OCCUPANCY_MODE for bad modes", async () => {
+		const tempRoot = makeTempDir();
+		configureStandaloneEnv(tempRoot);
+		const handle = await startStandaloneServer([
+			"--port",
+			"0",
+			"--host",
+			"127.0.0.1",
+			"--database-path",
+			":memory:",
+		]);
+		handles.push(handle);
+
+		const malformed = await fetch(`${handle.url}/graphql`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Lease-Token": "not-a-valid-token",
+			},
+			body: JSON.stringify({ query: "query { healthCheck { status } }" }),
+		});
+		expect(malformed.status).toBe(400);
+		expect(await malformed.json()).toMatchObject({
+			success: false,
+			code: "VALIDATION_ERROR",
+		});
+
+		const badMode = await fetch(`${handle.url}/graphql`, {
+			method: "POST",
+			headers: {
+				"Content-Type": "application/json",
+				"X-Occupancy-Mode": "block",
+			},
+			body: JSON.stringify({ query: "query { healthCheck { status } }" }),
+		});
+		expect(badMode.status).toBe(400);
+		expect(await badMode.json()).toMatchObject({
+			success: false,
+			code: "INVALID_OCCUPANCY_MODE",
+		});
+	});
+});

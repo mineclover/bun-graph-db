@@ -38,6 +38,8 @@ import {
 export interface NodeWriteContext {
 	/** Writer identity; claims and locks it holds itself never count. */
 	actorId: string | null;
+	/** Authenticated subject id, checked against lease holderSubjectId. */
+	subjectId?: string | null;
 	/** Requested mode; can only tighten the service mode. */
 	occupancy: OccupancyMode | undefined;
 	/** Presented lease tokens to verify for this request, when any. */
@@ -63,6 +65,7 @@ export interface NodeOccupancyChecker {
 	verifyLeaseTokens?(input: {
 		leaseTokens: readonly LeaseToken[];
 		actorId?: string | null;
+		subjectId?: string | null;
 		nowIso?: string;
 	}): OccupancyCheckReport;
 }
@@ -163,17 +166,36 @@ export class NodeWriteOccupancyGuard {
 	 * row count. Nodes that do not exist yet are creations and pass.
 	 */
 	checkNodeSaves(
-		nodes: readonly { id: string; fields: StoredNodeFields }[],
+		nodes: readonly {
+			id: string;
+			tableId?: string;
+			fields: StoredNodeFields;
+		}[],
 	): NodeWriteReceipt | null {
 		if (!this.observing() || nodes.length === 0) return null;
 		const scopes = new Map<string, Set<string>>();
+		const creationTargets: Array<{ tableId: string; nodeId: string }> = [];
+		const seenCreations = new Set<string>();
 		for (const node of nodes) {
 			const stored = this.db
 				.query<StoredNodeFields, [string]>(
 					`SELECT content, title, description, metadata FROM nodes WHERE id = ?`,
 				)
 				.get(node.id);
-			if (!stored) continue;
+			if (!stored) {
+				if (node.tableId !== undefined) {
+					const nodeId =
+						node.id.length > 0 && node.id !== "null"
+							? node.id
+							: `new:${node.tableId}`;
+					const key = `${node.tableId}\u0000${nodeId}`;
+					if (!seenCreations.has(key)) {
+						seenCreations.add(key);
+						creationTargets.push({ tableId: node.tableId, nodeId });
+					}
+				}
+				continue;
+			}
 			const changed = NODE_FIELD_PROPERTIES.filter(
 				(field) => (stored[field] ?? null) !== (node.fields[field] ?? null),
 			);
@@ -181,7 +203,7 @@ export class NodeWriteOccupancyGuard {
 				addScope(scopes, node.id, changed);
 			}
 		}
-		return this.checkScopes(scopes);
+		return this.checkScopes(scopes, { creationTargets });
 	}
 
 	/** Deleting nodes, or anything else that touches every property. */
@@ -210,9 +232,13 @@ export class NodeWriteOccupancyGuard {
 				tableId,
 				nodeId: tableId,
 				actorId: context.actorId,
+				...(context.subjectId !== undefined
+					? { subjectId: context.subjectId }
+					: {}),
 				properties: [WILDCARD_PROPERTY],
 				occupancy: context.occupancy,
 				leaseTokens: context.leaseTokens,
+				requiredScopes: [createTableRootScope(tableId)],
 				tokenScopes: [createTableRootScope(tableId)],
 			});
 			if (!report.allowed) {
@@ -299,7 +325,7 @@ export class NodeWriteOccupancyGuard {
 
 	/** Reports a write that landed, with the outcome its check found. */
 	settleWrite(receipt: NodeWriteReceipt | null): void {
-		if (!receipt || !this.events.hasListeners()) return;
+		if (!receipt || !this.events.shouldPublish()) return;
 		for (const entry of receipt.entries) {
 			const occupied = entry.report !== null && entry.report.violations.length > 0;
 			this.publishWrite(receipt.actorId, entry, occupied ? "warned" : "ok");
@@ -309,7 +335,7 @@ export class NodeWriteOccupancyGuard {
 	/** Checked writes need a request context; reported ones need a listener. */
 	private observing(): boolean {
 		return (
-			this.contexts.current() !== undefined || this.events.hasListeners()
+			this.contexts.current() !== undefined || this.events.shouldPublish()
 		);
 	}
 
@@ -321,10 +347,14 @@ export class NodeWriteOccupancyGuard {
 	 */
 	private checkScopes(
 		scopes: ReadonlyMap<string, ReadonlySet<string>>,
-		options: { includeTableRootRows?: boolean } = {},
+		options: {
+			includeTableRootRows?: boolean;
+			creationTargets?: readonly { tableId: string; nodeId: string }[];
+		} = {},
 	): NodeWriteReceipt | null {
 		const context = this.contexts.current();
-		if (scopes.size === 0) {
+		const creationTargets = options.creationTargets ?? [];
+		if (scopes.size === 0 && creationTargets.length === 0) {
 			this.validateUnscopedTokens(context);
 			return null;
 		}
@@ -333,6 +363,23 @@ export class NodeWriteOccupancyGuard {
 			entries: [],
 		};
 		const blocked: NodeWriteEntry[] = [];
+		const evaluateEntry = (entry: NodeWriteEntry): void => {
+			receipt.entries.push(entry);
+			if (!context || !entry.report) {
+				return;
+			}
+			const report = entry.report;
+			if (
+				report.violations.length === 0 &&
+				report.allowed &&
+				report.leaseTokenError === undefined &&
+				report.reason !== "LEASE_REQUIRED"
+			) {
+				return;
+			}
+			context.reports.push(report);
+			if (!report.allowed) blocked.push(entry);
+		};
 		for (const [nodeId, scope] of scopes) {
 			const table = this.db
 				.query<NodeTableRow, [string]>(
@@ -365,24 +412,33 @@ export class NodeWriteOccupancyGuard {
 						)
 					: null,
 			};
-			receipt.entries.push(entry);
-			if (!context || !entry.report) {
-				continue;
-			}
-			const report = entry.report;
-			if (
-				report.violations.length === 0 &&
-				report.allowed &&
-				report.leaseTokenError === undefined &&
-				report.reason !== "LEASE_REQUIRED"
-			) {
-				continue;
-			}
-			context.reports.push(report);
-			if (!report.allowed) blocked.push(entry);
+			evaluateEntry(entry);
+		}
+		for (const target of creationTargets) {
+			const table = this.resolveTableRow(target.tableId);
+			if (!table) continue;
+			const properties = [WILDCARD_PROPERTY];
+			const tableRootScopes = [createTableRootScope(String(table.table_id))];
+			const entry: NodeWriteEntry = {
+				nodeId: target.nodeId,
+				tableId: String(table.table_id),
+				tableIdentifier: table.identifier,
+				properties,
+				report: context
+					? this.checkNode(
+							context,
+							target.nodeId,
+							table,
+							properties,
+							tableRootScopes,
+							tableRootScopes,
+						)
+					: null,
+			};
+			evaluateEntry(entry);
 		}
 		if (blocked.length > 0) {
-			if (this.events.hasListeners()) {
+			if (this.events.shouldPublish()) {
 				for (const entry of blocked) {
 					this.publishWrite(receipt.actorId, entry, "blocked");
 				}
@@ -428,6 +484,9 @@ export class NodeWriteOccupancyGuard {
 		const report = this.checker.verifyLeaseTokens({
 			leaseTokens: context.leaseTokens,
 			actorId: context.actorId,
+			...(context.subjectId !== undefined
+				? { subjectId: context.subjectId }
+				: {}),
 		});
 		if (report.allowed) return;
 		context.reports.push(report);
@@ -453,18 +512,36 @@ export class NodeWriteOccupancyGuard {
 		table: NodeTableRow,
 		properties: string[],
 		requiredScopes: readonly Scope[] = [],
+		tokenScopes?: readonly Scope[],
 	): OccupancyReport {
 		return this.checker.checkOccupancy({
 			tableId: String(table.table_id),
 			nodeId,
 			actorId: context.actorId,
+			...(context.subjectId !== undefined
+				? { subjectId: context.subjectId }
+				: {}),
 			properties,
 			occupancy: context.occupancy,
 			...(context.leaseTokens !== undefined
 				? { leaseTokens: context.leaseTokens }
 				: {}),
 			...(requiredScopes.length > 0 ? { requiredScopes } : {}),
+			...(tokenScopes !== undefined && tokenScopes.length > 0
+				? { tokenScopes }
+				: {}),
 		});
+	}
+
+	private resolveTableRow(tableKey: string): NodeTableRow | null {
+		const row = this.db
+			.query<NodeTableRow, [string, string]>(
+				`SELECT id AS table_id, identifier FROM tables
+				 WHERE CAST(id AS TEXT) = ? OR identifier = ?
+				 LIMIT 1`,
+			)
+			.get(tableKey, tableKey);
+		return row ?? null;
 	}
 
 	private publishWrite(

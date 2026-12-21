@@ -615,7 +615,12 @@ export async function startStandaloneServer(
 			? write.value
 			: { actorId: null, occupancy: undefined, reports: [] };
 		const response = await nodeWriteContext.run(context, () =>
-			routeRequest(request, context, write.ok ? null : write.error),
+			routeRequest(
+				request,
+				context,
+				write.ok ? null : write.error,
+				write.ok ? null : (write.code ?? "VALIDATION_ERROR"),
+			),
 		);
 		return withOccupancyReport(response, context.reports);
 	};
@@ -624,6 +629,7 @@ export async function startStandaloneServer(
 		request: Request,
 		writeContext: NodeWriteContext,
 		writeContextError: string | null,
+		writeContextErrorCode: "INVALID_OCCUPANCY_MODE" | "VALIDATION_ERROR" | null,
 	): Promise<Response> => {
 		const startedAt = Date.now();
 		const perfStartedAt = performance.now();
@@ -712,7 +718,7 @@ export async function startStandaloneServer(
 					JSON.stringify({
 						success: false,
 						error: writeContextError,
-						code: "INVALID_OCCUPANCY_MODE",
+						code: writeContextErrorCode ?? "VALIDATION_ERROR",
 					}),
 					{ status: 400, headers: { "Content-Type": "application/json" } },
 				),
@@ -721,6 +727,9 @@ export async function startStandaloneServer(
 		// Without an explicit agent id, the authenticated principal is the writer.
 		if (writeContext.actorId === null && accessDecision.principal) {
 			writeContext.actorId = accessDecision.principal.id;
+		}
+		if (accessDecision.principal) {
+			writeContext.subjectId = accessDecision.principal.id;
 		}
 
 		if (request.method === "GET" && pathname === "/health") {

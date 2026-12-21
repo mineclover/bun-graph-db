@@ -22,11 +22,21 @@ import {
 } from "@/application/services/AgentWorkspaceCrdtService.js";
 import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import { WorkspaceBoardService } from "@/application/services/WorkspaceBoard.js";
+import type { NodeWriteContext } from "@/application/services/NodeWriteOccupancyGuard.js";
+import type { CreateAttributeUseCase } from "@/application/use-cases/attributes/CreateAttribute.js";
+import type { CreateNodeUseCase } from "@/application/use-cases/nodes/CreateNode.js";
+import type { CreateTableUseCase } from "@/application/use-cases/tables/CreateTable.js";
+import type { IAttributeTypeRepository } from "@/domain/repositories/IAttributeTypeRepository.js";
+import type { AsyncLocalNodeWriteContext } from "@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js";
 import { createTestContainer } from "@/infrastructure/container/ContainerBootstrap.js";
 import type { DIContainer } from "@/infrastructure/container/DIContainer.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
 import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens.js";
+import { GraphQLTokens } from "@/infrastructure/container/tokens/GraphQLTokens.js";
+import { RepositoryTokens } from "@/infrastructure/container/tokens/RepositoryTokens.js";
+import { UseCaseTokens } from "@/infrastructure/container/tokens/UseCaseTokens.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
+import type { NodeMutations } from "@/presentation/graphql/mutations/NodeMutations.js";
 import {
 	handleWorkspaceEventStream,
 	streamWorkspaceEvents,
@@ -265,6 +275,126 @@ describe("WP6 persistent sequence and replay", () => {
 				schemaVersion: WORKSPACE_EVENT_SCHEMA_VERSION,
 			},
 		});
+		await frames.cancel();
+	});
+
+	it("persists workspace claims, updates, completions, and raw writes with zero SSE listeners", async () => {
+		const { container, db, bus } = await openContainer();
+		const workspace = await container.resolve<AgentWorkspaceCrdtService>(
+			CommonTokens.AGENT_WORKSPACE_CRDT_SERVICE,
+		);
+		const concurrency = await container.resolve<RowConcurrencyService>(
+			CommonTokens.ROW_CONCURRENCY_SERVICE,
+		);
+		const contexts = await container.resolve<AsyncLocalNodeWriteContext>(
+			CommonTokens.NODE_WRITE_CONTEXT,
+		);
+		const nodeMutations = await container.resolve<NodeMutations>(
+			GraphQLTokens.NODE_MUTATIONS,
+		);
+		workspace.ensureSchema();
+		concurrency.ensureSchema();
+
+		const createTable = await container.resolve<CreateTableUseCase>(
+			UseCaseTokens.CREATE_TABLE_USE_CASE,
+		);
+		const createAttribute = await container.resolve<CreateAttributeUseCase>(
+			UseCaseTokens.CREATE_ATTRIBUTE_USE_CASE,
+		);
+		const createNode = await container.resolve<CreateNodeUseCase>(
+			UseCaseTokens.CREATE_NODE_USE_CASE,
+		);
+		const attributeTypes = await container.resolve<IAttributeTypeRepository>(
+			RepositoryTokens.ATTRIBUTE_TYPE_REPOSITORY,
+		);
+		const stringType = await attributeTypes.findByIdentifier("string");
+		if (!stringType) throw new Error("Expected the built-in string type");
+		const { table } = await createTable.execute({
+			identifier: "durable-events-table",
+			description: "zero listener durable event fixture",
+		});
+		const { attribute: summary } = await createAttribute.execute({
+			tableId: table.id,
+			identifier: "summary",
+			attributeTypeId: stringType.getId(),
+			isRequired: false,
+		});
+		const { node } = await createNode.execute({
+			tableId: table.id,
+			content: "durable-node",
+			attributes: { summary: "initial" },
+		});
+
+		expect(bus.hasListeners()).toBe(false);
+		expect(bus.shouldPublish()).toBe(true);
+
+		const claim = workspace.claimWorkspace({
+			tableId: table.id,
+			nodeId: node.id,
+			agentId: "alice",
+			planId: "durable-plan",
+			properties: ["summary"],
+			nowIso: "2030-01-01T00:00:00.000Z",
+		});
+		workspace.updateWorkspace({
+			claimId: claim.claim.claimId,
+			agentId: "alice",
+			nowIso: "2030-01-01T00:00:01.000Z",
+		});
+
+		const context: NodeWriteContext = {
+			actorId: "bob",
+			occupancy: "advisory",
+			reports: [],
+		};
+		const written = await contexts.run(context, () =>
+			nodeMutations.updateNodeAttributeValue(
+				{},
+				{ nodeId: node.id, attributeId: summary.id, value: "updated" },
+			),
+		);
+		expect(written.success).toBe(true);
+		expect(bus.hasListeners()).toBe(false);
+		workspace.completeWorkspace({
+			claimId: claim.claim.claimId,
+			agentId: "alice",
+			handoffSummary: "done",
+			nowIso: "2030-01-01T00:00:02.000Z",
+		});
+
+		const store = new SqliteWorkspaceEventStore(db);
+		const persisted = store.readSince(0).events;
+		expect(persisted.length).toBeGreaterThanOrEqual(4);
+		expect(
+			persisted.some(
+				(event) =>
+					event.type === "claim" &&
+					event.claim.claimId === claim.claim.claimId &&
+					event.claim.agentId === "alice",
+			),
+		).toBe(true);
+		expect(
+			persisted.some(
+				(event) =>
+					event.type === "write" &&
+					event.nodeId === node.id &&
+					event.actorId === "bob" &&
+					event.outcome === "warned",
+			),
+		).toBe(true);
+
+		const { frames } = openStream(bus, {
+			headers: { "Last-Event-ID": "0" },
+		});
+		const ready = await frames.next();
+		expect(ready).toMatchObject({
+			event: "ready",
+			data: { headId: persisted.at(-1)?.id ?? 0 },
+		});
+		const replayed = await readIds(frames, persisted.length);
+		expect(replayed.map((frame) => frame.id)).toEqual(
+			persisted.map((event) => String(event.id)),
+		);
 		await frames.cancel();
 	});
 
