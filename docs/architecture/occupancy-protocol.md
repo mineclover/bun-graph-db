@@ -73,7 +73,7 @@ tests:
 > **상태: 구현됨(implemented, 정본 명세; `canonical: true`).**
 > 이 문서는 표·폴더 트리·문서 앵커 전반에 적용되는 **점유 프로토콜 v1 정본 계약**과 구현 대응을 기록한다.
 > - `WP0`~`WP9` 구현이 통합되어 있으며, 각 요소의 코드·테스트 근거는 12절과 상단 `sources`/`tests` 메타데이터에 연결된다.
-> - 전환 기간 호환 규칙(`Q11`의 `claimId` 단독 수명주기 허용, `Q13`의 구 문자열/신 `Scope` 이중 읽기, 구 `agent_workspace_claims`/`node_locks` 읽기 전용 스냅숏 보존)은 현재 구현 계약의 일부다.
+> - 전환 기간 호환 규칙(`Q11`의 `claimId` 단독 수명주기 허용, `Q13`의 구 문자열/신 `Scope` 이중 읽기)은 현재 구현 계약의 일부다. 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)은 pre-`v15` 레거시 행을 `leases`로 이관한 뒤 `agent_workspace_claims`와 `node_locks` 테이블을 드롭한다.
 >
 > 관련 문서: [에이전트 허브 기본 구성 설계](./agent-hub-design.md), [운영 및 관리 가이드](../guides/OPERATIONS_GUIDE.md), [구현과 연결되는 문서 관리](../development/DOCUMENTATION_POLICY.md).
 > 프로토콜 코어(Scope 정규화, 겹침 판정, 상태 기계, 토큰 검증 규칙)는 `node:*`에 의존하지 않는 이식 가능한 코드로 둔다. 파일 시스템 감시·경로 실재 확인·훅 실행만 Node 바인딩에 둔다.
@@ -176,7 +176,7 @@ isPrefix(P, Q)   = Q의 앞쪽 세그먼트가 P와 같다 (P == Q 포함)
   - 정규 scope는 항상 `depth: "subtree"`, `facets: "*"`다(11절 어댑터의 행·표·디렉터리·공간 락 포함).
   - lease와 같은 상태 기계·TTL·하트비트·펜싱을 따른다. TTL은 더 짧고, 일괄 작업이 끝나거나 중단·만료되면 해제된다.
   - 여러 scope의 락을 한 번에 잡을 때는 모두 성공하거나 모두 실패해야 한다.
-  - 저장을 lease와 공유하거나 별도 구현(현재의 `node_locks` 등)으로 둘 수 있지만, 판정·토큰·이벤트 의미는 lease와 같아야 한다.
+  - 저장을 lease와 공유하거나 별도 구현(현재는 `leases` 테이블에 통합 저장)으로 둘 수 있지만, 판정·토큰·이벤트 의미는 lease와 같아야 한다.
 
 ## 4. lease 상태 기계, TTL·heartbeat, 재시작
 
@@ -620,8 +620,8 @@ MCP의 도메인 오류는 JSON-RPC 오류가 아니라 도구 결과의 `isErro
 | **WP8 폴더 트리·앵커 어댑터 정렬** | `overlapWithSubject` 및 `WP0` 별칭 잔존 3곳 제거, `subjectId`/`leaseTokens`/경로 커버리지 연동, `Q15`/`N-03`·`Q16` 규칙, 훅 `X-Lease-Token` | `PathOccupancyService.ts`, `PathIndexService.ts`, `HubRoutes.ts`, `McpRootToolHandlers.ts`, `bin/agent-hub-hook`, `scripts/hub-pre-commit`, `docs/architecture/agent-hub-design.md` | `tests/unit/occupancy-folder-adapter.test.ts`, `agent-hub-m1..m5/security/hook-faults/telemetry`, `agent-hub-restart.e2e.test.ts` | 구현됨 |
 | **WP9 뷰어 트리 통합** | `/studio/hub`·`/studio/occupancy`에 `WP2` 경계 판정, `epoch` 표시, `eventCursor`/`Last-Event-ID`/`resync`/`Q13` 이중 읽기, 인라인 SVG favicon | `HubTreeState.ts`, `hub-entry.ts`, `OccupancyBoardState.ts`, `EventStreamClient.ts`, `occupancy-entry.ts`, `HubViewerHtml.ts`, `OccupancyViewerHtml.ts`, `embedded-assets.ts` | `tests/unit/occupancy-tree-view.test.ts`, `tests/unit/agent-hub-m4.test.ts`, `scripts/qa-hub-browser.ts` | 구현됨 |
 
-- **전송·권한·보존**: 구 테이블(`agent_workspace_claims`, `node_locks`)은 마이그레이션 롤백 안전을 위해 읽기 전용 스냅숏으로 유지하며 신규 쓰기는 `leases`에만 기록한다. `Q13` 전환 기간 동안 클라이언트와 보드는 `scope: Scope` 객체와 구 `"node" | "subtree"` 문자열을 모두 읽는다.
-- **별도 후속 범위**: `QA-13`(Windows 경로·감시 매트릭스)와 구 테이블 최종 `DROP` 결정은 별도 유지보수 작업으로 관리한다.
+- **전송·권한·보존**: 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)이 pre-`v15` 레거시 행을 `leases`로 이관한 뒤 구 테이블(`agent_workspace_claims`, `node_locks`)을 드롭한다. 신규 쓰기는 `leases`에만 기록하며 `Q11`/`Q13` 전환 기간 호환(토큰 없는 `claimId` 단독 수명주기 허용, 구 `"node" | "subtree"` 문자열과 `scope: Scope` 객체 이중 읽기)은 유지한다.
+- **별도 후속 범위**: `QA-13`(Windows 경로·감시 매트릭스)은 별도 유지보수 작업으로 관리한다. 구 테이블 `DROP`은 마이그레이션 `v17`(`retire-legacy-occupancy-tables`)에서 수행한다.
 
 ## 13. 확정 결정(`Q1`–`Q18`, Checkpoint A 승인)
 

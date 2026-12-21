@@ -2236,34 +2236,6 @@ export class PathIndexService {
 					}
 				}
 			}
-		} else if (this.hasTable("agent_workspace_claims")) {
-			const updateClaimStmt = this.db.query<unknown, [string, string]>(
-				`UPDATE agent_workspace_claims SET metadata_json = ? WHERE claim_id = ?`,
-			);
-			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
-				const chunk = nodeIds.slice(offset, offset + chunkSize);
-				const placeholders = chunk.map(() => "?").join(", ");
-				const rows = this.db
-					.query<
-						{ claim_id: string; node_id: string; metadata_json: string | null },
-						string[]
-					>(
-						`SELECT claim_id, node_id, metadata_json
-						 FROM agent_workspace_claims
-						 WHERE table_id = ?
-						   AND status IN ('claimed', 'updating')
-						   AND node_id IN (${placeholders})`,
-					)
-					.all(tableKey, ...chunk);
-				for (const row of rows) {
-					const nextPath = movedPathById.get(String(row.node_id));
-					if (nextPath === undefined || !row.metadata_json) continue;
-					const updatedJson = rewriteJsonPathField(row.metadata_json, nextPath);
-					if (updatedJson !== null) {
-						updateClaimStmt.run(updatedJson, row.claim_id);
-					}
-				}
-			}
 		}
 
 		if (this.hasTable("agent_crdt_intents")) {
@@ -2360,33 +2332,6 @@ export class PathIndexService {
 					...pathValues,
 				);
 			}
-		} else if (this.hasTable("agent_workspace_claims")) {
-			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
-				const chunk = nodeIds.slice(offset, offset + chunkSize);
-				const placeholders = chunk.map(() => "?").join(", ");
-				const statement = this.db.query<
-					unknown,
-					[string, string, string, string, string, ...string[]]
-				>(
-					`UPDATE agent_workspace_claims
-					 SET status = 'aborted',
-					     notice = ?,
-					     handoff_summary = ?,
-					     updated_at = ?,
-					     released_at = ?
-					 WHERE table_id = ?
-					   AND status IN ('claimed', 'updating')
-					   AND node_id IN (${placeholders})`,
-				);
-				statement.run(
-					reason,
-					reason,
-					nowIso,
-					nowIso,
-					tableKey,
-					...chunk,
-				);
-			}
 		}
 
 		if (this.hasTable("agent_crdt_intents")) {
@@ -2427,20 +2372,6 @@ export class PathIndexService {
 					   AND path_json IN (${placeholders})`,
 				);
 				statement.run(tableKey, ...pathValues);
-			}
-		} else if (this.hasTable("node_locks")) {
-			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
-				const chunk = nodeIds.slice(offset, offset + chunkSize);
-				const placeholders = chunk.map(() => "?").join(", ");
-				const statement = this.db.query<
-					unknown,
-					[string, ...string[]]
-				>(
-					`DELETE FROM node_locks
-					 WHERE table_id = ?
-					   AND node_id IN (${placeholders})`,
-				);
-				statement.run(tableKey, ...chunk);
 			}
 		}
 	}

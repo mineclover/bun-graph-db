@@ -15,11 +15,17 @@ import {
 } from "@/application/services/WorkspaceEvents.js";
 import type { CreateNodeUseCase } from "@/application/use-cases/nodes/CreateNode.js";
 import type { CreateTableUseCase } from "@/application/use-cases/tables/CreateTable.js";
+import { EMBEDDED_INITIAL_SCHEMA_SQL } from "@/generated/embedded-assets.js";
 import { createTestContainer } from "@/infrastructure/container/ContainerBootstrap.js";
 import type { DIContainer } from "@/infrastructure/container/DIContainer.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
 import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens.js";
 import { UseCaseTokens } from "@/infrastructure/container/tokens/UseCaseTokens.js";
+import {
+	applyDatabaseMigrations,
+	createDatabaseMigrations,
+} from "@/infrastructure/database/sqlite/DatabaseMigrationRunner.js";
+import { Database } from "@/infrastructure/database/sqlite/SqliteAdapter.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const TABLE_IDENTIFIER = "alias-t";
@@ -463,9 +469,62 @@ describe("table aliases on row concurrency", () => {
 
 describe("stored table key migration", () => {
 	it("moves stored claim, plan, lock, revision, and change log keys to the canonical id and is idempotent", () => {
-		const { db, workspace, concurrency, tableId, tableIdentifier, nodeId } =
-			fixture;
+		const db = new Database(":memory:");
+		const migrations = createDatabaseMigrations(
+			EMBEDDED_INITIAL_SCHEMA_SQL,
+		);
+		applyDatabaseMigrations(
+			db,
+			migrations.filter((migration) => migration.version <= 14),
+		);
+		const seedConcurrency = new RowConcurrencyService(db);
+		new AgentWorkspaceCrdtService(db, seedConcurrency).ensureSchema();
+		const tableIdentifier = TABLE_IDENTIFIER;
 		const insert = (sql: string, params: unknown[]) => db.run(sql, params);
+		const tableResult = insert(
+			`INSERT INTO tables (identifier, description) VALUES (?, ?)`,
+			[tableIdentifier, "Table alias normalization"],
+		);
+		const tableId = String(tableResult.lastInsertRowid);
+		const nodeResult = insert(
+			`INSERT INTO nodes (table_id, content) VALUES (?, ?)`,
+			[tableId, "n1"],
+		);
+		const nodeId = String(nodeResult.lastInsertRowid);
+		db.exec(`
+			CREATE TABLE agent_workspace_claims (
+				claim_id TEXT PRIMARY KEY,
+				table_id TEXT NOT NULL,
+				node_id TEXT NOT NULL,
+				agent_id TEXT NOT NULL,
+				plan_id TEXT NOT NULL,
+				properties_json TEXT NOT NULL,
+				status TEXT NOT NULL,
+				notice TEXT,
+				metadata_json TEXT,
+				handoff_summary TEXT,
+				resulting_version INTEGER,
+				lamport INTEGER NOT NULL,
+				acquired_at TEXT NOT NULL,
+				expires_at TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				released_at TEXT
+			);
+			CREATE INDEX idx_agent_workspace_claims_table_status
+				ON agent_workspace_claims(table_id, status, expires_at);
+			CREATE INDEX idx_agent_workspace_claims_node
+				ON agent_workspace_claims(table_id, node_id, status);
+			CREATE TABLE node_locks (
+				node_id TEXT PRIMARY KEY,
+				table_id TEXT NOT NULL,
+				owner_id TEXT NOT NULL,
+				acquired_at TEXT NOT NULL,
+				expires_at TEXT NOT NULL,
+				note TEXT
+			);
+			CREATE INDEX idx_node_locks_table_expires
+				ON node_locks(table_id, expires_at);
+		`);
 
 		insert(
 			`INSERT INTO agent_workspace_claims (
@@ -588,6 +647,18 @@ describe("stored table key migration", () => {
 			[tableIdentifier, "legacy-rev-node", "update", 4, "actor-legacy", T0, '{"legacy":true}'],
 		);
 
+		applyDatabaseMigrations(db, migrations);
+		const legacyTableExists = (name: string) =>
+			Boolean(
+				db
+					.query<{ name: string }, [string]>(
+						`SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`,
+					)
+					.get(name),
+			);
+		expect(legacyTableExists("agent_workspace_claims")).toBe(false);
+		expect(legacyTableExists("node_locks")).toBe(false);
+
 		const migratedConcurrency = new RowConcurrencyService(db);
 		const migratedWorkspace = new AgentWorkspaceCrdtService(
 			db,
@@ -685,15 +756,11 @@ describe("stored table key migration", () => {
 
 		const snapshot = () => ({
 			leases: db.query(`SELECT * FROM leases ORDER BY lease_id`).all(),
-			claims: db
-				.query(`SELECT * FROM agent_workspace_claims ORDER BY claim_id`)
-				.all(),
 			intents: db
 				.query(
 					`SELECT * FROM agent_crdt_intents ORDER BY node_id, agent_id, plan_id`,
 				)
 				.all(),
-			locks: db.query(`SELECT * FROM node_locks ORDER BY node_id`).all(),
 			revisions: db
 				.query(`SELECT * FROM node_revisions ORDER BY node_id`)
 				.all(),
@@ -716,23 +783,29 @@ describe("stored table key migration", () => {
 		migratedWorkspace.ensureSchema();
 		expect(snapshot()).toEqual(beforeSecondRun);
 
-		// The fixture's original services remain usable with either alias.
+		// Migrated services remain usable with either alias.
 		expect(
-			workspace.listClaims({
+			migratedWorkspace.listClaims({
 				tableId: tableIdentifier,
 				includeReleased: true,
 				nowIso: T0,
 			}),
 		).toEqual(
-			workspace.listClaims({
+			migratedWorkspace.listClaims({
 				tableId,
 				includeReleased: true,
 				nowIso: T0,
 			}),
 		);
 		expect(
-			concurrency.listActiveLocks({ tableId: tableIdentifier, nowIso: T0 }),
-		).toEqual(concurrency.listActiveLocks({ tableId, nowIso: T0 }));
+			migratedConcurrency.listActiveLocks({
+				tableId: tableIdentifier,
+				nowIso: T0,
+			}),
+		).toEqual(
+			migratedConcurrency.listActiveLocks({ tableId, nowIso: T0 }),
+		);
+		db.close();
 	});
 });
 

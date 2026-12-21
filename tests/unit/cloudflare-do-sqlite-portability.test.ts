@@ -268,7 +268,7 @@ class StrictMockCloudflareDoStorage implements DoStorageLike {
 }
 
 describe('Cloudflare Durable Object SQLite portability', () => {
-  it('applies migrations v1..v16 and configures pragmas without unsupported PRAGMAs or named params', () => {
+  it('applies migrations v1..v17 and configures pragmas without unsupported PRAGMAs or named params', () => {
     const storage = new StrictMockCloudflareDoStorage()
     const db = new DoSqliteDatabase(storage)
 
@@ -285,9 +285,9 @@ describe('Cloudflare Durable Object SQLite portability', () => {
         )
         .all()
 
-      expect(applied.length).toBeGreaterThanOrEqual(16)
+      expect(applied.length).toBeGreaterThanOrEqual(17)
       expect(applied[0]).toEqual({ version: 1, name: 'initial-schema' })
-      expect(applied[applied.length - 1]?.version).toBe(16)
+      expect(applied[applied.length - 1]?.version).toBe(17)
       expect(
         db
           .query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'workspace_events'")

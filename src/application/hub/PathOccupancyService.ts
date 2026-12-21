@@ -1141,28 +1141,8 @@ export class PathOccupancyService {
 		return this.tableKeys.resolve(space.tableId);
 	}
 
-	private hasLeasesTable(): boolean {
-		return Boolean(
-			this.db
-				.query<{ name: string }, []>(
-					`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'leases' LIMIT 1`,
-				)
-				.get(),
-		);
-	}
-
 	private spaceTableKeys(space: HubSpaceRecord): string[] {
-		const canonical = this.canonicalSpaceKey(space);
-		// Legacy fallback only applies when the unified `leases` table does not
-		// exist yet and untouched read-only legacy tables still hold alias keys.
-		if (!this.hasLeasesTable()) {
-			const keys = [canonical, space.identifier].filter(
-				(key): key is string =>
-					typeof key === "string" && key.length > 0,
-			);
-			return [...new Set(keys)];
-		}
-		return [canonical];
+		return [this.canonicalSpaceKey(space)];
 	}
 
 	private claimSubjectMatches(
