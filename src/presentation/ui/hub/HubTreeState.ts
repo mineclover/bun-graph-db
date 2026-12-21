@@ -123,6 +123,45 @@ export interface EventToApplyStats {
 	maxMs: number;
 }
 
+export type EventToApplySliStatus = "idle" | "pass" | "warn" | "fail";
+export type EventToApplySliLabel = "Pass" | "Warn" | "Fail" | "-";
+
+/** Formats a millisecond value for compact diagnostic display. */
+export function formatEventToApplyMs(ms: number): string {
+	if (typeof ms !== "number" || !Number.isFinite(ms)) return "-";
+	return `${Math.round(Math.max(0, ms) * 10) / 10}ms`;
+}
+
+/** Classifies the p95 event-to-apply latency against the SLI-11 thresholds. */
+export function eventToApplySliStatus(
+	stats: EventToApplyStats,
+): EventToApplySliStatus {
+	if (!stats || stats.count <= 0 || !Number.isFinite(stats.p95Ms)) {
+		return "idle";
+	}
+	if (stats.p95Ms <= 200) return "pass";
+	if (stats.p95Ms <= 500) return "warn";
+	return "fail";
+}
+
+/** Human-readable SLI-11 status label; idle renders as `-`. */
+export function eventToApplySliLabel(
+	status: EventToApplySliStatus,
+): EventToApplySliLabel {
+	if (status === "pass") return "Pass";
+	if (status === "warn") return "Warn";
+	if (status === "fail") return "Fail";
+	return "-";
+}
+
+/** Pure one-line diagnostic summary of event-to-apply latency samples. */
+export function formatEventToApplyDiagnostic(
+	stats: EventToApplyStats,
+): string {
+	const status = eventToApplySliStatus(stats);
+	return `count ${stats.count} · p50 ${formatEventToApplyMs(stats.p50Ms)} · p95 ${formatEventToApplyMs(stats.p95Ms)} · max ${formatEventToApplyMs(stats.maxMs)} · SLI-11 ${eventToApplySliLabel(status)}`;
+}
+
 export interface HubTreeAgentActivity extends AgentActivity {
 	claimCount: number;
 	planCount: number;
