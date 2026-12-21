@@ -20,6 +20,9 @@ export enum ErrorCode {
   /** Write blocked by another agent's claim or row lock under the enforce occupancy policy (409) */
   OCCUPANCY_VIOLATION = 'OCCUPANCY_VIOLATION',
 
+  /** Presented lease fencing token is unknown, expired, inactive, superseded, or owned by another agent (409) */
+  LEASE_TOKEN_INVALID = 'LEASE_TOKEN_INVALID',
+
   /** Database operation error (500) */
   DATABASE_ERROR = 'DATABASE_ERROR',
 

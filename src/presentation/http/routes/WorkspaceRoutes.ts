@@ -4,7 +4,11 @@ import {
 	WorkspaceClaimNotFoundError,
 	WorkspaceClaimNotOwnedError,
 } from "@/application/services/AgentWorkspaceCrdtService.js";
-import { OccupancyViolationError } from "@/application/services/OccupancyPolicy.js";
+import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+	OccupancyViolationError,
+} from "@/application/services/OccupancyPolicy.js";
 import {
 	ConcurrencyConflictError,
 	RowLockConflictError,
@@ -12,8 +16,11 @@ import {
 } from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
+	leaseRequiredPayload,
+	leaseTokenInvalidPayload,
 	occupancyViolationPayload,
 	readOccupancyMode,
+	readLeaseTokens,
 } from "@/presentation/http/routes/OccupancyHttp.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -36,6 +43,12 @@ function validationError(message: string): Response {
 function errorResponse(error: unknown): Response {
 	if (error instanceof OccupancyViolationError) {
 		return jsonResponse(occupancyViolationPayload(error), 409);
+	}
+	if (error instanceof LeaseTokenInvalidError) {
+		return jsonResponse(leaseTokenInvalidPayload(error), 409);
+	}
+	if (error instanceof LeaseRequiredError) {
+		return jsonResponse(leaseRequiredPayload(error), 409);
 	}
 	if (error instanceof WorkspaceClaimConflictError) {
 		return jsonResponse(
@@ -336,6 +349,10 @@ export async function handleWorkspaceRoute(
 					"Invalid types for claimId, properties, ttlMs, notice, or metadata.",
 				);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
 			const result = service.claimWorkspace({
 				claimId: claimId.value,
 				tableId,
@@ -346,6 +363,7 @@ export async function handleWorkspaceRoute(
 				ttlMs: ttlMs.value,
 				notice: notice.value,
 				metadata: metadata.value,
+				leaseTokens: leaseTokens.value,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -364,10 +382,20 @@ export async function handleWorkspaceRoute(
 			if (!ttlMs.ok) {
 				return validationError("ttlMs must be a number.");
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const epoch = readOptionalNumber(body, "epoch");
+			if (!epoch.ok) {
+				return validationError("epoch must be a number.");
+			}
 			const claim = service.heartbeatClaim({
 				claimId,
 				agentId,
 				ttlMs: ttlMs.value,
+				leaseTokens: leaseTokens.value,
+				epoch: epoch.value,
 			});
 			return jsonResponse({ success: true, data: claim });
 		}
@@ -406,6 +434,14 @@ export async function handleWorkspaceRoute(
 			if (!occupancy.ok) {
 				return validationError(occupancy.error);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const epoch = readOptionalNumber(body, "epoch");
+			if (!epoch.ok) {
+				return validationError("epoch must be a number.");
+			}
 			const result = service.updateWorkspace({
 				occupancy: occupancy.value,
 				claimId,
@@ -416,6 +452,8 @@ export async function handleWorkspaceRoute(
 				op: op.value,
 				commitRevision: body.commitRevision === true,
 				ttlMs: ttlMs.value,
+				leaseTokens: leaseTokens.value,
+				epoch: epoch.value,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -458,6 +496,14 @@ export async function handleWorkspaceRoute(
 			if (!occupancy.ok) {
 				return validationError(occupancy.error);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const epoch = readOptionalNumber(body, "epoch");
+			if (!epoch.ok) {
+				return validationError("epoch must be a number.");
+			}
 			const result = service.completeWorkspace({
 				occupancy: occupancy.value,
 				claimId,
@@ -468,6 +514,8 @@ export async function handleWorkspaceRoute(
 				metadata: metadata.value,
 				expectedVersion: expectedVersion.value,
 				commitRevision: body.commitRevision === true,
+				leaseTokens: leaseTokens.value,
+				epoch: epoch.value,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -486,10 +534,20 @@ export async function handleWorkspaceRoute(
 			if (!reason.ok) {
 				return validationError("reason must be a string.");
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const epoch = readOptionalNumber(body, "epoch");
+			if (!epoch.ok) {
+				return validationError("epoch must be a number.");
+			}
 			const result = service.abortWorkspace({
 				claimId,
 				agentId,
 				reason: reason.value,
+				leaseTokens: leaseTokens.value,
+				epoch: epoch.value,
 			});
 			return jsonResponse({ success: true, data: result });
 		}

@@ -6,6 +6,7 @@
  */
 
 import {
+	covers,
 	normalizeFacets,
 	normalizeScope,
 	overlaps,
@@ -16,8 +17,19 @@ import {
 } from "@/application/occupancy/core/index.js";
 import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
+import {
+	type LeaseToken,
+	type LeaseTokenInput,
+	type LeaseTokenInvalidReason,
+	type LeaseTokenVerification,
+	parseLeaseTokenValue,
+	verifyLeaseTokenRecord,
+} from "./FencingToken.js";
 
 export const LEASES_TABLE = "leases";
+export const LEASE_EPOCH_STATE_TABLE = "lease_epoch_state";
+/** Alias for {@link LEASE_EPOCH_STATE_TABLE}. */
+export const LEASE_EPOCH_TABLE = LEASE_EPOCH_STATE_TABLE;
 
 export type LeaseKind = "claim" | "lock";
 
@@ -101,6 +113,11 @@ export const LEASE_SCHEMA_STATEMENTS = [
   ON ${LEASES_TABLE}(space, kind, status, expires_at);`,
 	`CREATE INDEX IF NOT EXISTS idx_leases_space_path_status
   ON ${LEASES_TABLE}(space, path_json, status);`,
+	`CREATE TABLE IF NOT EXISTS ${LEASE_EPOCH_STATE_TABLE} (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  epoch INTEGER NOT NULL
+);`,
+	`INSERT OR IGNORE INTO ${LEASE_EPOCH_STATE_TABLE} (id, epoch) VALUES (1, 0);`,
 ] as const;
 
 export interface LeaseRecord {
@@ -186,6 +203,38 @@ export interface AcquireLeaseOptions extends OverlapQuery {
 	/** Same-agent overlaps are allowed when true (default: strict). */
 	allowSameHolder?: boolean;
 }
+
+export interface VerifyLeaseTokenOptions {
+	nowIso?: string;
+	nowMs?: number;
+	highWaterMark?: number;
+	holderAgentId?: string | null;
+	holderSubjectId?: string | null;
+	kinds?: readonly LeaseKind[];
+	requiredScopes?: readonly Scope[];
+}
+
+export interface VerifyLeaseTokensOptions
+	extends Omit<VerifyLeaseTokenOptions, "requiredScopes"> {
+	requiredScopes?: readonly Scope[];
+}
+
+export type LeaseTokenSetVerification =
+	| {
+			valid: true;
+			tokens: LeaseToken[];
+			leases: LeaseRecord[];
+	  }
+	| {
+			valid: false;
+			reason: LeaseTokenInvalidReason | "coverage";
+			message: string;
+			token: LeaseToken;
+			lease?: LeaseRecord;
+			uncoveredScopes?: Scope[];
+			tokens?: LeaseToken[];
+			leases?: LeaseRecord[];
+	  };
 
 export class LeaseConflictError extends Error {
 	readonly code = "LEASE_CONFLICT" as const;
@@ -309,6 +358,32 @@ export function isActiveLease(lease: LeaseRecord, nowMs: number): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
 	return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Whether the leases cover a target write scope. A `self` target with an
+ * explicit facet list may be covered collectively by leases holding disjoint
+ * facets, mirroring multi-column writes authorized by a token set.
+ */
+function leasesCoverScope(
+	scope: Scope,
+	leases: readonly LeaseRecord[],
+): boolean {
+	if (leases.some((lease) => covers(lease.scope, scope))) {
+		return true;
+	}
+	if (
+		scope.depth === "self" &&
+		scope.facets !== WILDCARD_FACET &&
+		scope.facets.length > 0
+	) {
+		return scope.facets.every((facet) =>
+			leases.some((lease) =>
+				covers(lease.scope, { ...scope, facets: [facet] }),
+			),
+		);
+	}
+	return false;
 }
 
 function parseJsonArray(raw: string): string[] {
@@ -449,6 +524,7 @@ export class LeaseStore {
 			this.createSchemaInternal();
 			this.migrateLegacyTablesInternal();
 			this.normalizeStoredSpacesInternal();
+			this.syncEpochStateInternal();
 		})();
 		this.schemaReady = true;
 	}
@@ -465,6 +541,7 @@ export class LeaseStore {
 				this.createSchemaInternal();
 				migrated = this.migrateLegacyTablesInternal();
 				this.normalizeStoredSpacesInternal();
+				this.syncEpochStateInternal();
 			})();
 			this.schemaReady = true;
 			return migrated;
@@ -472,6 +549,7 @@ export class LeaseStore {
 		return this.db.transaction(() => {
 			const migrated = this.migrateLegacyTablesInternal();
 			this.normalizeStoredSpacesInternal();
+			this.syncEpochStateInternal();
 			return migrated;
 		})();
 	}
@@ -606,6 +684,244 @@ export class LeaseStore {
 				);
 			}
 		}
+	}
+
+	private readEpochStateInternal(): number {
+		const row = this.db
+			.query<{ epoch: number | bigint }, []>(
+				`SELECT epoch FROM ${LEASE_EPOCH_STATE_TABLE} WHERE id = 1`,
+			)
+			.get();
+		return row ? Number(row.epoch) : 0;
+	}
+
+	private readMaxLeaseEpochInternal(): number {
+		const row = this.db
+			.query<{ max_epoch: number | bigint | null }, []>(
+				`SELECT MAX(epoch) AS max_epoch FROM ${LEASES_TABLE}`,
+			)
+			.get();
+		const value = row?.max_epoch;
+		if (value === null || value === undefined) return 0;
+		return Number(value);
+	}
+
+	/**
+	 * Keeps the persistent high-water mark at least as large as every stored
+	 * lease epoch, so legacy/direct rows stay valid after schema creation.
+	 */
+	private syncEpochStateInternal(): void {
+		const stored = this.readEpochStateInternal();
+		const maxLeaseEpoch = this.readMaxLeaseEpochInternal();
+		const next = Math.max(stored, maxLeaseEpoch);
+		if (next !== stored) {
+			this.db.run(
+				`INSERT INTO ${LEASE_EPOCH_STATE_TABLE} (id, epoch) VALUES (1, ?)
+				 ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch`,
+				[next],
+			);
+		}
+	}
+
+	/** Current persistent epoch high-water mark (never decreases). */
+	getEpochHighWaterMark(): number {
+		this.ensureSchema();
+		return Math.max(
+			this.readEpochStateInternal(),
+			this.readMaxLeaseEpochInternal(),
+		);
+	}
+
+	/** Alias for {@link getEpochHighWaterMark}. */
+	getCurrentEpoch(): number {
+		return this.getEpochHighWaterMark();
+	}
+
+	/** Read-only preview of the next epoch without consuming it. */
+	peekNextEpoch(): number {
+		const current = this.getEpochHighWaterMark();
+		if (!Number.isSafeInteger(current) || current >= Number.MAX_SAFE_INTEGER) {
+			throw new RangeError(
+				"Lease epoch exhausted: the high-water mark reached Number.MAX_SAFE_INTEGER",
+			);
+		}
+		return current + 1;
+	}
+
+	/**
+	 * Atomically allocates the next strictly increasing epoch from the
+	 * persistent high-water mark. Reused after restarts, row cleanup, and
+	 * release: epochs are never reissued.
+	 */
+	allocateEpoch(): number {
+		this.ensureSchema();
+		return this.db.transaction(() => {
+			const current = Math.max(
+				this.readEpochStateInternal(),
+				this.readMaxLeaseEpochInternal(),
+			);
+			if (!Number.isSafeInteger(current) || current >= Number.MAX_SAFE_INTEGER) {
+				throw new RangeError(
+					"Lease epoch exhausted: the high-water mark reached Number.MAX_SAFE_INTEGER",
+				);
+			}
+			const next = current + 1;
+			this.db.run(
+				`INSERT INTO ${LEASE_EPOCH_STATE_TABLE} (id, epoch) VALUES (1, ?)
+				 ON CONFLICT(id) DO UPDATE SET epoch = excluded.epoch`,
+				[next],
+			);
+			return next;
+		})();
+	}
+
+	/** Alias for {@link allocateEpoch}. */
+	nextEpoch(): number {
+		return this.allocateEpoch();
+	}
+
+	/** Marks a lease superseded by a newer grant without deleting its row. */
+	markLeaseSuperseded(
+		leaseId: string,
+		params: {
+			supersededByClaimId: string;
+			supersededByEpoch: number;
+			nowIso: string;
+		},
+	): LeaseRecord | null {
+		this.ensureSchema();
+		const existing = this.getLease(leaseId);
+		if (!existing) return null;
+		return this.updateLease(leaseId, {
+			status: "aborted",
+			releasedAt: params.nowIso,
+			updatedAt: params.nowIso,
+			metadata: {
+				...(existing.metadata ?? {}),
+				superseded: true,
+				supersededByClaimId: params.supersededByClaimId,
+				supersededByEpoch: params.supersededByEpoch,
+				supersededAt: params.nowIso,
+			},
+		});
+	}
+
+	/**
+	 * Verifies one presented lease token against the authoritative store:
+	 * existence, high-water/forge checks, epoch match, supersede marker, active
+	 * status, server-clock expiry, and optional owner identity.
+	 */
+	verifyLeaseToken(
+		tokenInput: LeaseTokenInput,
+		options: VerifyLeaseTokenOptions = {},
+	): LeaseTokenVerification<LeaseRecord> {
+		this.ensureSchema();
+		const token = parseLeaseTokenValue(tokenInput);
+		const lease = this.getLease(token.claimId);
+		if (!lease) {
+			return {
+				valid: false,
+				reason: "unknown",
+				message: `Lease token '${token.claimId}:${token.epoch}' is unknown`,
+				token,
+			};
+		}
+		if (options.kinds !== undefined && !options.kinds.includes(lease.kind)) {
+			return {
+				valid: false,
+				reason: "unknown",
+				message: `Lease token '${token.claimId}:${token.epoch}' is not an allowed lease kind`,
+				token,
+				lease,
+			};
+		}
+		const verified = verifyLeaseTokenRecord(token, lease, {
+			nowIso: options.nowIso,
+			nowMs: options.nowMs,
+			highWaterMark:
+				options.highWaterMark ?? this.getEpochHighWaterMark(),
+			...(options.holderAgentId !== undefined
+				? { holderAgentId: options.holderAgentId }
+				: {}),
+			...(options.holderSubjectId !== undefined
+				? { holderSubjectId: options.holderSubjectId }
+				: {}),
+		});
+		if (!verified.valid) return verified;
+		if (options.requiredScopes !== undefined) {
+			const uncovered = options.requiredScopes.filter(
+				(scope) => !leasesCoverScope(scope, [lease]),
+			);
+			if (uncovered.length > 0) {
+				return {
+					valid: false,
+					reason: "coverage",
+					message: `Lease token '${token.claimId}:${token.epoch}' does not cover the requested scope`,
+					token,
+					lease,
+					uncoveredScopes: uncovered,
+				};
+			}
+		}
+		return verified;
+	}
+
+	/**
+	 * Verifies a presented token set and, when requested, that the union of the
+	 * valid leases covers every required write scope.
+	 */
+	verifyLeaseTokens(
+		tokensInput: readonly LeaseTokenInput[],
+		options: VerifyLeaseTokensOptions = {},
+	): LeaseTokenSetVerification {
+		this.ensureSchema();
+		const tokens = tokensInput.map((raw) => parseLeaseTokenValue(raw));
+		if (tokens.length === 0) {
+			return {
+				valid: true,
+				tokens: [],
+				leases: [],
+			};
+		}
+		const leases: LeaseRecord[] = [];
+		for (const raw of tokens) {
+			const verified = this.verifyLeaseToken(raw, {
+				...options,
+				requiredScopes: undefined,
+			});
+			if (!verified.valid) {
+				return {
+					valid: false,
+					reason: verified.reason,
+					message: verified.message,
+					token: verified.token,
+					...(verified.lease !== undefined
+						? { lease: verified.lease }
+						: {}),
+					...(verified.uncoveredScopes !== undefined
+						? { uncoveredScopes: verified.uncoveredScopes }
+						: {}),
+				};
+			}
+			leases.push(verified.lease);
+		}
+		if (options.requiredScopes !== undefined) {
+			const uncoveredScopes = options.requiredScopes.filter(
+				(scope) => !leasesCoverScope(scope, leases),
+			);
+			if (uncoveredScopes.length > 0) {
+				return {
+					valid: false,
+					reason: "coverage",
+					message: "Presented lease tokens do not cover the requested write scope",
+					token: tokens[0] as LeaseToken,
+					leases,
+					uncoveredScopes,
+					tokens,
+				};
+			}
+		}
+		return { valid: true, tokens, leases };
 	}
 
 	private normalizeInput(input: LeaseInput): LeaseRecord {

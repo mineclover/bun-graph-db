@@ -1,4 +1,8 @@
-import { OccupancyViolationError } from "@/application/services/OccupancyPolicy.js";
+import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+	OccupancyViolationError,
+} from "@/application/services/OccupancyPolicy.js";
 import {
 	ConcurrencyConflictError,
 	RowConcurrencyService,
@@ -7,8 +11,12 @@ import {
 } from "@/application/services/RowConcurrencyService.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import {
+	AGENT_ID_HEADER,
+	leaseRequiredPayload,
+	leaseTokenInvalidPayload,
 	occupancyViolationPayload,
 	readDryRun,
+	readLeaseTokens,
 	readOccupancyMode,
 } from "@/presentation/http/routes/OccupancyHttp.js";
 
@@ -45,6 +53,12 @@ function validationError(
 function errorResponse(error: unknown): Response {
 	if (error instanceof OccupancyViolationError) {
 		return jsonResponse(occupancyViolationPayload(error), 409);
+	}
+	if (error instanceof LeaseTokenInvalidError) {
+		return jsonResponse(leaseTokenInvalidPayload(error), 409);
+	}
+	if (error instanceof LeaseRequiredError) {
+		return jsonResponse(leaseRequiredPayload(error), 409);
 	}
 	if (error instanceof RowLockConflictError) {
 		return jsonResponse(
@@ -102,6 +116,17 @@ function errorResponse(error: unknown): Response {
 		},
 		500,
 	);
+}
+
+function serializeLockRecord<T extends object>(record: T): Record<string, unknown> {
+	const source = record as Record<string, unknown>;
+	const payload: Record<string, unknown> = { ...source };
+	for (const key of ["claimId", "epoch", "leaseToken"]) {
+		if (source[key] !== undefined) {
+			payload[key] = source[key];
+		}
+	}
+	return payload;
 }
 
 async function parseJsonBody(
@@ -235,6 +260,10 @@ export async function handleConcurrencyRoute(
 			if (!dryRunField.ok) {
 				return validationError(dryRunField.error);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
 			const lock = service.claimLock({
 				nodeId,
 				tableId,
@@ -243,8 +272,12 @@ export async function handleConcurrencyRoute(
 				note: noteField.value,
 				occupancy: occupancyField.value,
 				dryRun: dryRunField.value,
+				leaseTokens: leaseTokens.value,
 			});
-			return jsonResponse({ success: true, data: lock });
+			return jsonResponse({
+				success: true,
+				data: serializeLockRecord(lock),
+			});
 		}
 
 		if (method === "POST" && pathname === "/api/concurrency/occupancy") {
@@ -271,12 +304,19 @@ export async function handleConcurrencyRoute(
 			if (!occupancyField.ok) {
 				return validationError(occupancyField.error);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const headerActor =
+				request.headers.get(AGENT_ID_HEADER)?.trim() || undefined;
 			const report = service.checkOccupancy({
 				nodeId,
 				tableId,
-				actorId: actorIdField.value,
+				actorId: actorIdField.value ?? headerActor ?? undefined,
 				properties: propertiesField.value,
 				occupancy: occupancyField.value,
+				leaseTokens: leaseTokens.value,
 			});
 			return jsonResponse({ success: true, data: report });
 		}
@@ -297,12 +337,30 @@ export async function handleConcurrencyRoute(
 			if (!ttlField.ok) {
 				return validationError("ttlMs must be a number.");
 			}
+			const claimIdField = parseOptionalString(body, "claimId");
+			if (!claimIdField.ok) {
+				return validationError("claimId must be a string.");
+			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const epochField = parseOptionalNumber(body, "epoch");
+			if (!epochField.ok) {
+				return validationError("epoch must be a number.");
+			}
 			const lock = service.heartbeatLock({
 				nodeId,
 				ownerId,
 				ttlMs: ttlField.value,
+				claimId: claimIdField.value,
+				leaseTokens: leaseTokens.value,
+				epoch: epochField.value,
 			});
-			return jsonResponse({ success: true, data: lock });
+			return jsonResponse({
+				success: true,
+				data: serializeLockRecord(lock),
+			});
 		}
 
 		if (method === "POST" && pathname === "/api/concurrency/release") {
@@ -317,7 +375,15 @@ export async function handleConcurrencyRoute(
 			if (!nodeId || !ownerId) {
 				return validationError("nodeId and ownerId are required.");
 			}
-			const result = service.releaseLock({ nodeId, ownerId });
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const result = service.releaseLock({
+				nodeId,
+				ownerId,
+				leaseTokens: leaseTokens.value,
+			});
 			return jsonResponse({ success: true, data: result });
 		}
 
@@ -431,6 +497,12 @@ export async function handleConcurrencyRoute(
 			if (!dryRunField.ok) {
 				return validationError(dryRunField.error);
 			}
+			const leaseTokens = readLeaseTokens(request, body);
+			if (!leaseTokens.ok) {
+				return validationError(leaseTokens.error);
+			}
+			const headerActor =
+				request.headers.get(AGENT_ID_HEADER)?.trim() || undefined;
 			const result = service.commitWithVersionCheck({
 				nodeId,
 				tableId,
@@ -438,10 +510,11 @@ export async function handleConcurrencyRoute(
 				occupancy: occupancyField.value,
 				dryRun: dryRunField.value,
 				expectedVersion: expectedVersionField.value,
-				actorId: actorIdField.value,
+				actorId: actorIdField.value ?? headerActor,
 				op: opField.value,
 				summary,
 				requireLockByOwner: requireLockField.value,
+				leaseTokens: leaseTokens.value,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
