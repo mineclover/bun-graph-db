@@ -15,6 +15,7 @@ import {
 	SILENT_WORKSPACE_EVENTS,
 	type WorkspaceEventSink,
 } from "@/application/services/WorkspaceEvents.js";
+import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 
 const DEFAULT_LOCK_TTL_MS = 30_000;
@@ -374,6 +375,8 @@ export class RowConcurrencyService {
 
 	private readonly db: ISqliteDatabase;
 
+	private readonly tableKeys: TableKeyResolver;
+
 	private readonly occupancyMode: OccupancyMode;
 
 	private readonly occupancyInspector: OccupancyInspector | null;
@@ -382,6 +385,7 @@ export class RowConcurrencyService {
 
 	constructor(db: ISqliteDatabase, options: RowConcurrencyServiceOptions = {}) {
 		this.db = db;
+		this.tableKeys = new TableKeyResolver(db);
 		const mode = options.occupancyMode ?? DEFAULT_OCCUPANCY_MODE;
 		if (!isOccupancyMode(mode)) {
 			throw new RangeError("occupancyMode must be 'advisory' or 'enforce'");
@@ -416,16 +420,15 @@ export class RowConcurrencyService {
 		if (tableId === null) return {};
 		try {
 			const row = this.db
-				.query<{ content: string }, [string, string, string]>(
+				.query<{ content: string }, [string, string]>(
 					`SELECT n.content AS content
 					 FROM nodes n
 					 JOIN hub_spaces hs ON hs.table_id = n.table_id
-					 JOIN tables t ON t.id = hs.table_id
-					 WHERE (CAST(hs.table_id AS TEXT) = ? OR t.identifier = ?)
+					 WHERE CAST(hs.table_id AS TEXT) = ?
 					   AND CAST(n.id AS TEXT) = ?
 					 LIMIT 1`,
 				)
-				.get(tableId, tableId, nodeId);
+				.get(tableId, nodeId);
 			if (!row) return {};
 			return {
 				path: row.content,
@@ -463,8 +466,39 @@ export class RowConcurrencyService {
 					[WILDCARD_PROPERTY],
 				);
 			}
+			this.migrateTableKeys();
 		})();
 		this.schemaReady = true;
+	}
+
+	/**
+	 * Moves stored revision, property revision, lock, and change-log table keys
+	 * to the canonical numeric table id. Idempotent: canonical keys are left
+	 * untouched.
+	 */
+	private migrateTableKeys(): void {
+		const tables = [
+			"node_revisions",
+			PROPERTY_REVISION_TABLE,
+			"node_locks",
+			"node_change_log",
+		];
+		for (const table of tables) {
+			const rows = this.db
+				.query<{ table_id: string }, []>(
+					`SELECT DISTINCT table_id FROM ${table}`,
+				)
+				.all();
+			for (const row of rows) {
+				const canonical = this.tableKeys.resolve(row.table_id);
+				if (canonical !== row.table_id) {
+					this.db.run(
+						`UPDATE ${table} SET table_id = ? WHERE table_id = ?`,
+						[canonical, row.table_id],
+					);
+				}
+			}
+		}
 	}
 
 	/**
@@ -551,7 +585,9 @@ export class RowConcurrencyService {
 	checkOccupancy(input: CheckOccupancyInput): OccupancyReport {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
-		const tableId = requireIdentifier(input.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireIdentifier(input.tableId, "tableId"),
+		);
 		const actorId =
 			input.actorId !== undefined
 				? requireIdentifier(input.actorId, "actorId")
@@ -583,6 +619,7 @@ export class RowConcurrencyService {
 
 	listRevisions(tableId: string): NodeRevisionRecord[] {
 		this.ensureSchema();
+		const canonicalTableId = this.tableKeys.resolve(tableId);
 		return this.db
 			.query<NodeRevisionRow, [string]>(
 				`SELECT node_id, table_id, version, updated_by, updated_at
@@ -590,7 +627,7 @@ export class RowConcurrencyService {
 				 WHERE table_id = ?
 				 ORDER BY node_id ASC`,
 			)
-			.all(tableId)
+			.all(canonicalTableId)
 			.map(toRevisionRecord);
 	}
 
@@ -625,7 +662,9 @@ export class RowConcurrencyService {
 	claimLock(input: ClaimLockInput): ClaimLockResult {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
-		const tableId = requireIdentifier(input.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireIdentifier(input.tableId, "tableId"),
+		);
 		const ownerId = requireIdentifier(input.ownerId, "ownerId");
 		const ttlMs = resolveTtlMs(input.ttlMs);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
@@ -803,7 +842,9 @@ export class RowConcurrencyService {
 	): RowLockRecord[] {
 		this.ensureSchema();
 		const { nowMs } = resolveNow(options.nowIso);
-		const tableId = options.tableId;
+		const tableId = options.tableId
+			? this.tableKeys.resolve(options.tableId)
+			: undefined;
 		const rows = tableId
 			? this.db
 					.query<NodeLockRow, [string]>(
@@ -830,7 +871,9 @@ export class RowConcurrencyService {
 	): CommitWithVersionCheckResult<T> {
 		this.ensureSchema();
 		const nodeId = requireIdentifier(input.nodeId, "nodeId");
-		const tableId = requireIdentifier(input.tableId, "tableId");
+		const tableId = this.tableKeys.resolve(
+			requireIdentifier(input.tableId, "tableId"),
+		);
 		const expectedVersion = input.expectedVersion;
 		if (
 			expectedVersion !== undefined &&
@@ -1044,7 +1087,9 @@ export class RowConcurrencyService {
 		this.ensureSchema();
 		const conditions: string[] = [];
 		const params: Array<string | number> = [];
-		const tableId = options.tableId;
+		const tableId = options.tableId
+			? this.tableKeys.resolve(options.tableId)
+			: undefined;
 		if (tableId) {
 			conditions.push("table_id = ?");
 			params.push(tableId);

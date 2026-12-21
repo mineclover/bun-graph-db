@@ -269,28 +269,21 @@ export class WorkspaceEventBus implements WorkspaceEventSink {
 }
 
 /**
- * Every key the event's table is known by. Claims, locks, and revisions carry
- * whatever table key their caller used (numeric id or identifier); node writes
- * carry both.
+ * The canonical table key the event belongs to. `tableIdentifier` is display
+ * metadata; matching uses the canonical numeric table id only.
  */
 export function workspaceEventTableKeys(event: WorkspaceEventPayload): string[] {
 	switch (event.type) {
 		case "plan":
 		case "change":
+		case "write":
+		case "path":
+		case "untracked":
 			return [event.tableId];
 		case "claim":
 			return [event.claim.tableId];
 		case "lock":
 			return event.tableId === null ? [] : [event.tableId];
-		case "write":
-			return event.tableIdentifier === null
-				? [event.tableId]
-				: [event.tableId, event.tableIdentifier];
-		case "path":
-		case "untracked":
-			return event.tableIdentifier === null
-				? [event.tableId]
-				: [event.tableId, event.tableIdentifier];
 		case "resync":
 			return event.tableIds ?? [];
 	}
