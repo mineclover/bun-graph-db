@@ -65,6 +65,7 @@ function readCliEvent(argv) {
 function readConfig() {
 	const rawUrl = process.env.AGENT_HUB_URL?.trim() ?? "";
 	const rawTimeout = Number(process.env.AGENT_HUB_TIMEOUT_MS);
+	const leaseTokens = readLeaseTokensFromEnv();
 	return {
 		baseUrl: rawUrl ? rawUrl.replace(/\/+$/, "") : "",
 		token: process.env.AGENT_HUB_TOKEN?.trim() ?? "",
@@ -78,7 +79,33 @@ function readConfig() {
 				? rawTimeout
 				: DEFAULT_TIMEOUT_MS,
 		failClosed: process.env.AGENT_HUB_FAIL_CLOSED === "true",
+		leaseTokens,
 	};
+}
+
+function readLeaseTokensFromEnv() {
+	const tokens = [];
+	const seen = new Set();
+	const add = (value) => {
+		const trimmed = value.trim();
+		if (!trimmed || seen.has(trimmed)) return;
+		seen.add(trimmed);
+		tokens.push(trimmed);
+	};
+	const singular = process.env.AGENT_HUB_LEASE_TOKEN?.trim() ?? "";
+	if (singular) add(singular);
+	const plural = process.env.AGENT_HUB_LEASE_TOKENS?.trim() ?? "";
+	if (plural) {
+		for (const segment of plural.split(",")) {
+			add(segment);
+		}
+	}
+	return tokens;
+}
+
+function leaseTokenHeaders(config) {
+	if (!config.leaseTokens || config.leaseTokens.length === 0) return {};
+	return { "X-Lease-Token": config.leaseTokens.join(",") };
 }
 
 function resolveAgentId(payload, config) {
@@ -273,7 +300,10 @@ async function handlePreToolUse(payload, config) {
 				op: "write",
 				hashMs: 0,
 			},
-			timingHeaders({ hashMs: 0 }),
+			{
+				...timingHeaders({ hashMs: 0 }),
+				...leaseTokenHeaders(config),
+			},
 		);
 		response = result.response;
 		body = result.payload;
@@ -376,6 +406,7 @@ async function handlePostToolUse(payload, config) {
 	const headers = {
 		...timingHeaders({ hashMs }),
 		"X-Hub-Hook-Latency-Ms": formatMs(hookLatencyMs),
+		...leaseTokenHeaders(config),
 	};
 	const requestBody = {
 		absPath,

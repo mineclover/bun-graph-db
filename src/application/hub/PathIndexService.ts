@@ -9,6 +9,7 @@ import {
 	type OccupancyMode,
 	resolveOccupancyMode,
 } from "@/application/services/OccupancyPolicy.js";
+import { TableKeyResolver } from "@/application/services/TableKeyResolver.js";
 import {
 	SILENT_WORKSPACE_EVENTS,
 	type WorkspaceEventPayload,
@@ -404,11 +405,13 @@ export class PathIndexService {
 	private readonly db: ISqliteDatabase;
 	private readonly occupancyMode: OccupancyMode;
 	private readonly events: WorkspaceEventSink;
+	private readonly tableKeys: TableKeyResolver;
 	private schemaReady = false;
 	private readonly rootAliases = new Map<string, string[]>();
 
 	constructor(db: ISqliteDatabase, options: PathIndexServiceOptions = {}) {
 		this.db = db;
+		this.tableKeys = new TableKeyResolver(db);
 		const mode = options.occupancyMode ?? "advisory";
 		if (!isOccupancyMode(mode)) {
 			throw new RangeError("occupancyMode must be 'advisory' or 'enforce'");
@@ -680,6 +683,19 @@ export class PathIndexService {
 	getEffectiveMode(space: HubSpaceRecord | string): HubSpaceMode {
 		const record = typeof space === "string" ? this.requireSpace(space) : space;
 		return resolveOccupancyMode(this.occupancyMode, record.mode);
+	}
+
+	/**
+	 * Resolves a hub space record or alias key to its canonical table key (the
+	 * numeric table id as a string) through {@link TableKeyResolver}.
+	 */
+	resolveCanonicalTableKey(spaceOrKey: HubSpaceRecord | string): string {
+		if (typeof spaceOrKey === "string") {
+			const key = spaceOrKey.trim();
+			const space = this.getSpace(key);
+			return this.tableKeys.resolve(space ? space.tableId : key);
+		}
+		return this.tableKeys.resolve(spaceOrKey.tableId);
 	}
 
 	createSpace(input: CreateSpaceInput): HubSpaceRecord {
@@ -2166,6 +2182,7 @@ export class PathIndexService {
 		movedPathById: ReadonlyMap<string, string>,
 	): void {
 		if (movedPathById.size === 0) return;
+		const tableKey = this.tableKeys.resolve(table.id);
 		const nodeIds = [...movedPathById.keys()];
 		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 2);
 
@@ -2188,12 +2205,12 @@ export class PathIndexService {
 					>(
 						`SELECT lease_id, path_json, metadata_json
 						 FROM leases
-						 WHERE space IN (?, ?)
+						 WHERE space = ?
 						   AND kind = 'claim'
 						   AND status IN ('claimed', 'updating')
 						   AND path_json IN (${placeholders})`,
 					)
-					.all(table.id, table.identifier, ...pathValues);
+					.all(tableKey, ...pathValues);
 				for (const row of rows) {
 					let nodeId: string | undefined;
 					try {
@@ -2233,11 +2250,11 @@ export class PathIndexService {
 					>(
 						`SELECT claim_id, node_id, metadata_json
 						 FROM agent_workspace_claims
-						 WHERE table_id IN (?, ?)
+						 WHERE table_id = ?
 						   AND status IN ('claimed', 'updating')
 						   AND node_id IN (${placeholders})`,
 					)
-					.all(table.id, table.identifier, ...chunk);
+					.all(tableKey, ...chunk);
 				for (const row of rows) {
 					const nextPath = movedPathById.get(String(row.node_id));
 					if (nextPath === undefined || !row.metadata_json) continue;
@@ -2274,12 +2291,12 @@ export class PathIndexService {
 					>(
 						`SELECT table_id, node_id, agent_id, plan_id, value_json
 						 FROM agent_crdt_intents
-						 WHERE table_id IN (?, ?)
+						 WHERE table_id = ?
 						   AND deleted = 0
 						   AND phase IN ('planned', 'claimed', 'updating')
 						   AND node_id IN (${placeholders})`,
 					)
-					.all(table.id, table.identifier, ...chunk);
+					.all(tableKey, ...chunk);
 				for (const row of rows) {
 					const nextPath = movedPathById.get(String(row.node_id));
 					if (nextPath === undefined || !row.value_json) continue;
@@ -2308,6 +2325,7 @@ export class PathIndexService {
 	): void {
 		const nodeIds = [...new Set(rawNodeIds.filter(Boolean))];
 		if (nodeIds.length === 0) return;
+		const tableKey = this.tableKeys.resolve(table.id);
 		const nowIso = new Date().toISOString();
 		const reason = "Path overwritten by move";
 		const chunkSize = Math.max(1, getMaxBindParams(this.db) - 4);
@@ -2320,7 +2338,7 @@ export class PathIndexService {
 				const placeholders = pathValues.map(() => "?").join(", ");
 				const statement = this.db.query<
 					unknown,
-					[string, string, string, string, string, string, ...string[]]
+					[string, string, string, string, string, ...string[]]
 				>(
 					`UPDATE leases
 					 SET status = 'aborted',
@@ -2328,7 +2346,7 @@ export class PathIndexService {
 					     handoff_summary = ?,
 					     updated_at = ?,
 					     released_at = ?
-					 WHERE space IN (?, ?)
+					 WHERE space = ?
 					   AND kind = 'claim'
 					   AND status IN ('claimed', 'updating')
 					   AND path_json IN (${placeholders})`,
@@ -2338,8 +2356,7 @@ export class PathIndexService {
 					reason,
 					nowIso,
 					nowIso,
-					table.id,
-					table.identifier,
+					tableKey,
 					...pathValues,
 				);
 			}
@@ -2349,7 +2366,7 @@ export class PathIndexService {
 				const placeholders = chunk.map(() => "?").join(", ");
 				const statement = this.db.query<
 					unknown,
-					[string, string, string, string, string, string, ...string[]]
+					[string, string, string, string, string, ...string[]]
 				>(
 					`UPDATE agent_workspace_claims
 					 SET status = 'aborted',
@@ -2357,7 +2374,7 @@ export class PathIndexService {
 					     handoff_summary = ?,
 					     updated_at = ?,
 					     released_at = ?
-					 WHERE table_id IN (?, ?)
+					 WHERE table_id = ?
 					   AND status IN ('claimed', 'updating')
 					   AND node_id IN (${placeholders})`,
 				);
@@ -2366,8 +2383,7 @@ export class PathIndexService {
 					reason,
 					nowIso,
 					nowIso,
-					table.id,
-					table.identifier,
+					tableKey,
 					...chunk,
 				);
 			}
@@ -2379,19 +2395,19 @@ export class PathIndexService {
 				const placeholders = chunk.map(() => "?").join(", ");
 				const statement = this.db.query<
 					unknown,
-					[string, string, string, ...string[]]
+					[string, string, ...string[]]
 				>(
 					`UPDATE agent_crdt_intents
 					 SET deleted = 1,
 					     phase = 'aborted',
 					     expires_at = NULL,
 					     hlc_ts = ?
-					 WHERE table_id IN (?, ?)
+					 WHERE table_id = ?
 					   AND deleted = 0
 					   AND phase IN ('planned', 'claimed', 'updating')
 					   AND node_id IN (${placeholders})`,
 				);
-				statement.run(nowIso, table.id, table.identifier, ...chunk);
+				statement.run(nowIso, tableKey, ...chunk);
 			}
 		}
 
@@ -2403,14 +2419,14 @@ export class PathIndexService {
 				const placeholders = pathValues.map(() => "?").join(", ");
 				const statement = this.db.query<
 					unknown,
-					[string, string, ...string[]]
+					[string, ...string[]]
 				>(
 					`DELETE FROM leases
-					 WHERE space IN (?, ?)
+					 WHERE space = ?
 					   AND kind = 'lock'
 					   AND path_json IN (${placeholders})`,
 				);
-				statement.run(table.id, table.identifier, ...pathValues);
+				statement.run(tableKey, ...pathValues);
 			}
 		} else if (this.hasTable("node_locks")) {
 			for (let offset = 0; offset < nodeIds.length; offset += chunkSize) {
@@ -2418,13 +2434,13 @@ export class PathIndexService {
 				const placeholders = chunk.map(() => "?").join(", ");
 				const statement = this.db.query<
 					unknown,
-					[string, string, ...string[]]
+					[string, ...string[]]
 				>(
 					`DELETE FROM node_locks
-					 WHERE table_id IN (?, ?)
+					 WHERE table_id = ?
 					   AND node_id IN (${placeholders})`,
 				);
-				statement.run(table.id, table.identifier, ...chunk);
+				statement.run(tableKey, ...chunk);
 			}
 		}
 	}

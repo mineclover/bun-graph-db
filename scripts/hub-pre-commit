@@ -22,6 +22,26 @@ function nowMs() {
 		: Date.now();
 }
 
+function readLeaseTokensFromEnv() {
+	const tokens = [];
+	const seen = new Set();
+	const add = (value) => {
+		const trimmed = value.trim();
+		if (!trimmed || seen.has(trimmed)) return;
+		seen.add(trimmed);
+		tokens.push(trimmed);
+	};
+	const singular = process.env.AGENT_HUB_LEASE_TOKEN?.trim() ?? "";
+	if (singular) add(singular);
+	const plural = process.env.AGENT_HUB_LEASE_TOKENS?.trim() ?? "";
+	if (plural) {
+		for (const segment of plural.split(",")) {
+			add(segment);
+		}
+	}
+	return tokens;
+}
+
 function runGit(args, cwd) {
 	const result = spawnSync("git", args, {
 		cwd,
@@ -116,6 +136,11 @@ async function main() {
 		process.env.AGENT_HUB_NAME?.trim() ||
 		runGit(["config", "user.name"], cwd)?.trim() ||
 		"git-pre-commit";
+	const leaseTokens = readLeaseTokensFromEnv();
+	const leaseTokenHeaders =
+		leaseTokens.length > 0
+			? { "X-Lease-Token": leaseTokens.join(",") }
+			: {};
 	const stagedOutput = runGit(
 		[
 			"diff",
@@ -148,6 +173,7 @@ async function main() {
 					Accept: "application/json",
 					"Content-Type": "application/json",
 					...(token ? { Authorization: `Bearer ${token}` } : {}),
+					...leaseTokenHeaders,
 				},
 				body: JSON.stringify({ absPath, agentId, op }),
 				signal: AbortSignal.timeout(timeoutMs),

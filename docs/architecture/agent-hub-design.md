@@ -10,6 +10,7 @@ owner: "Bun Graph DB maintainers"
 
 > **상태: 구현됨 (M1~M5).** 각 단계의 구현 파일·검증 테스트·기준선은 [8. 단계별 구현 계획](#8-단계별-구현-계획)을, 현재 운영 절차는 [운영 및 관리 가이드](../guides/OPERATIONS_GUIDE.md)를, 성능 모니터링·QA 기능 리스트와 평가 기준은 [성능 모니터링 및 QA 전문 영역](../qa/README.md)을 따른다.
 > 이 문서는 구현을 맡는 사람·에이전트가 위에서부터 읽고 그대로 착수할 수 있도록 결정 → 구조 → 계약 → 단계 순서로 쓴다.
+> 기배포 M1~M5는 [점유 프로토콜 v1](./occupancy-protocol.md) 계약 위로 정렬되어 있다. 겹침 판정은 `src/application/occupancy/core/`의 `Scope` 코어(`normalizeScope`, `overlaps`, `overlappingFacets`, `covers`, `isPrefix`)를 쓰고, lease 저장은 통합 `leases` 테이블(WP3), 펜싱은 `claimId + epoch` 토큰(WP4), 신원은 `holderSubjectId`와 `agentId` 바인딩(WP5), 영속 이벤트와 `Last-Event-ID` 재개는 `WorkspaceEventBus`·`SqliteWorkspaceEventStore`(WP6), MCP `hub_*` 도구의 토큰·에포크 전달은 WP7을 따른다.
 
 ## 1. 목적과 범위
 
@@ -93,7 +94,7 @@ flowchart TB
 |---|---|---|
 | 미러 | 공간 루트를 스캔·감시해 경로 색인을 현재 트리와 맞춘다. `.gitignore`(1 MiB 이하 일반 파일만 적용하고, 1 MiB를 초과하거나 심볼릭 링크인 파일은 건너뛴다)와 공간 제외 목록을 따른다. 파일을 쓰지 않는다. | 내용 저장, 쓰기 주체 추정 |
 | 경로 색인 | 경로 ↔ 노드 id 변환, 조상·자손 조회, 경로 노드 생성·삭제·이동. | 점유 판정 |
-| 경로 점유 서비스 | 경로 범위 점유의 겹침 판정, 기존 claim/락 API로의 변환, 훅 판정(`check`). | 파일 쓰기 |
+| 경로 점유 서비스 | 경로 범위 점유의 겹침 판정(`occupancy/core` Scope 코어 위임), 기존 claim/락 API로의 변환, 훅 판정(`check`), 이동·덮어쓰기와 앵커 편집 검증. | 파일 쓰기 |
 | 게이트웨이 | 경로 중심 REST·MCP 계약, 인증(기존 `AccessControl`), SSE. | 비즈니스 규칙 |
 | 기존 점유 계층 | claim 수명주기, heartbeat, 인계, 버전 커밋, advisory/enforce, 이벤트 발행. | 경로 의미 |
 
@@ -138,11 +139,13 @@ DB 속성 식별자는 `snake_case`(`content_hash`, `last_writer`, `last_write_a
 
 새 저장소를 만들지 않고 기존 claim에 경로 범위를 싣는다.
 
-| claim 필드 | 경로 점유에서의 값 |
+| lease 필드 | 경로 점유에서의 값 |
 |---|---|
-| `tableId` | 공간 표 |
-| `nodeId` | 경로 노드 (없으면 `pending` 노드를 만든다) |
-| `properties` | 파일 단위면 `["*"]`, 앵커 단위면 앵커 이름 목록 |
+| `space` | 공간의 정본 표 키(숫자 표 id 문자열, `TableKeyResolver`로 정규화) |
+| `path_json` / `depth` / `facets_json` | 정규 `Scope`의 경로 세그먼트·`self`/`subtree`·패싯. `subtree`는 항상 `"*"` |
+| `lease_id` / `epoch` | 펜싱 토큰 `(claimId, epoch)`. `heartbeat`·`complete`·`abort`와 앵커 이름 이관은 같은 토큰을 유지 |
+| `holder_subject_id` / `holder_agent_id` | 인증 주체 id와 바인딩된 `agentId`. 같은 `agentId`라도 주체가 다르면 소유자가 아니다 |
+| `facets_json` | 파일은 `content`·`meta`·앵커 `md:<slug>`/`ts:<symbol>`·`"*"`, 디렉터리는 `children`·`meta`·`"*"` |
 | `metadata.scope` | `"node"` \| `"subtree"`. 디렉터리 기본 `subtree`, 파일은 항상 `node` |
 | `metadata.path` | 경로 문자열 (이벤트·보기에서 다시 조회하지 않도록) |
 | `metadata.anchorSnapshots` | 앵커 전용 claim의 앵커 이름 → 당시 `contentHash` 스냅숏 |
@@ -152,11 +155,19 @@ DB 속성 식별자는 `snake_case`(`content_hash`, `last_writer`, `last_write_a
 
 ### 6.1 겹침 판정
 
-두 점유 A, B는 같은 공간에서 아래 중 하나면 겹친다. 같은 주체의 점유끼리는 겹침으로 보지 않는다 (기존과 같음).
+겹침 판정은 `src/application/occupancy/core/Scope.ts`의 단일 술어에 위임한다. 어댑터는 공간 정본 키·경로 세그먼트·깊이·패싯을 `Scope`로 정규화하고 다음 규칙을 그대로 쓴다.
 
-1. 같은 경로이고 속성 집합이 겹친다 (`*`는 모든 속성과 겹친다).
-2. A가 `subtree`이고 B의 경로가 A 경로의 자손이다 (또는 그 반대).
+1. 같은 공간이고 같은 경로이며 패싯 집합이 겹친다 (`*`는 모든 패싯과 겹친다).
+2. 한쪽이 `subtree`이고 다른 쪽 경로가 그 경로의 세그먼트 접두사다 (`src`는 `src/a.ts`와 겹치지만 `src2`와 겹치지 않는다). 아직 없는 자손 경로도 포함한다.
 3. 행 락은 항상 `subtree` + `*`로 취급한다.
+4. 같은 주체(`subjectId` + `agentId`)의 점유끼리는 겹침으로 보지 않는다.
+
+- `subtree`에 명시적 패싯 목록을 보내면 `VALIDATION_ERROR`로 거부한다. 말단 자원(파일)의 `subtree`는 먼저 `self`로 좁힌 뒤 검증한다.
+- 커버리지는 겹침과 별도로 `covers(lease, target)`로 판정한다. `check`에 제시된 `leaseTokens`는 `requiredScopes`를 모두 덮어야 하며, 덮지 못하면 `decision: "deny"`, `reason: "LEASE_REQUIRED"`다.
+- 존재하지 않는 경로의 lease는 `pending` 노드로 저장하고 파일 시스템에 경로를 만들지 않는다. 부모의 `subtree` lease는 새로 생기는 자손을 덮는다.
+- 디렉터리 `children` lease는 직계 자식 이름 집합만 나타내며 자식 파일 내용 lease와 겹치지 않는다. 대상 자식 scope를 함께 선언해 판정한다.
+- 파일 이동 `from → to`의 쓰기 scope는 `from` `subtree` + 양쪽 부모 `children`이며, 대상이 이미 있거나 대상 경로에 `pending` lease가 있으면 대상 `subtree` `"*"`를 더한다. 덮어쓰기는 `allowOverwrite: true`를 명시하지 않으면 `OVERWRITE_NOT_ALLOWED`로 거부한다. 미러가 파일 시스템 변경을 관측해 반영하는 `PathIndexService.applyMirrorChanges`의 덮어쓰기 정리는 이 검증과 별개로 동작한다.
+- 앵커 lease는 앵커 이름과 구조가 그대로인 편집에만 쓴다. 제목·심볼 이름 변경이나 대규모 재작성 같은 구조 변경(`structural: true` 또는 `anchorEdit.structural: true`)은 문서 `content` 또는 `"*"` lease를 요구한다. 앵커 이름 변경은 사라진 앵커와 새 앵커의 비어 있지 않은 본문 해시가 유일하게 1:1 일치할 때만 패싯을 이관하고 lease의 `(claimId, epoch)` 토큰을 유지한다.
 
 쓰기 판정(`check`)은 대상 경로에 대해 **자기 자신 + 모든 조상의 `subtree` 점유 + (디렉터리 작업이면) 자손 점유**를 모아 위 규칙으로 본다. 조상 수는 경로 깊이로 제한되므로 비용은 깊이에 비례한다.
 
@@ -183,6 +194,8 @@ stateDiagram-v2
 ```
 
 - 겹치는 점유가 있으면 `claim`은 모드와 관계없이 거부된다(`409`). 권고/강제는 **점유 없이 쓰는 경우**에만 적용된다.
+- 제시된 lease 토큰은 모드와 관계없이 쓰기·수명주기 트랜잭션 안에서 다시 검증한다. 무효·만료·대체·소유 불일치 토큰은 `409 LEASE_TOKEN_INVALID`이며 `check`는 `decision: "deny"`와 `leaseTokenError`를 반환한다.
+- claim·plan은 인증 주체가 있으면 `holder_subject_id`를 저장한다. `heartbeat`·`complete`·`abort`는 `subjectId`, `leaseTokens`, `epoch`을 받아 같은 `(subjectId, agentId)`와 유효 토큰만 허용한다.
 - TTL 기본값: plan 15분, claim 10분, heartbeat 주기 권장 TTL/3. 세션이 끝나면 훅의 `SessionEnd`(또는 `Stop`)에서 그 에이전트의 점유를 모두 중단한다.
 - 허브 재시작 시 점유는 저장된 그대로 유지되고 만료 시각으로만 끝난다.
 
@@ -205,12 +218,12 @@ stateDiagram-v2
 | `POST /api/hub/spaces` | 공간 등록 | `{identifier, rootPath, mode?, ignoreGlobs?, requireLease?, autoWatch?}` | 공간 + 초기 스캔 작업 id |
 | `GET /api/hub/spaces` | 공간 목록 | | |
 | `GET /api/hub/tree?space=&path=&depth=` | 하위 트리 (보기·에이전트 공용) | | 노드 + 추가(additive) `occupancy` 롤업 |
-| `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?, properties?, anchors?, scope?}` | 계획 + 이미 겹치는 점유 목록 |
-| `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?, properties?, anchors?, anchorSnapshots?, anchorSnapshotsByPath?, planId?}` | 점유 목록 또는 `409` + 충돌 상대 |
-| `POST /api/hub/heartbeat` | 연장 | `{agentId, claimIds[]}` | |
-| `POST /api/hub/complete` | 완료 + 인계 | `{agentId, claimIds[], handoffSummary, changedPaths?}` | |
-| `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, space?, reason?}` | |
-| `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?, properties?, anchors?}` | `{decision: "allow"\|"warn"\|"deny", report, reason?}` |
+| `POST /api/hub/plan` | 계획 알림 | `{space, paths[], agentId, notice?, ttlMs?, properties?, anchors?, scope?, leaseTokens?, leaseToken?, epoch?}` | 계획 + 이미 겹치는 점유 목록 |
+| `POST /api/hub/claim` | 점유 | `{space, paths[], agentId, scope?, ttlMs?, notice?, properties?, anchors?, anchorSnapshots?, anchorSnapshotsByPath?, planId?, leaseTokens?, leaseToken?, epoch?}` | 점유 목록(각 claim에 `epoch`·`leaseToken`) 또는 `409` + 충돌 상대 |
+| `POST /api/hub/heartbeat` | 연장 | `{agentId, claimIds[], ttlMs?, leaseTokens?, leaseToken?, epoch?}` | 토큰 유지 |
+| `POST /api/hub/complete` | 완료 + 인계 | `{agentId, claimIds[], handoffSummary, changedPaths?, leaseTokens?, leaseToken?, epoch?}` | |
+| `POST /api/hub/abort` | 중단 | `{agentId, claimIds[] \| all: true, space?, reason?, leaseTokens?, leaseToken?, epoch?}` | |
+| `POST /api/hub/check` | 쓰기 전 판정 (훅용). 아무것도 저장하지 않는다 — 노드 기준 사전 점검인 `POST /api/concurrency/occupancy`의 경로판 | `{space?, absPath \| path, agentId, op: "write"\|"delete"\|"move", mode?, properties?, anchors?, scope?, fromPath?, fromAbsPath?, allowOverwrite?, structural?, anchorEdit?, leaseTokens?, leaseToken?, epoch?}` | `{decision: "allow"\|"warn"\|"deny", report, reason?}` |
 | `POST /api/hub/report-write` | 쓰기 후 보고 (훅용) | `{absPath \| path, agentId, contentHash?}` | 쓰기 이벤트 발행 |
 | `GET /api/hub/context?space=&path=` | 인계 문맥 | | 최근 인계·현재 점유 |
 | `GET /api/hub/events?space=` | SSE | | 지정 공간 표의 모든 공간 이벤트(`path`, `write`, `plan`, `claim`, `lock`, `change`, `untracked`, `resync`) |
@@ -222,10 +235,12 @@ stateDiagram-v2
 - `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`(REST·MCP 공통)는 미러의 `resolveValidatedTreePath`/`resolveSpaceForValidatedPath`로 공간 루트와 경로의 실재 경로·심볼릭 링크 포함 여부를 검증하고, 탈출·심볼릭 링크 루트는 `PATH_OUTSIDE_SPACE`로 거부한다. 루트 별칭 fallback에서도 공간 루트 아래 심볼릭 링크 성분을 대상 경로로 접지 않고 거부한다.
 - 허브 라우트와 MCP 경로 검증은 미러 포트를 필수로 요구한다. REST 처리기는 미러 없이 구성할 수 없고, MCP `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`·`hub_context`는 `McpHubServices.mirror`가 없으면 fail-closed로 `PATH_VALIDATION_UNAVAILABLE`을 반환한다.
 - `properties`·`anchors`를 생략하면 기본 `["*"]`로 간주하지만, 명시적으로 빈 배열(`[]`)을 보내거나 공백만 있는 항목을 포함하면 `400 VALIDATION_ERROR`로 거부한다.
+- 인증이 활성화되면 `agentId`는 인증 주체의 허용 목록·세션 네임스페이스에 바인딩된다. `X-Lease-Token` 헤더와 본문 `leaseTokens`는 합집합으로 검증하며, `check`는 표시된 토큰이 요청 scope를 모두 덮지 못하면 `reason: "LEASE_REQUIRED"`로 거부한다.
+- `op: "move"` 판정은 `fromPath`(또는 `fromAbsPath`)의 `subtree`와 양쪽 부모 `children`을 검사한다. 대상이 존재하거나 `pending` lease가 있으면 `allowOverwrite: true`가 필수이고 대상 `subtree`를 추가로 검사한다.
 
 ### 7.2 MCP 도구
 
-MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도구가 함께 등록되어 있다. 허브 도구 입력 스키마는 위 REST 요청과 같은 경로·점유 의미를 따르고, 쓰기 주체는 MCP 세션의 인증 주체 또는 `agentId` 인자다. `hub_plan`·`hub_check`는 `anchors`를, `hub_claim`은 `anchors`·`anchorSnapshots`·`anchorSnapshotsByPath`를 입력 스키마에 포함한다.
+MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도구가 함께 등록되어 있다. 허브 도구 입력 스키마는 위 REST 요청과 같은 경로·점유 의미를 따르고, 쓰기 주체는 MCP 세션의 인증 주체 또는 `agentId` 인자다. `hub_plan`·`hub_check`는 `anchors`를, `hub_claim`은 `anchors`·`anchorSnapshots`·`anchorSnapshotsByPath`를, 수명주기·판정 도구는 `leaseTokens`·`leaseToken`·`epoch`을 입력 스키마에 포함한다. 핸들러는 인증 주체 id(`subjectId`), 토큰, 에포크를 `PathOccupancyService`로 그대로 전달한다.
 
 경로를 검증하는 `hub_tree`·`hub_plan`·`hub_claim`·`hub_check`·`hub_context`는 `McpHubServices.mirror`가 없으면 `PATH_VALIDATION_UNAVAILABLE`로 실패한다. `properties`와 `anchors` 입력 스키마는 `minItems: 1`과 항목별 `minLength: 1`을 요구한다.
 
@@ -248,6 +263,7 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 | `SessionEnd` | — | 그 에이전트의 점유 전부 `abort` (`AGENT_HUB_SPACE`가 있으면 해당 공간만) |
 
 - 쓰기 주체 id는 훅 입력의 `session_id`를 쓰고, 표시 이름은 환경 변수(`AGENT_HUB_NAME`)로 덮어쓸 수 있게 한다.
+- `AGENT_HUB_SUBJECT`(또는 `AGENT_HUB_AGENT_PREFIX`)가 있으면 `agentId`를 `<subject>:<session>` 세션 스코프로 만든다. `AGENT_HUB_LEASE_TOKEN`과 쉼표 구분 `AGENT_HUB_LEASE_TOKENS`는 `X-Lease-Token` 헤더로 `check`·`report-write`에 전달한다.
 - 허브에 연결할 수 없거나 응답이 유효하지 않으면 기본은 **허용**하고 경고만 남긴다 (fail-open). `AGENT_HUB_FAIL_CLOSED=true` 환경 변수로 fail-closed를 켜면 `PreToolUse`가 `permissionDecision: "deny"`로 차단한다.
 - `PreToolUse`는 HTTP 200 응답 본문이 JSON 객체가 아니거나(배열·원시값·파싱 실패) 하면 `hookFailure.reason: "invalid_json"`으로, JSON 객체이지만 `decision`이 없거나 `"allow"` \| `"warn"` \| `"deny"`가 아니면 `"invalid_response"`로 보고한다.
 - `AGENT_HUB_FAIL_CLOSED`, `AGENT_HUB_INJECT_CONTEXT`, 선택적 `AGENT_HUB_SPACE`는 모두 환경 변수이며 `hub_spaces` 컬럼이 아니다.
@@ -255,11 +271,11 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 
 ### 7.4 Git 훅
 
-`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. `git diff --cached --name-status --diff-filter=ACMRDT --find-copies-harder -z`로 이름 변경(R)·복사(C)·타입 변경(T) 항목을 파싱해 이전 경로(삭제)는 `op: "delete"`, 나머지 대상 경로(복사(C)·타입 변경(T) 포함)는 `op: "write"`로 검사한다. `check`가 HTTP 400/401/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증 실패, 권한 거부 등)이나 `404` 가운데 코드가 `SPACE_NOT_FOUND`가 아닌 응답(`not_found` 표 범위 은닉 거부 등)으로 응답하면 `DENY` 메시지를 출력하고 종료 코드 1로 커밋을 막으며, 네트워크 오류·시간 초과·5xx·`404 SPACE_NOT_FOUND`·200 응답이 JSON 객체가 아니거나 배열이거나 `decision`이 `allow`/`warn`/`deny`가 아닌 경우는 경고 후 fail-open으로 통과시킨다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
+`pre-commit`에서 스테이징된 경로마다 `check`를 호출해, 남의 점유와 겹치는 변경이 있으면 목록을 보여 주고 강제 공간이면 커밋을 막는다. `git diff --cached --name-status --diff-filter=ACMRDT --find-copies-harder -z`로 이름 변경(R)·복사(C)·타입 변경(T) 항목을 파싱해 이전 경로(삭제)는 `op: "delete"`, 나머지 대상 경로(복사(C)·타입 변경(T) 포함)는 `op: "write"`로 검사한다. `AGENT_HUB_LEASE_TOKEN`·`AGENT_HUB_LEASE_TOKENS`가 설정되면 `X-Lease-Token` 헤더로 제시해 서버가 토큰 유효성과 경로 커버리지를 판정한다. `check`가 HTTP 400/401/403(`PATH_OUTSIDE_SPACE`, `VALIDATION_ERROR`, 인증 실패, 권한 거부 등)이나 `404` 가운데 코드가 `SPACE_NOT_FOUND`가 아닌 응답(`not_found` 표 범위 은닉 거부 등)으로 응답하면 `DENY` 메시지를 출력하고 종료 코드 1로 커밋을 막으며, 네트워크 오류·시간 초과·5xx·`404 SPACE_NOT_FOUND`·200 응답이 JSON 객체가 아니거나 배열이거나 `decision`이 `allow`/`warn`/`deny`가 아닌 경우는 경고 후 fail-open으로 통과시킨다. 셸 명령(`sed`, 생성 스크립트 등)으로 고친 파일은 `PreToolUse`에서 못 막으므로 이 단계가 마지막 방어선이다.
 
 ### 7.5 이벤트
 
-기존 `WorkspaceEvent`(plan, claim, lock, change, write, resync)에 아래를 더한다. 모든 경로 관련 이벤트에는 `path`를 싣는다.
+기존 `WorkspaceEvent`(plan, claim, lock, change, write, resync)에 아래를 더한다. 모든 경로 관련 이벤트에는 `path`를 싣는다. 이벤트는 `SqliteWorkspaceEventStore`의 영속 append-only 로그에 기록되고 SSE `Last-Event-ID` 재개와 보존 정리(WP6)를 따른다.
 
 | 이벤트 | 발생 | 주요 필드 |
 |---|---|---|
@@ -313,3 +329,17 @@ MCP에는 `workspace_*` 워크스페이스 도구와 아래 허브 `hub_*` 도�
 | 보드 스냅숏 | `src/application/services/WorkspaceBoard.ts` | 트리 스냅숏의 모양 참고, 커서 규약 재사용 |
 | 보기 페이지 | `src/presentation/ui/occupancy/` | 트리 보기의 그리드·상태·스트림 클라이언트 재사용 |
 | 시뮬레이터 | `scripts/occupancy-simulator.ts` | 경로 버전 시뮬레이터의 바탕 |
+
+## 12. 점유 프로토콜 v1 정렬
+
+기배포 M1~M5는 다음 프로토콜 v1 요소를 현재 구현으로 수용한다. 계약 원문과 오류 코드·결정 사항은 [점유 프로토콜 v1](./occupancy-protocol.md)을 따른다.
+
+| 요소 | 구현 |
+|---|---|
+| WP2 Scope 코어 | `src/application/occupancy/core/Scope.ts`의 `normalizeScope`·`overlaps`·`overlappingFacets`·`covers`·`isPrefix`가 유일한 겹침·커버 규칙이다. `PathOccupancyService`는 자체 겹침 함수를 두지 않고 `Scope`로 정규화해 위임한다. |
+| WP3 통합 lease 저장소 | 모든 경로 claim·행 락은 `leases` 테이블에 정규 `Scope`와 정본 공간 키(`table.id`)로 저장한다. `TableKeyResolver`가 표 식별자 별칭을 정본 키로 바꾸며, 경로 조회·이동·덮어쓰기 정리 SQL은 별칭 목록을 쓰지 않는다. |
+| WP4 펜싱 토큰 | claim 응답은 `epoch`와 `leaseToken`(`<claimId>:<epoch>`)을 싣는다. 쓰기·수명주기 트랜잭션은 제시된 토큰을 다시 검증하고, `check`는 경로 scope 커버리지까지 확인해 `LEASE_TOKEN_INVALID` 또는 `LEASE_REQUIRED`를 판정한다. |
+| WP5 신원 바인딩 | 허브 REST·MCP·훅은 인증 주체의 `agentId` 바인딩을 따르고, claim은 `holder_subject_id`를 저장한다. 다른 주체의 토큰은 `owner_mismatch`로 거부한다. |
+| WP6 영속 이벤트 | `WorkspaceEventBus`와 `SqliteWorkspaceEventStore`가 이벤트 시퀀스를 영속하고 SSE `Last-Event-ID` 재개와 보존 정리를 제공한다. |
+| WP7 MCP 확장 | `hub_*` 도구는 `subjectId`·`leaseTokens`·`leaseToken`·`epoch`을 `PathOccupancyService`로 전달한다. `hub_check`는 무효 토큰을 예외가 아니라 `decision: "deny"`로 반환한다. |
+| Q15·Q16 어댑터 규칙 | 이동·덮어쓰기 scope는 `src/application/hub/PathOccupancyService.ts`의 `buildMoveWriteScopes`가 계산하고, `allowOverwrite` 없는 덮어쓰기는 거부한다. 구조적 앵커 편집은 `content` 또는 `"*"` lease를 요구하며, 1:1 본문 해시 앵커 이관은 기존 `(claimId, epoch)` 토큰을 보존한다. |

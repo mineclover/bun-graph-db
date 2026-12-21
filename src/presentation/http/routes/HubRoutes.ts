@@ -42,6 +42,10 @@ import {
 	WorkspaceClaimNotOwnedError,
 } from "@/application/services/AgentWorkspaceCrdtService.js";
 import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+} from "@/application/services/OccupancyPolicy.js";
+import {
 	RowLockConflictError,
 	RowLockNotOwnedError,
 } from "@/application/services/RowConcurrencyService.js";
@@ -50,7 +54,10 @@ import {
 	streamWorkspaceEvents,
 	type WorkspaceEventStreamTelemetry,
 } from "@/presentation/http/routes/WorkspaceEventStream.js";
-import { resolveRouteAgentId } from "@/presentation/http/routes/OccupancyHttp.js";
+import {
+	readLeaseTokens,
+	resolveRouteAgentId,
+} from "@/presentation/http/routes/OccupancyHttp.js";
 
 export interface ResolvedHubSpacePath {
 	space: HubSpaceRecord;
@@ -215,6 +222,28 @@ function errorResponse(error: unknown): Response {
 			404,
 		);
 	}
+	if (error instanceof LeaseTokenInvalidError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: error.details,
+			},
+			409,
+		);
+	}
+	if (error instanceof LeaseRequiredError) {
+		return jsonResponse(
+			{
+				success: false,
+				error: error.message,
+				code: error.code,
+				details: error.details,
+			},
+			409,
+		);
+	}
 	if (error instanceof RowLockConflictError) {
 		return jsonResponse(
 			{
@@ -302,6 +331,14 @@ function readOptionalHandoffLimit(url: URL): number | undefined {
 
 function optionalNowIso(value: unknown): string | undefined {
 	return typeof value === "string" ? value : undefined;
+}
+
+function optionalEpoch(value: unknown): number | undefined {
+	if (value === undefined || value === null) return undefined;
+	if (typeof value !== "number" || !Number.isSafeInteger(value) || value <= 0) {
+		throw new HubValidationError("epoch must be a positive safe integer");
+	}
+	return value;
 }
 
 function parseHubHookLatency(value: unknown, field: string): number {
@@ -735,10 +772,17 @@ export async function handleHubRoute(
 				: {};
 			if (spaceKey.length > 0) {
 				const space = pathIndex.requireSpace(spaceKey);
+				const canonicalTableKey = pathIndex.resolveCanonicalTableKey(space);
+				const eventTableKeys = [
+					canonicalTableKey,
+					...(space.identifier !== canonicalTableKey
+						? [space.identifier]
+						: []),
+				];
 				return streamWorkspaceEvents(
 					request,
 					events,
-					[space.tableId, space.identifier],
+					eventTableKeys,
 					streamOptions,
 				);
 			}
@@ -988,6 +1032,10 @@ export async function handleHubRoute(
 				"write",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			if (
 				typeof body.space === "string" &&
 				body.space.trim().length > 0 &&
@@ -1009,6 +1057,11 @@ export async function handleHubRoute(
 				properties: body.properties as string[] | undefined,
 				anchors: body.anchors as string[] | undefined,
 				scope: body.scope as Parameters<PathOccupancyService["plan"]>[0]["scope"],
+				subjectId: agentIdBinding.subjectId,
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				nowIso: optionalNowIso(body.nowIso),
 			});
 			return jsonResponse({ success: true, data });
@@ -1027,6 +1080,10 @@ export async function handleHubRoute(
 				"write",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			if (
 				typeof body.space === "string" &&
 				body.space.trim().length > 0 &&
@@ -1109,6 +1166,11 @@ export async function handleHubRoute(
 				ttlMs: body.ttlMs as number | undefined,
 				notice: body.notice as string | undefined,
 				planId: body.planId as string | undefined,
+				subjectId: agentIdBinding.subjectId,
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				nowIso: optionalNowIso(body.nowIso),
 			});
 			return jsonResponse({ success: true, data });
@@ -1127,10 +1189,19 @@ export async function handleHubRoute(
 				"write",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			const data = occupancy.heartbeat({
 				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[],
 				ttlMs: body.ttlMs as number | undefined,
+				subjectId: agentIdBinding.subjectId,
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				nowIso: optionalNowIso(body.nowIso),
 			});
 			return jsonResponse({ success: true, data });
@@ -1149,11 +1220,20 @@ export async function handleHubRoute(
 				"write",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			const data = occupancy.complete({
 				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[],
 				handoffSummary: body.handoffSummary as string,
 				changedPaths: body.changedPaths as string[] | undefined,
+				subjectId: agentIdBinding.subjectId,
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				nowIso: optionalNowIso(body.nowIso),
 			});
 			return jsonResponse({ success: true, data });
@@ -1172,12 +1252,21 @@ export async function handleHubRoute(
 				"write",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			const data = occupancy.abort({
 				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[] | undefined,
 				all: body.all as boolean | undefined,
 				space: body.space as string | undefined,
 				reason: body.reason as string | undefined,
+				subjectId: agentIdBinding.subjectId,
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				nowIso: optionalNowIso(body.nowIso),
 			});
 			return jsonResponse({ success: true, data });
@@ -1196,6 +1285,10 @@ export async function handleHubRoute(
 				"read",
 			);
 			if (!agentIdBinding.ok) return agentIdBinding.response;
+			const leaseTokenResult = readLeaseTokens(request, body);
+			if (!leaseTokenResult.ok) {
+				return validationError(leaseTokenResult.error);
+			}
 			const rawSpace = body.space;
 			if (rawSpace !== undefined && typeof rawSpace !== "string") {
 				throw new HubValidationError("space must be a string");
@@ -1204,7 +1297,7 @@ export async function handleHubRoute(
 			if (rawAbsPath !== undefined && typeof rawAbsPath !== "string") {
 				throw new HubValidationError("absPath must be a string");
 			}
-			const rawPath = body.path;
+			const rawPath = body.path ?? body.toPath;
 			if (rawPath !== undefined && typeof rawPath !== "string") {
 				throw new HubValidationError("path must be a string");
 			}
@@ -1267,6 +1360,13 @@ export async function handleHubRoute(
 				op: body.op as HubCheckInput["op"],
 				nowIso: optionalNowIso(body.nowIso),
 				telemetrySurface: "rest",
+				...(agentIdBinding.subjectId !== undefined
+					? { subjectId: agentIdBinding.subjectId }
+					: {}),
+				...(leaseTokenResult.value.length > 0
+					? { leaseTokens: leaseTokenResult.value }
+					: {}),
+				epoch: optionalEpoch(body.epoch),
 				...(body.mode !== undefined
 					? { mode: body.mode as HubCheckInput["mode"] }
 					: {}),
@@ -1275,6 +1375,34 @@ export async function handleHubRoute(
 					: {}),
 				...(body.anchors !== undefined
 					? { anchors: body.anchors as string[] }
+					: {}),
+				...(body.scope !== undefined
+					? {
+							scope: body.scope as NonNullable<
+								HubCheckInput["scope"]
+							>,
+						}
+					: {}),
+				...(body.fromPath !== undefined
+					? { fromPath: body.fromPath as string }
+					: {}),
+				...(body.from !== undefined
+					? { from: body.from as string }
+					: {}),
+				...(body.fromAbsPath !== undefined
+					? { fromAbsPath: body.fromAbsPath as string }
+					: {}),
+				...(body.toPath !== undefined
+					? { toPath: body.toPath as string }
+					: {}),
+				...(body.allowOverwrite !== undefined
+					? { allowOverwrite: body.allowOverwrite as boolean }
+					: {}),
+				...(body.structural !== undefined
+					? { structural: body.structural as boolean }
+					: {}),
+				...(body.anchorEdit !== undefined
+					? { anchorEdit: body.anchorEdit as HubCheckInput["anchorEdit"] }
 					: {}),
 				...(resolvedSpace ? { space: resolvedSpace } : {}),
 				...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
