@@ -14,6 +14,7 @@ import {
 } from '@/application/services/NodeWriteOccupancyGuard.js'
 import { parseOccupancyMode } from '@/application/services/OccupancyPolicy.js'
 import { RowConcurrencyService } from '@/application/services/RowConcurrencyService.js'
+import { SqliteWorkspaceEventStore } from '@/application/services/SqliteWorkspaceEventStore.js'
 import { WorkspaceEventBus } from '@/application/services/WorkspaceEvents.js'
 import {
   guardNodeAttributeRepository,
@@ -202,7 +203,15 @@ export function registerRepositoryModule(container: DIContainer): void {
  */
 function registerOccupancyServices(container: DIContainer): void {
   container.registerSingleton<NodeWriteContextSource>(CommonTokens.NODE_WRITE_CONTEXT, async () => UNSCOPED_NODE_WRITES)
-  container.registerSingleton(CommonTokens.WORKSPACE_EVENT_BUS, async () => new WorkspaceEventBus())
+  container.registerSingleton(
+    CommonTokens.WORKSPACE_EVENT_BUS,
+    async (c) => {
+      const connection = (await c.resolve(DatabaseTokens.DATABASE_CONNECTION)) as ISqliteDatabase
+      const store = new SqliteWorkspaceEventStore(connection)
+      return new WorkspaceEventBus(undefined, store)
+    },
+    [DatabaseTokens.DATABASE_CONNECTION],
+  )
   container.registerSingleton(
     CommonTokens.LEASE_STORE,
     async (c) => {

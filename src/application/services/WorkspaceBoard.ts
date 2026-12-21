@@ -96,12 +96,17 @@ interface ValueRow {
 }
 
 export class WorkspaceBoardService {
+	private readonly resolveEventCursor: () => number;
+
 	constructor(
 		private readonly db: ISqliteDatabase,
 		private readonly workspace: AgentWorkspaceCrdtService,
 		private readonly concurrency: RowConcurrencyService,
-		private readonly eventCursor: () => number = () => 0,
-	) {}
+		eventCursor: WorkspaceBoardEventCursor = () => 0,
+		eventBus?: WorkspaceBoardEventCursor,
+	) {
+		this.resolveEventCursor = resolveEventCursorSource(eventBus ?? eventCursor);
+	}
 
 	snapshot(input: {
 		tableKey: string;
@@ -120,7 +125,7 @@ export class WorkspaceBoardService {
 		const nowIso = input.nowIso ?? new Date().toISOString();
 		const nowMs = Date.parse(nowIso);
 		// Read before the queries; they run synchronously, so no event slips between.
-		const eventCursor = this.eventCursor();
+		const eventCursor = this.resolveEventCursor();
 		const total = this.db
 			.query<{ total: number }, [string]>(
 				`SELECT COUNT(*) AS total FROM nodes WHERE table_id = ?`,
@@ -239,4 +244,34 @@ function clampInteger(
 ): number {
 	if (value === undefined || !Number.isFinite(value)) return fallback;
 	return Math.min(max, Math.max(min, Math.trunc(value)));
+}
+
+export interface WorkspaceBoardEventCursorSource {
+	getHeadId?: () => number;
+	lastEventId?: () => number;
+}
+
+export type WorkspaceBoardEventCursor =
+	| (() => number)
+	| WorkspaceBoardEventCursorSource;
+
+function resolveEventCursorSource(
+	source: WorkspaceBoardEventCursor,
+): () => number {
+	if (typeof source === "function") {
+		return () => normalizeCursorValue(source());
+	}
+	const getHeadId = source.getHeadId;
+	if (typeof getHeadId === "function") {
+		return () => normalizeCursorValue(getHeadId.call(source));
+	}
+	const lastEventId = source.lastEventId;
+	if (typeof lastEventId === "function") {
+		return () => normalizeCursorValue(lastEventId.call(source));
+	}
+	return () => 0;
+}
+
+function normalizeCursorValue(value: number): number {
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }

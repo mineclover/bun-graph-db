@@ -4,14 +4,20 @@
  * sent; events that belong to no table (`resync`) always are.
  *
  * The stream starts with a `ready` event naming the canonical table key it
- * filters on. Clients load a snapshot (claims, locks, rows) after `ready`, so
- * nothing published between the snapshot and the subscription is lost.
+ * filters on, the current persistent `headId`, and the event `schemaVersion`.
+ * Clients may resume with `Last-Event-ID` (priority) or `?lastEventId=`; the
+ * route replays retained events after the cursor, or emits a synthetic
+ * `resync` when the cursor is expired, in the future, or malformed.
  */
 
 import { resolveTableKey } from "@/application/services/TableKeyResolver.js";
 import {
+	parseWorkspaceEventCursor,
+	WORKSPACE_EVENT_SCHEMA_VERSION,
 	type WorkspaceEvent,
 	type WorkspaceEventBus,
+	type WorkspaceEventReadResult,
+	type WorkspaceResyncEvent,
 	workspaceEventMatchesTable,
 } from "@/application/services/WorkspaceEvents.js";
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
@@ -40,6 +46,9 @@ const DEFAULT_KEEP_ALIVE_MS = 15_000;
  */
 const DEFAULT_MAX_QUEUED_CHUNKS = 2_000;
 
+/** Events read per replay query; the stream pages until the head is reached. */
+const REPLAY_BATCH_SIZE = 500;
+
 export interface WorkspaceEventStreamOptions {
 	keepAliveMs?: number;
 	maxQueuedChunks?: number;
@@ -60,6 +69,41 @@ export function resolveTableKeys(
 function sseFrame(event: string, data: unknown, id?: number): string {
 	const idLine = id === undefined ? "" : `id: ${id}\n`;
 	return `${idLine}event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/**
+ * Resume cursor lookup from SSE `Last-Event-ID` (header has priority) or the
+ * `?lastEventId=` query parameter. Returns `null` when no cursor was supplied.
+ */
+export function readWorkspaceEventStreamCursor(request: Request): string | null {
+	const header = request.headers.get("Last-Event-ID")?.trim() ?? "";
+	if (header.length > 0) return header;
+	try {
+		const url = new URL(request.url, "http://localhost");
+		const query = url.searchParams.get("lastEventId")?.trim() ?? "";
+		return query.length > 0 ? query : null;
+	} catch {
+		return null;
+	}
+}
+
+function syntheticResyncEvent(
+	reason: "cursor_expired" | "invalid_cursor",
+	headId: number,
+	tableKeys: readonly string[] | null,
+): WorkspaceResyncEvent & {
+	id: number;
+	at: string;
+	eventSchemaVersion: 1;
+} {
+	return {
+		id: headId,
+		at: new Date().toISOString(),
+		type: "resync",
+		reason,
+		eventSchemaVersion: WORKSPACE_EVENT_SCHEMA_VERSION,
+		...(tableKeys !== null ? { tableIds: [...tableKeys] } : {}),
+	};
 }
 
 export function handleWorkspaceEventStream(
@@ -88,7 +132,7 @@ export function handleWorkspaceEventStream(
 /**
  * Streams workspace events as SSE. `tableKeys` limits events to those table
  * keys (null streams every event); the `ready` frame reports the normalized
- * canonical keys to the client.
+ * canonical keys, the persistent `headId`, and `schemaVersion`.
  */
 export function streamWorkspaceEvents(
 	request: Request,
@@ -159,15 +203,106 @@ export function streamWorkspaceEvents(
 			telemetry?.recordSseClientConnected?.();
 			telemetry?.onClientConnected?.();
 			send("retry: 3000\n\n");
+
+			// Subscribe buffering before reading the head so events committed
+			// between registration and the snapshot are neither lost nor sent twice.
+			let buffering = true;
+			const buffered: WorkspaceEvent[] = [];
+			let headId = 0;
+			let lastSentId = 0;
+			const sendLiveEvent = (event: WorkspaceEvent) => {
+				if (event.id <= lastSentId) return;
+				lastSentId = event.id;
+				if (filterKeys && !workspaceEventMatchesTable(event, filterKeys)) return;
+				send(sseFrame(event.type, event, event.id), event.type);
+			};
+			const flushBuffered = () => {
+				const ready = buffered.splice(0, buffered.length);
+				for (const event of ready) sendLiveEvent(event);
+			};
+			unsubscribe = bus.subscribe((event: WorkspaceEvent) => {
+				if (buffering) {
+					buffered.push(event);
+					return;
+				}
+				sendLiveEvent(event);
+			});
+			headId = bus.getHeadId();
+			lastSentId = headId;
+
+			const rawCursor = readWorkspaceEventStreamCursor(request);
+			let parsedCursor: number | null = null;
+			let replayReason: "cursor_expired" | "invalid_cursor" | null = null;
+			let initialBatch: WorkspaceEventReadResult | null = null;
+			if (rawCursor !== null) {
+				const parsed = parseWorkspaceEventCursor(rawCursor);
+				if (!parsed.valid) {
+					replayReason = "invalid_cursor";
+				} else if (parsed.cursor > headId) {
+					replayReason = "invalid_cursor";
+				} else {
+					parsedCursor = parsed.cursor;
+					const probe = bus.readSince(parsed.cursor, REPLAY_BATCH_SIZE);
+					if (probe.invalidCursor) {
+						replayReason = "invalid_cursor";
+					} else if (probe.cursorExpired) {
+						replayReason = "cursor_expired";
+					} else {
+						initialBatch = probe;
+					}
+				}
+			}
+
 			send(
 				sseFrame("ready", {
 					tableKeys: normalizedKeys,
+					headId,
+					schemaVersion: WORKSPACE_EVENT_SCHEMA_VERSION,
 				}),
 			);
-			unsubscribe = bus.subscribe((event: WorkspaceEvent) => {
-				if (filterKeys && !workspaceEventMatchesTable(event, filterKeys)) return;
-				send(sseFrame(event.type, event, event.id), event.type);
-			});
+
+			let replayedThrough = parsedCursor ?? headId;
+			if (
+				replayReason === null &&
+				parsedCursor !== null &&
+				initialBatch !== null
+			) {
+				let current = initialBatch;
+				for (;;) {
+					for (const event of current.events) {
+						if (event.id > headId) continue;
+						if (event.id > replayedThrough) replayedThrough = event.id;
+						if (filterKeys && !workspaceEventMatchesTable(event, filterKeys)) {
+							continue;
+						}
+						send(sseFrame(event.type, event, event.id), event.type);
+						if (closed) break;
+					}
+					if (closed) break;
+					const lastRow = current.events[current.events.length - 1];
+					if (
+						current.events.length < REPLAY_BATCH_SIZE ||
+						lastRow === undefined ||
+						lastRow.id >= headId
+					) {
+						break;
+					}
+					current = bus.readSince(lastRow.id, REPLAY_BATCH_SIZE);
+					if (current.invalidCursor || current.cursorExpired) break;
+				}
+			} else if (replayReason !== null) {
+				const synthetic = syntheticResyncEvent(
+					replayReason,
+					headId,
+					normalizedKeys,
+				);
+				send(sseFrame("resync", synthetic, headId), "resync");
+			}
+
+			lastSentId = Math.max(headId, replayedThrough);
+			buffering = false;
+			flushBuffered();
+
 			if (keepAliveMs > 0) {
 				keepAlive = setInterval(() => send(": keep-alive\n\n"), keepAliveMs);
 			}

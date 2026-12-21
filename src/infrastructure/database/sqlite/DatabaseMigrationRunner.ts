@@ -1,4 +1,5 @@
 import { LeaseStore } from "@/application/occupancy/store/LeaseStore.js";
+import { ensureWorkspaceEventsSchema } from "@/application/services/SqliteWorkspaceEventStore.js";
 import type { ISqliteDatabase } from "./SqlitePort.js";
 
 export interface DatabaseMigration {
@@ -325,6 +326,13 @@ export function createDatabaseMigrations(
 			name: "unified-lease-store",
 			up: (database) => {
 				new LeaseStore(database).ensureSchema();
+			},
+		},
+		{
+			version: 16,
+			name: "durable-workspace-events",
+			up: (database) => {
+				ensureWorkspaceEventsSchema(database);
 			},
 		},
 	];
