@@ -2,6 +2,9 @@
 
 bun-graph-db 프로젝트의 체계적이고 효율적인 기능 구현을 위한 작업 명령서입니다.
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경의 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 ## 🎯 작업 플로우 개요
 
 ### 핵심 원칙
@@ -15,13 +18,13 @@ bun-graph-db 프로젝트의 체계적이고 효율적인 기능 구현을 위�
 ### 1. 작업 시작 전 현황 파악
 ```bash
 # 1단계: API 구현 상태 확인
-bun run scripts/validate-graphql-api-status.ts
+# (제거된 레거시 명령; 현재는 pnpm run check:static 사용) scripts/validate-graphql-api-status.ts
 
 # 2단계: 쿼리 관리 현황 확인  
-bun run query:report
+# (제거된 레거시 명령; 현재는 pnpm run check:codegen 사용) query:report
 
 # 3단계: 테스트 환경 상태 확인
-bun run test:list
+# (제거된 레거시 명령; 현재는 pnpm run test:lanes:audit 사용) test:list
 ```
 
 **판단 기준**:
@@ -56,26 +59,26 @@ Phase 2B (계획): 속성 스키마
 # 4. 검증
 
 # 실시간 개발 서버 실행
-bun run dev
+pnpm run dev
 
 # 타입 체크 (병렬 실행)
-bun run typecheck
+pnpm run typecheck
 ```
 
 ### 4. 작업 완료 후 검증
 ```bash
 # 1단계: 자동 검증 실행
-bun run scripts/validate-graphql-api-status.ts
+# (제거된 레거시 명령; 현재는 pnpm run check:static 사용) scripts/validate-graphql-api-status.ts
 
 # 2단계: 기능 테스트 
-bun run scripts/test-queries.ts minimal
-bun run scripts/test-templates.ts
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) scripts/test-queries.ts minimal
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) scripts/test-templates.ts
 
 # 3단계: 통합 테스트
-bun run test:integration
+pnpm run test:integration
 
 # 4단계: 코드 품질 검사
-bun run check  # format + lint + fix
+pnpm run check  # format + lint + fix
 ```
 
 **통과 기준**:
@@ -138,8 +141,8 @@ src/presentation/graphql/
 #### 2. 검증 절차
 ```bash
 # 템플릿 생성 후
-bun run scripts/test-templates.ts [template-id]
-bun run scripts/setup-test-environment.ts  # 통합 테스트
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) scripts/test-templates.ts [template-id]
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) scripts/setup-test-environment.ts  # 통합 테스트
 ```
 
 ### C. 관계 시스템 구현 (Phase 2A)
@@ -173,7 +176,7 @@ bun run scripts/setup-test-environment.ts  # 통합 테스트
 ### 자동화된 메트릭
 ```bash
 # 실시간 진행 상황 확인
-bun run scripts/validate-graphql-api-status.ts
+# (제거된 레거시 명령; 현재는 pnpm run check:static 사용) scripts/validate-graphql-api-status.ts
 
 # 출력 예시:
 # 📈 전체 진행 상황 요약
@@ -214,13 +217,13 @@ bun run scripts/validate-graphql-api-status.ts
 ### 핵심 도구
 ```bash
 # 상태 확인
-validate-graphql-api-status.ts  # API 구현 상태
-query-manager.ts                # 쿼리 관리 현황
+# (제거된 레거시 명령; 현재는 pnpm run check:static 사용) validate-graphql-api-status.ts  # API 구현 상태
+# (제거된 레거시 명령; 현재는 pnpm run check:codegen 사용) query-manager.ts                # 쿼리 관리 현황
 
 # 테스트 실행  
-test-queries.ts                 # GraphQL 쿼리 테스트
-test-templates.ts               # 템플릿 시스템 테스트
-setup-test-environment.ts       # 종합 환경 구축
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) test-queries.ts                 # GraphQL 쿼리 테스트
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) test-templates.ts               # 템플릿 시스템 테스트
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) setup-test-environment.ts       # 종합 환경 구축
 ```
 
 ## 📞 문제 해결
@@ -228,17 +231,17 @@ setup-test-environment.ts       # 종합 환경 구축
 ### 일반적인 이슈
 1. **API 검증 실패** → 파일 경로 및 메서드 명 확인
 2. **테스트 실패** → 테스트 서버 실행 상태 확인
-3. **타입 에러** → `bun run typecheck` 실행 후 수정
+3. **타입 에러** → `pnpm run typecheck` 실행 후 수정
 4. **보안 경고** → SQL 쿼리 패턴 제거 및 안전한 대안 구현
 
 ### 긴급 상황 대응
 ```bash
 # 전체 환경 리셋
-bun run scripts/setup-test-environment.ts --cleanup
-bun run scripts/setup-test-environment.ts
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) scripts/setup-test-environment.ts --cleanup
+# (제거된 레거시 명령; 현재는 pnpm run test:integration 사용) scripts/setup-test-environment.ts
 
 # 테스트 데이터 재생성
-bun run scripts/setup-test-dataset.ts
+# (제거된 레거시 명령; 현재는 pnpm run test:golden 사용) scripts/setup-test-dataset.ts
 ```
 
 ---

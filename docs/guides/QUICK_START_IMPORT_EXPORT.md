@@ -1,24 +1,27 @@
 # 템플릿 Import/Export 빠른 시작 가이드
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경에서는 `pnpm run dev`(기본 포트 4141)를 사용하며, 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](./OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 ## 🚀 5분 만에 시작하기
 
 ### 1. 서버 실행
 ```bash
-bun run dev
-# 서버가 http://localhost:4000/graphql에서 실행됩니다
+pnpm run dev
+# 서버가 http://localhost:4141/graphql에서 실행됩니다
 ```
 
 ### 2. Demo 실행
 ```bash
 # 완전한 Import/Export 데모 실행
-bun run demo:import-export
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:import-export
 
 # 또는 직접 실행
-bun run demo/run-import-export-demo.ts
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo/run-import-export-demo.ts
 ```
 
 ### 3. GraphQL Playground 사용
-브라우저에서 http://localhost:4000/graphql을 열고 다음 예시를 실행해보세요:
+브라우저에서 http://localhost:4141/graphql을 열고 다음 예시를 실행해보세요:
 
 #### 템플릿 Export
 ```graphql

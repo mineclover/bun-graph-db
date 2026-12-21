@@ -1,5 +1,8 @@
 # Demo Code
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. `demo/` 디렉터리와 `demo:*` 스크립트는 현재 저장소에 존재하지 않습니다. 현재 Node 26 LTS / `pnpm` 환경의 최신 예제·운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI 및 [examples/README.md](../../examples/README.md)를 기준으로 확인하세요.
+
 ## Overview
 
 **실제 서버를 대상으로 하는 데모 코드 디렉토리**
@@ -32,19 +35,19 @@ demo/
 ### 기본 실행
 ```bash
 # 기본 서버 주소 (http://localhost:4000)
-bun run demo
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo
 
 # 사용자 지정 서버 주소
-bun run demo --server http://localhost:3000
-bun run demo --server https://api.example.com/graphql
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo --server http://localhost:3000
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo --server https://api.example.com/graphql
 
 # 특정 데모 실행
-bun run demo:basic
-bun run demo:import-export
-bun run demo:file-import-export
-bun run demo:cleanup-files
-bun run demo:advanced  
-bun run demo:performance
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:basic
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:import-export
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:file-import-export
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:cleanup-files
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:advanced
+# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:performance
 ```
 
 ### 서버 주소 설정
@@ -64,7 +67,7 @@ bun run demo:performance
 - ID 및 식별자 기반 내보내기
 - 중복 처리 옵션 (덮어쓰기/새 식별자)
 - 통계 정보 포함/제외 옵션
-- **실행**: `bun run demo:import-export`
+- **실행**: `# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:import-export`
 - **문서**: [완전한 사용 가이드](../templates/template-system-guide.md)
 
 ### 3. File Import/Export Demo (`file-import-export-demo.ts`) ⭐ **NEW**
@@ -73,8 +76,8 @@ bun run demo:performance
 - 배치 Export/Import 기능
 - 백업 및 복원 시나리오 시뮬레이션
 - 파일 유효성 검사 및 메타데이터 관리
-- **실행**: `bun run demo:file-import-export`
-- **정리**: `bun run demo:cleanup-files`
+- **실행**: `# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:file-import-export`
+- **정리**: `# (제거된 레거시 명령; 현재는 examples/README.md 참고) demo:cleanup-files`
 - **저장 위치**: `demo/exported-templates/`
 
 ### 4. Advanced Demo (`advanced-demo.ts`) 

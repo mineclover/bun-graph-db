@@ -1,5 +1,8 @@
 # Template Validation and Synchronization Process Documentation
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경의 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 ## 🔄 Overview
 
 본 문서는 bun-graph-db 프로젝트의 템플릿 검증 및 동기화 시스템에 대한 완전한 분석과 프로세스 가이드입니다.
@@ -10,7 +13,7 @@
 
 #### 핵심 스크립트: `scripts/simple-validator.ts`
 - **통합 검증 도구**: 검증 + Export 기능 통합
-- **실행 경로**: `bun run template:validate-single <template-identifier>`
+- **실행 경로**: `# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single <template-identifier>`
 
 **검증 프로세스**:
 1. **템플릿 조회**: GraphQL을 통해 서버에서 템플릿 정보 조회
@@ -40,25 +43,25 @@
 ### Package.json 스크립트
 ```bash
 # 단일 템플릿 검증 및 Export
-bun run template:validate-single <template-identifier>
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single <template-identifier>
 
 # 서버 상태 확인
-bun run template:check-server
+pnpm run template:check-server
 
 # 백업 생성
-bun run template:backup
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) template:backup
 
 # 복원 가이드
-bun run template:restore
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) template:restore
 ```
 
 ### 동기화 스크립트 (직접 실행)
 ```bash
 # 전체 템플릿 동기화
-bun scripts/template-sync.ts
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) scripts/template-sync.ts
 
 # 특정 템플릿 동기화
-bun scripts/template-sync.ts <template-identifier>
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) scripts/template-sync.ts <template-identifier>
 ```
 
 ## 📊 데이터 흐름
@@ -143,10 +146,10 @@ curl -X POST http://localhost:4000/graphql \
 #### 4. 검증 및 Export
 ```bash
 # 각 영향받는 템플릿 개별 검증
-bun run template:validate-single list-all-attribute-types
-bun run template:validate-single get-table-attribute-types
-bun run template:validate-single create-attribute-type
-bun run template:validate-single create-attribute-with-type
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single list-all-attribute-types
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single get-table-attribute-types
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single create-attribute-type
+# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single create-attribute-with-type
 ```
 
 #### 5. 변경사항 커밋
@@ -174,9 +177,9 @@ git commit -m "feat: Update GraphQL schema specification - nodes to semantic fie
 4. **에러 복구**: 실패 시 이전 상태로 복원 가능
 
 ### Best Practices
-1. **변경 전 백업**: `bun run template:backup`
+1. **변경 전 백업**: `# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) template:backup`
 2. **단일 템플릿 테스트**: 전체 동기화 전 개별 검증
-3. **서버 상태 확인**: `bun run template:check-server`로 사전 확인
+3. **서버 상태 확인**: `pnpm run template:check-server`로 사전 확인
 4. **점진적 적용**: 한 번에 하나씩 변경
 
 ## 📋 체크리스트
@@ -208,12 +211,12 @@ git commit -m "feat: Update GraphQL schema specification - nodes to semantic fie
 
 2. **백업 생성**
    ```bash
-   bun run template:backup
+   # (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) template:backup
    ```
 
 3. **서버 상태 확인**
    ```bash
-   bun run template:check-server
+   pnpm run template:check-server
    ```
 
 #### Phase 2: 스키마 변경 실행
@@ -251,7 +254,7 @@ git commit -m "feat: Update GraphQL schema specification - nodes to semantic fie
 
 3. **템플릿 검증 실행**
    ```bash
-   bun run template:validate-single <template-identifier>
+   # (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single <template-identifier>
    ```
 
 #### Phase 4: 검증 및 테스트
@@ -294,7 +297,7 @@ git commit -m "feat: Update GraphQL schema specification - nodes to semantic fie
 - **하위 호환성**: 가능한 경우 deprecation 경고와 함께 점진적 마이그레이션
 
 #### 🔍 검증 전략
-- **자동화된 검증**: `template:validate-single` 명령 활용
+- **자동화된 검증**: `# (제거된 레거시 명령; 현재는 pnpm run test:templates 사용) template:validate-single` 명령 활용
 - **실행 테스트**: 모든 영향받는 템플릿의 실제 실행 테스트
 - **통계 추적**: usageCount 변화를 통한 성공/실패 모니터링
 

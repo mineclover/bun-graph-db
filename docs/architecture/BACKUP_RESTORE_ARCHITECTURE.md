@@ -2,6 +2,9 @@
 
 **개발자를 위한 기술 설계 문서** - 백업 시스템의 아키텍처, API, 구현 세부사항
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경에서는 `pnpm run cli -- backup` 및 `pnpm run cli -- restore`(빌드 후 `node dist/cli/index.js backup|restore`)를 사용합니다. 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](../mcp/README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 > 💡 **이 문서는 누가 읽어야 하나요?**
 > - ✅ 백업 시스템을 개발/수정해야 하는 개발자
 > - ✅ GraphQL/MCP API를 통해 백업 기능을 통합하려는 개발자
@@ -52,7 +55,7 @@ interface SQLiteBackupResult {
 **Implementation Strategy**:
 - Use SQLite `.backup` command for online backup
 - Support incremental backups via WAL mode
-- Compression using Bun's native compression APIs
+- Compression using Node.js built-in `node:zlib` compression APIs
 
 ### Layer 2: Table-Level Backup (JSON Package)
 
@@ -298,26 +301,28 @@ enum ConflictResolution {
 > **이유**: CLI 명령어가 더 직관적이고 사용하기 쉬우며, 대부분의 백업/복원 시나리오에 충분합니다.
 >
 > **대신 사용하세요**:
-> - CLI 명령어: `bun run db:backup`, `bun run db:restore`
+> - CLI 명령어: `pnpm run cli -- backup`, `pnpm run cli -- restore`
 > - GraphQL API: `backupDatabase`, `restoreDatabase` mutations
 
 ### CLI 명령어 (권장)
 
 ```bash
-# 백업 생성
-bun run db:backup --compress --validate
+# 백업 생성 (JSONL 백업 디렉터리)
+pnpm run cli -- backup --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
 
 # 백업 복원
-bun run db:restore ./backups/database/db_2025-01-19.sqlite.gz
+pnpm run cli -- restore --database-path ./data/graph-memory.sqlite --dir ./backups/jsonl
 
-# 백업 목록
-bun run db:list-backups
+# (제거된 레거시 명령; 현재는 ls -lh ./backups/jsonl 사용) db:list-backups
 
 # 백업 정리
-bun run db:cleanup --max-backups 10 --max-age-days 30
+# (제거된 레거시 명령; 현재는 JSONL 백업 디렉터리 직접 정리) db:cleanup --max-backups 10 --max-age-days 30
 
 # 통계 확인
-bun run db:stats
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup/restore 사용) db:stats
+
+# (제거된 레거시 명령; 현재는 pnpm run cli -- backup 사용) db:backup --compress --validate
+# (제거된 레거시 명령; 현재는 pnpm run cli -- restore 사용) db:restore ./backups/database/db_2025-01-19.sqlite.gz
 ```
 
 자세한 사용법은 [Backup & Restore Guide](../guides/BACKUP_RESTORE_GUIDE.md) 참고
@@ -371,7 +376,7 @@ const [schema, templates] = await Promise.all([
 ### 3. Compression
 
 ```typescript
-import { gzipSync, gunzipSync } from 'bun'
+import { gzipSync, gunzipSync } from 'node:zlib'
 
 const compressed = gzipSync(JSON.stringify(tablePackage))
 // 60-80% size reduction for typical data

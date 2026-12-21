@@ -215,7 +215,7 @@ curl localhost:4000/graphql -d '{"query": "mutation{executeTemplateWithGraphQL(t
 ### 개발 환경 요구사항
 ```bash
 # 1. 실시간 서버 재로드
-bun run dev --watch
+pnpm run dev
 
 # 2. GraphQL 서버 실행
 # http://localhost:4000/graphql

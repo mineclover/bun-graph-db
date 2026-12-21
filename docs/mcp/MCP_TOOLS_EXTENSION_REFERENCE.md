@@ -2,6 +2,9 @@
 
 > **역사적 확장 참고 자료**: 이 문서의 고정 도구 수와 프록시 비율은 현재 운영 계약이 아니다. 현재 도구 이름·입력·권한 범위는 [`McpToolRegistry`](../../src/application/services/McpToolRegistry.ts)와 [MCP 참조](./README.md)를 기준으로 확인한다.
 
+> [!NOTE]
+> 이 문서에는 Bun-era CLI의 레거시 참고 워크플로(legacy reference workflows)가 포함되어 있습니다. 현재 Node 26 LTS / `pnpm` 환경의 최신 운영·스크립트·MCP 절차는 [OPERATIONS_GUIDE.md](../guides/OPERATIONS_GUIDE.md), [scripts.md](../tooling/scripts.md), [MCP README](./README.md), `graph-memory` CLI를 기준으로 확인하세요.
+
 **버전**: 2.0.0
 **최종 업데이트**: 2025-09-22
 **대상**: 개발자, 시스템 아키텍트
@@ -610,8 +613,8 @@ mcpServer.registerPlugin(new VisualizationPlugin())
 ### 자동화된 도구 생성
 ```bash
 # CLI 도구를 통한 도구 스캐폴딩
-bun run generate:mcp-tool --name newTool --type proxy --schema schema.json
-bun run generate:mcp-tool --name complexTool --type custom --template analytics
+# (제거된 레거시 명령; 현재는 scripts.md 참고) generate:mcp-tool --name newTool --type proxy --schema schema.json
+# (제거된 레거시 명령; 현재는 scripts.md 참고) generate:mcp-tool --name complexTool --type custom --template analytics
 ```
 
 ---
