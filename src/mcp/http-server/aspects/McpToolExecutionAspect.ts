@@ -1,4 +1,9 @@
 import type { McpToolResponse } from "../McpRootToolHandlers.js";
+import { LeaseTokenSyntaxError } from "../../../application/occupancy/store/FencingToken.js";
+import {
+	LeaseRequiredError,
+	LeaseTokenInvalidError,
+} from "../../../application/services/OccupancyPolicy.js";
 
 export interface McpToolExecutionTelemetry {
 	toolName: string;
@@ -36,6 +41,15 @@ function isDirectMcpResponse(
 }
 
 function extractErrorCode(error: unknown): string | undefined {
+	if (error instanceof LeaseTokenSyntaxError) {
+		return "VALIDATION_ERROR";
+	}
+	if (error instanceof LeaseTokenInvalidError) {
+		return "LEASE_TOKEN_INVALID";
+	}
+	if (error instanceof LeaseRequiredError) {
+		return "LEASE_REQUIRED";
+	}
 	if (error !== null && typeof error === "object" && "code" in error) {
 		const code = (error as { code?: unknown }).code;
 		if (typeof code === "string" && code.length > 0) return code;
@@ -49,6 +63,9 @@ const DETAILED_ERROR_CODES = new Set([
 	"WORKSPACE_CLAIM_NOT_FOUND",
 	"ROW_LOCK_CONFLICT",
 	"ROW_LOCK_NOT_OWNED",
+	"LEASE_TOKEN_INVALID",
+	"LEASE_REQUIRED",
+	"AGENT_ID_FORBIDDEN",
 ]);
 
 const DETAIL_FIELDS = [
@@ -63,6 +80,8 @@ const DETAIL_FIELDS = [
 	"agentId",
 	"holderOwnerId",
 	"ownerId",
+	"reason",
+	"subjectId",
 ] as const;
 
 /**
@@ -81,6 +100,14 @@ function extractStructuredError(
 	}
 	if (record.details !== undefined) {
 		structured.details = record.details;
+	} else if (errorCode === "LEASE_TOKEN_INVALID" && error instanceof LeaseTokenInvalidError) {
+		structured.details = {
+			reason: error.reason,
+			claimId: error.claimId,
+			epoch: error.epoch,
+		};
+	} else if (errorCode === "LEASE_REQUIRED" && error instanceof LeaseRequiredError) {
+		structured.details = error.details;
 	} else if (structured.conflicts !== undefined) {
 		structured.details = { conflicts: structured.conflicts };
 	} else if (

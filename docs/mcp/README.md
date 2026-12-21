@@ -41,6 +41,20 @@ export BUN_GRAPH_DB_INTERNAL_BRIDGE_TOKEN='at-least-32-characters-of-random-secr
 
 `BUN_GRAPH_DB_INTERNAL_BRIDGE_TOKEN`은 인증된 서비스에서 필수다. MCP가 프로세스 내 `FetchLike` 브리지(또는 외부 URL 브리지)로 GraphQL·REST 핸들러를 호출할 때 일반 Bearer 자격 증명으로 전달하며, 외부 클라이언트용 토큰과 분리해 보관해야 한다. 노드 임베딩(`set-node-embedding`, `get-node-embedding`, `remove-node-embedding`)과 4-신호 하이브리드 검색(`hybrid-search-nodes`, 테이블 MCP의 `hybrid-search-table-{tableId}-nodes`) 역시 테이블 범위 도구로 분류되어 대상 테이블·노드·`graph.anchorNodeIds` 소유권을 모두 검증한다.
 
+## 점유 프로토콜 v1 도구 확장
+
+기존 `hub_*` 8종(`hub_tree`, `hub_plan`, `hub_claim`, `hub_heartbeat`, `hub_complete`, `hub_abort`, `hub_check`, `hub_context`)과 `workspace_*` 10종(`workspace_context`, `workspace_claims`, `workspace_crdt_snapshot`, `workspace_plan`, `workspace_claim`, `workspace_heartbeat`, `workspace_update`, `workspace_complete`, `workspace_abort`, `workspace_crdt_merge`)이 점유 프로토콜 v1의 펜싱 토큰과 신원 바인딩 계약을 그대로 받는다. `A4` 결정에 따라 별도의 `occupancy_*` 도구는 등록하지 않으며, 두 기존 도구 네임스페이스를 제자리에서 확장한다.
+
+수명주기·쓰기·판정 도구(`hub_claim`, `hub_heartbeat`, `hub_complete`, `hub_abort`, `hub_check`, `workspace_claim`, `workspace_heartbeat`, `workspace_update`, `workspace_complete`, `workspace_abort`)는 선택 입력 `leaseTokens`를 받는다. 각 항목은 `{ claimId, epoch }` 구조 객체이거나 `"<claimId>:<epoch>"` 와이어 문자열이며, 단수 `leaseToken`과 선택 `epoch`도 함께 받는다. `required` 필드는 바뀌지 않으므로 `claimId`만 보내는 기존 수명주기 호출은 계속 허용되고 응답에 `epoch`와 `leaseToken`을 돌려받는다.
+
+- `workspace_claim`은 `claimId`, `epoch`, `leaseToken`을 결과에 포함하고 `claim` 레코드에도 `epoch`와 `leaseToken`을 싣는다. `hub_claim`도 각 `claims` 레코드와 결과 최상위에 같은 값을 싣는다.
+- `workspace_heartbeat`, `workspace_update`, `workspace_complete`, `workspace_abort`는 구조 객체와 와이어 문자열 `leaseTokens`를 모두 받아 `(claimId, epoch)`를 검증하고 응답에서 같은 토큰을 유지한다.
+- `hub_heartbeat`, `hub_complete`, `hub_abort`는 제시된 `leaseTokens`와 `epoch`를 검증하고, 밑에 깔린 claim 레코드의 `epoch`와 `leaseToken`을 결과에 추가한다.
+- `hub_check`는 제시된 `leaseTokens`가 존재하지 않거나 만료·종료·대체·소유 불일치이면 정상 결과로 `decision: "deny"`, `reason: "LEASE_TOKEN_INVALID"`를 반환하고 `report.leaseTokenError.reason`에 사유를 싣는다. `advisory` 모드에서도 제시된 무효 토큰은 `deny`다.
+- 인증된 MCP 호출에서는 요청 `agentId`를 `AccessControl` 주체 허용 목록과 세션 네임스페이스(`<subjectId>:<session>`)에 바인딩한다. 허용되지 않은 `agentId`는 도구 결과 `isError: true`, `code: "AGENT_ID_FORBIDDEN"`, `details: { agentId, subjectId }`로 거부되고 `SecurityAuditLog`에 기록된다. 인증이 활성화되면 `agentId`를 생략한 호출은 `resolveDefaultAgentId` 결과를 쓰며 `"mcp-agent"`로 대체하지 않는다.
+- 인증이 꺼진 로컬 개발 모드에서는 기존처럼 요청 `agentId`를 그대로 받고, `agentId`와 주체 id가 모두 없을 때만 `"mcp-agent"`를 쓴다.
+- 토큰 오류는 JSON-RPC 프로토콜 오류가 아니라 도구 결과의 구조화 오류로 돌려준다. `LEASE_TOKEN_INVALID`는 `details.reason`에 `unknown`, `expired`, `inactive`, `superseded`, `owner_mismatch` 중 하나를 싣고, 토큰 커버리지 부족은 `LEASE_REQUIRED`, 토큰 문법 오류는 `VALIDATION_ERROR`, 인증 주체의 `agentId` 사칭은 `AGENT_ID_FORBIDDEN`이다.
+
 ## 최신 클라이언트 요청 예시
 
 ```bash
