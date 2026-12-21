@@ -31,6 +31,7 @@ import {
 	type PathOccupancyService,
 	PathClaimConflictError,
 } from "@/application/hub/PathOccupancyService.js";
+import type { AccessAction } from "@/application/security/AccessControl.js";
 import type {
 	HubWriteReportSource,
 	WriteReportService,
@@ -49,6 +50,7 @@ import {
 	streamWorkspaceEvents,
 	type WorkspaceEventStreamTelemetry,
 } from "@/presentation/http/routes/WorkspaceEventStream.js";
+import { resolveRouteAgentId } from "@/presentation/http/routes/OccupancyHttp.js";
 
 export interface ResolvedHubSpacePath {
 	space: HubSpaceRecord;
@@ -392,6 +394,30 @@ function parseHookFailureHeader(raw: string | null): ParsedHookFailure | null {
 		return { mode: "fail_open", reason: "unknown" };
 	}
 	return { mode: "fail_open", reason: trimmed };
+}
+
+function resolveHubRouteAgentId(
+	request: Request,
+	body: Record<string, unknown>,
+	endpoint: string,
+	action: AccessAction,
+):
+	| {
+			ok: true;
+			agentId: string | undefined;
+			subjectId: string | undefined;
+			authenticated: boolean;
+	  }
+	| { ok: false; response: Response } {
+	const raw = body.agentId;
+	if (raw !== undefined && raw !== null && typeof raw !== "string") {
+		return {
+			ok: false,
+			response: validationError("agentId must be a string."),
+		};
+	}
+	const requested = typeof raw === "string" ? raw.trim() || undefined : undefined;
+	return resolveRouteAgentId(request, requested, { endpoint, action });
 }
 
 function parseHookFailure(
@@ -829,6 +855,13 @@ export async function handleHubRoute(
 			if (rawSpace !== undefined && !spaceKey) {
 				throw new HubValidationError("space must be a non-empty string");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 
 			const parsedLatencies = parseHookLatencies(request, body);
 			const hookLatencyMs =
@@ -887,7 +920,7 @@ export async function handleHubRoute(
 			}
 
 			const data = writeReports.reportWrite({
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				...(resolvedSpace ? { space: resolvedSpace } : {}),
 				...(resolvedPath !== undefined ? { path: resolvedPath } : {}),
 				...(passAbsPath !== undefined ? { absPath: passAbsPath } : {}),
@@ -948,6 +981,13 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			if (
 				typeof body.space === "string" &&
 				body.space.trim().length > 0 &&
@@ -962,7 +1002,7 @@ export async function handleHubRoute(
 			const data = occupancy.plan({
 				space: body.space as string,
 				paths: body.paths as string[],
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				planId: body.planId as string | undefined,
 				notice: body.notice as string | undefined,
 				ttlMs: body.ttlMs as number | undefined,
@@ -980,6 +1020,13 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			if (
 				typeof body.space === "string" &&
 				body.space.trim().length > 0 &&
@@ -1053,7 +1100,7 @@ export async function handleHubRoute(
 			const data = occupancy.claim({
 				space: body.space as string,
 				paths: body.paths as string[],
-                agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				scope: body.scope as Parameters<PathOccupancyService["claim"]>[0]["scope"],
 				properties: body.properties as string[] | undefined,
 				anchors: body.anchors as string[] | undefined,
@@ -1073,8 +1120,15 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			const data = occupancy.heartbeat({
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[],
 				ttlMs: body.ttlMs as number | undefined,
 				nowIso: optionalNowIso(body.nowIso),
@@ -1088,8 +1142,15 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			const data = occupancy.complete({
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[],
 				handoffSummary: body.handoffSummary as string,
 				changedPaths: body.changedPaths as string[] | undefined,
@@ -1104,8 +1165,15 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"write",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			const data = occupancy.abort({
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				claimIds: body.claimIds as string[] | undefined,
 				all: body.all as boolean | undefined,
 				space: body.space as string | undefined,
@@ -1121,6 +1189,13 @@ export async function handleHubRoute(
 			if (!body) {
 				return validationError("Request body must be a valid JSON object.");
 			}
+			const agentIdBinding = resolveHubRouteAgentId(
+				request,
+				body,
+				pathname,
+				"read",
+			);
+			if (!agentIdBinding.ok) return agentIdBinding.response;
 			const rawSpace = body.space;
 			if (rawSpace !== undefined && typeof rawSpace !== "string") {
 				throw new HubValidationError("space must be a string");
@@ -1188,7 +1263,7 @@ export async function handleHubRoute(
 			}
 
 			const checkInput: HubCheckInput = {
-				agentId: body.agentId as string,
+				agentId: agentIdBinding.agentId as string,
 				op: body.op as HubCheckInput["op"],
 				nowIso: optionalNowIso(body.nowIso),
 				telemetrySurface: "rest",

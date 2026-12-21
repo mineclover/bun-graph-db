@@ -12,6 +12,14 @@ export interface SecurityAuditEvent {
 	principalId?: string;
 	principalRole?: AccessRole;
 	tableIds?: readonly string[];
+	/** Authenticated subject (principal) id for identity binding decisions. */
+	subjectId?: string;
+	/** Requested agent id involved in an identity binding decision. */
+	agentId?: string | null;
+	/** Machine-readable decision classification, e.g. `impersonation_denied`. */
+	reason?: string;
+	/** Identity binding outcome classification, e.g. `agent_id_forbidden`. */
+	agentIdDecision?: "agent_id_forbidden" | "impersonation_denied";
 }
 
 export interface SecurityAuditListOptions {

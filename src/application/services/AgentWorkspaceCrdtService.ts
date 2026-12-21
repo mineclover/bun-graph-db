@@ -302,6 +302,10 @@ export interface ClaimWorkspaceInput {
 	metadata?: Record<string, unknown>;
 	leaseToken?: LeaseTokenInput;
 	leaseTokens?: readonly LeaseTokenInput[];
+	/** Authenticated subject id stored as the lease's `holderSubjectId`. */
+	subjectId?: string | null;
+	/** Alias for {@link subjectId}. */
+	holderSubjectId?: string | null;
 	nowIso?: string;
 }
 
@@ -318,6 +322,10 @@ export interface ClaimWorkspaceResult {
 export interface UpdateWorkspaceInput {
 	claimId: string;
 	agentId: string;
+	/** Authenticated subject id checked against the lease's `holderSubjectId`. */
+	subjectId?: string | null;
+	/** Alias for {@link subjectId}. */
+	holderSubjectId?: string | null;
 	/** Occupancy mode for the revision commit; see `RowConcurrencyService`. */
 	occupancy?: OccupancyMode;
 	notice?: string;
@@ -335,6 +343,10 @@ export interface UpdateWorkspaceInput {
 export interface CompleteWorkspaceInput {
 	claimId: string;
 	agentId: string;
+	/** Authenticated subject id checked against the lease's `holderSubjectId`. */
+	subjectId?: string | null;
+	/** Alias for {@link subjectId}. */
+	holderSubjectId?: string | null;
 	/** Occupancy mode for the revision commit; see `RowConcurrencyService`. */
 	occupancy?: OccupancyMode;
 	handoffSummary: string;
@@ -352,6 +364,10 @@ export interface CompleteWorkspaceInput {
 export interface AbortWorkspaceInput {
 	claimId: string;
 	agentId: string;
+	/** Authenticated subject id checked against the lease's `holderSubjectId`. */
+	subjectId?: string | null;
+	/** Alias for {@link subjectId}. */
+	holderSubjectId?: string | null;
 	reason?: string;
 	leaseToken?: LeaseTokenInput;
 	leaseTokens?: readonly LeaseTokenInput[];
@@ -401,6 +417,7 @@ interface WorkspaceClaimRow {
 	table_id: string;
 	node_id: string;
 	agent_id: string;
+	holder_subject_id: string | null;
 	plan_id: string;
 	properties_json: string;
 	status: string;
@@ -596,6 +613,7 @@ function leaseToClaimRow(lease: LeaseRecord): WorkspaceClaimRow {
 		table_id: lease.space,
 		node_id: lease.path[0] ?? "",
 		agent_id: lease.holderAgentId,
+		holder_subject_id: lease.holderSubjectId,
 		plan_id: lease.planId ?? "",
 		properties_json: JSON.stringify(facetsToProperties(lease.facets)),
 		status: lease.status,
@@ -610,6 +628,23 @@ function leaseToClaimRow(lease: LeaseRecord): WorkspaceClaimRow {
 		released_at: lease.releasedAt,
 		epoch: lease.epoch,
 	};
+}
+
+function resolveInputSubject(input: {
+	subjectId?: string | null;
+	holderSubjectId?: string | null;
+}): string | null | undefined {
+	return input.subjectId !== undefined
+		? input.subjectId
+		: input.holderSubjectId;
+}
+
+function leaseSubjectMatches(
+	holderSubjectId: string | null,
+	subjectId: string | null | undefined,
+): boolean {
+	if (subjectId === undefined || subjectId === null) return true;
+	return holderSubjectId === null || holderSubjectId === subjectId;
 }
 
 /** Deterministic JSON with sorted object keys, used as the final LWW tie-breaker. */
@@ -1044,6 +1079,7 @@ export class AgentWorkspaceCrdtService {
 		claimId: string,
 		agentId: string,
 		nowMs: number,
+		subjectId?: string | null,
 	): WorkspaceClaimRow {
 		const row = this.readClaimRow(claimId);
 		if (!row) {
@@ -1054,6 +1090,18 @@ export class AgentWorkspaceCrdtService {
 				claimId,
 				agentId,
 				"held by another agent",
+			);
+		}
+		if (
+			subjectId !== undefined &&
+			subjectId !== null &&
+			row.holder_subject_id !== null &&
+			row.holder_subject_id !== subjectId
+		) {
+			throw new WorkspaceClaimNotOwnedError(
+				claimId,
+				agentId,
+				"held by a different subject",
 			);
 		}
 		if (!isActiveClaimStatus(row.status)) {
@@ -1072,6 +1120,7 @@ export class AgentWorkspaceCrdtService {
 	private assertPresentedClaimTokens(params: {
 		claimId: string;
 		agentId: string;
+		subjectId?: string | null;
 		nowIso: string;
 		leaseToken?: LeaseTokenInput;
 		leaseTokens?: readonly LeaseTokenInput[];
@@ -1088,6 +1137,9 @@ export class AgentWorkspaceCrdtService {
 		const verification = this.leaseStore.verifyLeaseTokens(tokens, {
 			nowIso: params.nowIso,
 			holderAgentId: params.agentId,
+			...(params.subjectId !== undefined
+				? { holderSubjectId: params.subjectId }
+				: {}),
 		});
 		if (!verification.valid) {
 			if (verification.reason === "coverage") {
@@ -1128,6 +1180,7 @@ export class AgentWorkspaceCrdtService {
 		tableId: string,
 		implicitRelease: boolean,
 		nowIso: string,
+		subjectId?: string | null,
 	): boolean {
 		const locks = this.leaseStore
 			.listLeases({
@@ -1137,7 +1190,13 @@ export class AgentWorkspaceCrdtService {
 				nodeId,
 			})
 			.filter((lease) => lease.path.length === 1 && lease.path[0] === nodeId);
-		if (locks.some((lease) => lease.holderAgentId !== agentId)) {
+		if (
+			locks.some(
+				(lease) =>
+					lease.holderAgentId !== agentId ||
+					!leaseSubjectMatches(lease.holderSubjectId, subjectId),
+			)
+		) {
 			return false;
 		}
 		let released = false;
@@ -1236,6 +1295,7 @@ export class AgentWorkspaceCrdtService {
 				: requireNonEmpty(input.claimId, "claimId");
 		const requestedProperties = normalizePropertyScope(input.properties);
 		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
+		const subjectId = resolveInputSubject(input);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
 
@@ -1252,6 +1312,9 @@ export class AgentWorkspaceCrdtService {
 				const verification = this.leaseStore.verifyLeaseTokens(tokens, {
 					nowIso,
 					holderAgentId: agentId,
+					...(subjectId !== undefined
+						? { holderSubjectId: subjectId }
+						: {}),
 				});
 				if (!verification.valid) {
 					if (verification.reason === "coverage") {
@@ -1292,6 +1355,7 @@ export class AgentWorkspaceCrdtService {
 				liveLeases.find(
 					(lease) =>
 						lease.holderAgentId === agentId &&
+						leaseSubjectMatches(lease.holderSubjectId, subjectId) &&
 						(lease.planId ?? "") === planId,
 				) ?? null;
 
@@ -1360,7 +1424,10 @@ export class AgentWorkspaceCrdtService {
 				if (overlap.length === 0) {
 					continue;
 				}
-				if (lease.holderAgentId === agentId) {
+				if (
+					lease.holderAgentId === agentId &&
+					leaseSubjectMatches(lease.holderSubjectId, subjectId)
+				) {
 					supersededOwnLeases.push(lease);
 					continue;
 				}
@@ -1459,7 +1526,8 @@ export class AgentWorkspaceCrdtService {
 				path: [nodeId],
 				depth: "self",
 				facets: isWholeNode ? "*" : properties,
-				holderSubjectId: samePlanLease?.holderSubjectId ?? null,
+				holderSubjectId:
+					subjectId ?? samePlanLease?.holderSubjectId ?? null,
 				holderAgentId: agentId,
 				planId,
 				status,
@@ -1512,6 +1580,8 @@ export class AgentWorkspaceCrdtService {
 	heartbeatClaim(input: {
 		claimId: string;
 		agentId: string;
+		subjectId?: string | null;
+		holderSubjectId?: string | null;
 		ttlMs?: number;
 		leaseToken?: LeaseTokenInput;
 		leaseTokens?: readonly LeaseTokenInput[];
@@ -1521,6 +1591,7 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
+		const subjectId = resolveInputSubject(input);
 		const ttlMs = resolveTtlMs(input.ttlMs, DEFAULT_CLAIM_TTL_MS);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const expiresAt = new Date(nowMs + ttlMs).toISOString();
@@ -1529,12 +1600,18 @@ export class AgentWorkspaceCrdtService {
 			this.assertPresentedClaimTokens({
 				claimId,
 				agentId,
+				subjectId,
 				nowIso,
 				leaseToken: input.leaseToken,
 				leaseTokens: input.leaseTokens,
 				epoch: input.epoch,
 			});
-			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
+			const row = this.requireLiveOwnedClaim(
+				claimId,
+				agentId,
+				nowMs,
+				subjectId,
+			);
 			if (parseStringArray(row.properties_json).includes(WILDCARD_PROPERTY)) {
 				this.events.publish({
 					type: "lock",
@@ -1629,6 +1706,7 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
+		const subjectId = resolveInputSubject(input);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const ttlMs =
 			input.ttlMs !== undefined
@@ -1639,12 +1717,18 @@ export class AgentWorkspaceCrdtService {
 			this.assertPresentedClaimTokens({
 				claimId,
 				agentId,
+				subjectId,
 				nowIso,
 				leaseToken: input.leaseToken,
 				leaseTokens: input.leaseTokens,
 				epoch: input.epoch,
 			});
-			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
+			const row = this.requireLiveOwnedClaim(
+				claimId,
+				agentId,
+				nowMs,
+				subjectId,
+			);
 			const props = parseStringArray(row.properties_json);
 			const isWholeNode = props.includes(WILDCARD_PROPERTY);
 			const nextExpiresAt =
@@ -1678,6 +1762,7 @@ export class AgentWorkspaceCrdtService {
 					occupancy: input.occupancy,
 					expectedVersion: input.expectedVersion,
 					actorId: agentId,
+					subjectId,
 					op: input.op ?? "workspace-update",
 					requireLockByOwner: isWholeNode ? agentId : undefined,
 					summary: {
@@ -1770,6 +1855,7 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
+		const subjectId = resolveInputSubject(input);
 		const handoffSummary = requireNonEmpty(
 			input.handoffSummary,
 			"handoffSummary",
@@ -1780,12 +1866,18 @@ export class AgentWorkspaceCrdtService {
 			this.assertPresentedClaimTokens({
 				claimId,
 				agentId,
+				subjectId,
 				nowIso,
 				leaseToken: input.leaseToken,
 				leaseTokens: input.leaseTokens,
 				epoch: input.epoch,
 			});
-			const row = this.requireLiveOwnedClaim(claimId, agentId, nowMs);
+			const row = this.requireLiveOwnedClaim(
+				claimId,
+				agentId,
+				nowMs,
+				subjectId,
+			);
 			const claimedProps = parseStringArray(row.properties_json);
 			const updatedProps = input.updatedProperties
 				? normalizePropertyScope(input.updatedProperties)
@@ -1804,6 +1896,7 @@ export class AgentWorkspaceCrdtService {
 					occupancy: input.occupancy,
 					expectedVersion: input.expectedVersion,
 					actorId: agentId,
+					subjectId,
 					op: "workspace-complete",
 					requireLockByOwner: isWholeNode ? agentId : undefined,
 					summary: {
@@ -1859,6 +1952,7 @@ export class AgentWorkspaceCrdtService {
 						row.table_id,
 						true,
 						nowIso,
+						subjectId,
 					)
 				: false;
 
@@ -1893,12 +1987,14 @@ export class AgentWorkspaceCrdtService {
 		this.ensureSchema();
 		const claimId = requireNonEmpty(input.claimId, "claimId");
 		const agentId = requireNonEmpty(input.agentId, "agentId");
+		const subjectId = resolveInputSubject(input);
 		const { nowIso } = resolveNow(input.nowIso);
 
 		return this.publishing(this.db.transaction(() => {
 			this.assertPresentedClaimTokens({
 				claimId,
 				agentId,
+				subjectId,
 				nowIso,
 				leaseToken: input.leaseToken,
 				leaseTokens: input.leaseTokens,
@@ -1913,6 +2009,18 @@ export class AgentWorkspaceCrdtService {
 					claimId,
 					agentId,
 					"held by another agent",
+				);
+			}
+			if (
+				subjectId !== undefined &&
+				subjectId !== null &&
+				row.holder_subject_id !== null &&
+				row.holder_subject_id !== subjectId
+			) {
+				throw new WorkspaceClaimNotOwnedError(
+					claimId,
+					agentId,
+					"held by a different subject",
 				);
 			}
 			if (!isActiveClaimStatus(row.status) && row.status !== "expired") {
@@ -1953,6 +2061,7 @@ export class AgentWorkspaceCrdtService {
 						row.table_id,
 						isActiveClaimStatus(row.status),
 						nowIso,
+						subjectId,
 					)
 				: false;
 

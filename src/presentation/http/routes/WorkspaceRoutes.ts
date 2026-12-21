@@ -21,6 +21,7 @@ import {
 	occupancyViolationPayload,
 	readOccupancyMode,
 	readLeaseTokens,
+	resolveRouteAgentId,
 } from "@/presentation/http/routes/OccupancyHttp.js";
 
 function jsonResponse(payload: unknown, status = 200): Response {
@@ -172,6 +173,20 @@ function readRequiredString(
 	return trimmed.length > 0 ? trimmed : null;
 }
 
+function readAgentIdField(
+	body: Record<string, unknown>,
+): { ok: true; value: string | undefined } | { ok: false } {
+	const raw = body.agentId;
+	if (raw === undefined || raw === null) {
+		return { ok: true, value: undefined };
+	}
+	if (typeof raw !== "string") {
+		return { ok: false };
+	}
+	const trimmed = raw.trim();
+	return { ok: true, value: trimmed.length > 0 ? trimmed : undefined };
+}
+
 function readOptionalString(
 	body: Record<string, unknown>,
 	field: string,
@@ -290,8 +305,17 @@ export async function handleWorkspaceRoute(
 			}
 			const tableId = readRequiredString(body, "tableId");
 			const nodeId = readRequiredString(body, "nodeId");
-			const agentId = readRequiredString(body, "agentId");
 			const planId = readRequiredString(body, "planId");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!tableId || !nodeId || !agentId || !planId) {
 				return validationError(
 					"tableId, nodeId, agentId, and planId are required.",
@@ -326,8 +350,17 @@ export async function handleWorkspaceRoute(
 			}
 			const tableId = readRequiredString(body, "tableId");
 			const nodeId = readRequiredString(body, "nodeId");
-			const agentId = readRequiredString(body, "agentId");
 			const planId = readRequiredString(body, "planId");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!tableId || !nodeId || !agentId || !planId) {
 				return validationError(
 					"tableId, nodeId, agentId, and planId are required.",
@@ -364,6 +397,7 @@ export async function handleWorkspaceRoute(
 				notice: notice.value,
 				metadata: metadata.value,
 				leaseTokens: leaseTokens.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -374,7 +408,16 @@ export async function handleWorkspaceRoute(
 				return validationError("Request body must be valid JSON object.");
 			}
 			const claimId = readRequiredString(body, "claimId");
-			const agentId = readRequiredString(body, "agentId");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!claimId || !agentId) {
 				return validationError("claimId and agentId are required.");
 			}
@@ -396,6 +439,7 @@ export async function handleWorkspaceRoute(
 				ttlMs: ttlMs.value,
 				leaseTokens: leaseTokens.value,
 				epoch: epoch.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: claim });
 		}
@@ -406,7 +450,16 @@ export async function handleWorkspaceRoute(
 				return validationError("Request body must be valid JSON object.");
 			}
 			const claimId = readRequiredString(body, "claimId");
-			const agentId = readRequiredString(body, "agentId");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!claimId || !agentId) {
 				return validationError("claimId and agentId are required.");
 			}
@@ -454,6 +507,7 @@ export async function handleWorkspaceRoute(
 				ttlMs: ttlMs.value,
 				leaseTokens: leaseTokens.value,
 				epoch: epoch.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -464,8 +518,17 @@ export async function handleWorkspaceRoute(
 				return validationError("Request body must be valid JSON object.");
 			}
 			const claimId = readRequiredString(body, "claimId");
-			const agentId = readRequiredString(body, "agentId");
 			const handoffSummary = readRequiredString(body, "handoffSummary");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!claimId || !agentId || !handoffSummary) {
 				return validationError(
 					"claimId, agentId, and handoffSummary are required.",
@@ -516,6 +579,7 @@ export async function handleWorkspaceRoute(
 				commitRevision: body.commitRevision === true,
 				leaseTokens: leaseTokens.value,
 				epoch: epoch.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: result });
 		}
@@ -526,7 +590,16 @@ export async function handleWorkspaceRoute(
 				return validationError("Request body must be valid JSON object.");
 			}
 			const claimId = readRequiredString(body, "claimId");
-			const agentId = readRequiredString(body, "agentId");
+			const agentIdField = readAgentIdField(body);
+			if (!agentIdField.ok) {
+				return validationError("agentId must be a string.");
+			}
+			const binding = resolveRouteAgentId(request, agentIdField.value, {
+				endpoint: pathname,
+				action: "write",
+			});
+			if (!binding.ok) return binding.response;
+			const agentId = binding.agentId;
 			if (!claimId || !agentId) {
 				return validationError("claimId and agentId are required.");
 			}
@@ -548,6 +621,7 @@ export async function handleWorkspaceRoute(
 				reason: reason.value,
 				leaseTokens: leaseTokens.value,
 				epoch: epoch.value,
+				subjectId: binding.subjectId,
 			});
 			return jsonResponse({ success: true, data: result });
 		}

@@ -5,6 +5,11 @@
  */
 
 import {
+	type AccessAction,
+	type AgentIdAuthorizationResult,
+	getRequestAccessState,
+} from "@/application/security/AccessControl.js";
+import {
 	mergeReports,
 	type NodeWriteContext,
 } from "@/application/services/NodeWriteOccupancyGuard.js";
@@ -27,6 +32,104 @@ import {
 export type FieldResult<T> =
 	| { ok: true; value: T }
 	| { ok: false; error: string };
+
+export type AgentIdForbiddenDecision = Extract<
+	AgentIdAuthorizationResult,
+	{ allowed: false }
+>;
+
+export type RouteAgentIdResolution =
+	| {
+			ok: true;
+			agentId: string | undefined;
+			subjectId: string | undefined;
+			authenticated: boolean;
+	  }
+	| {
+			ok: false;
+			response: Response;
+			decision: AgentIdForbiddenDecision;
+	  };
+
+export function agentIdForbiddenPayload(
+	decision: AgentIdForbiddenDecision,
+): Record<string, unknown> {
+	return {
+		success: false,
+		error: decision.error,
+		code: decision.code,
+		details: decision.details,
+	};
+}
+
+export function agentIdForbiddenResponse(
+	decision: AgentIdForbiddenDecision,
+): Response {
+	return new Response(JSON.stringify(agentIdForbiddenPayload(decision)), {
+		status: 403,
+		headers: {
+			"Content-Type": "application/json",
+			"Cache-Control": "no-store",
+		},
+	});
+}
+
+/**
+ * Binds a route's requested writer/holder id to the authenticated principal
+ * recorded by `AccessControl` for this request. Direct route invocations with
+ * no authorization context keep their prior pass-through behavior, and
+ * auth-disabled local development accepts arbitrary identities.
+ */
+export function resolveRouteAgentId(
+	request: Request,
+	requestedAgentId: string | null | undefined,
+	context: { endpoint: string; action?: AccessAction },
+): RouteAgentIdResolution {
+	const normalized =
+		typeof requestedAgentId === "string"
+			? requestedAgentId.trim() || undefined
+			: undefined;
+	const accessState = getRequestAccessState(request);
+	if (!accessState) {
+		return {
+			ok: true,
+			agentId: normalized,
+			subjectId: undefined,
+			authenticated: false,
+		};
+	}
+	if (!accessState.authenticationEnabled) {
+		accessState.control.authorizeAgentId(
+			accessState.principal,
+			normalized,
+			context,
+		);
+		return {
+			ok: true,
+			agentId: normalized ?? accessState.principal?.id ?? "local",
+			subjectId: undefined,
+			authenticated: false,
+		};
+	}
+	const decision = accessState.control.authorizeAgentId(
+		accessState.principal,
+		normalized,
+		context,
+	);
+	if (!decision.allowed) {
+		return {
+			ok: false,
+			response: agentIdForbiddenResponse(decision),
+			decision,
+		};
+	}
+	return {
+		ok: true,
+		agentId: decision.agentId,
+		subjectId: decision.subjectId,
+		authenticated: true,
+	};
+}
 
 export function readOccupancyMode(
 	body: Record<string, unknown>,

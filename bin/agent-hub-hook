@@ -69,6 +69,10 @@ function readConfig() {
 		baseUrl: rawUrl ? rawUrl.replace(/\/+$/, "") : "",
 		token: process.env.AGENT_HUB_TOKEN?.trim() ?? "",
 		name: process.env.AGENT_HUB_NAME?.trim() ?? "",
+		subject:
+			process.env.AGENT_HUB_SUBJECT?.trim() ||
+			process.env.AGENT_HUB_AGENT_PREFIX?.trim() ||
+			"",
 		timeoutMs:
 			Number.isFinite(rawTimeout) && rawTimeout > 0
 				? rawTimeout
@@ -80,7 +84,10 @@ function readConfig() {
 function resolveAgentId(payload, config) {
 	const sessionId =
 		typeof payload.session_id === "string" ? payload.session_id.trim() : "";
-	return sessionId || config.name || "unknown-agent";
+	const base = sessionId || config.name || "unknown-agent";
+	if (!config.subject) return base;
+	const prefix = `${config.subject}:`;
+	return base.startsWith(prefix) ? base : `${prefix}${base}`;
 }
 
 function extractToolPath(toolInput) {
