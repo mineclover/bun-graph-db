@@ -2548,15 +2548,17 @@ export class PathOccupancyService {
 			requiredScopes,
 		);
 		const structuralLeaseRequired =
-			structural && violations.length === 0 && !hasOwnCoverage;
+			structural && !hasOwnCoverage;
 		const leaseRequired =
-			violations.length === 0 &&
-			!hasOwnCoverage &&
-			(structuralLeaseRequired ||
-				(effectiveMode === "enforce" && space.requireLease === true));
+			structuralLeaseRequired ||
+			(violations.length === 0 &&
+				!hasOwnCoverage &&
+				effectiveMode === "enforce" &&
+				space.requireLease === true);
 		let finalViolations = violations;
 		if (leaseRequired) {
 			finalViolations = [
+				...violations,
 				{
 					kind: "workspace-claim",
 					tableId: space.tableId,

@@ -891,6 +891,15 @@ export class McpHttpServer {
 						name,
 						args || {},
 					);
+					const proxiedRecord =
+						typeof proxiedResult === "object" &&
+						proxiedResult !== null &&
+						!Array.isArray(proxiedResult)
+							? (proxiedResult as unknown as Record<string, unknown>)
+							: undefined;
+					const isError =
+						proxiedResult?.success === false ||
+						proxiedRecord?.isError === true;
 					return {
 						jsonrpc: "2.0",
 						id,
@@ -901,7 +910,10 @@ export class McpHttpServer {
 									text: JSON.stringify(proxiedResult, null, 2),
 								},
 							],
-							isError: false,
+							...(proxiedRecord !== undefined
+								? { structuredContent: proxiedRecord }
+								: {}),
+							isError,
 						},
 					};
 				}

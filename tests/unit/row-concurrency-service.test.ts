@@ -242,6 +242,49 @@ describe("RowConcurrencyService lock leases", () => {
 		).toEqual(["n-long"]);
 		expect(service.reapExpiredLocks(now(1_000))).toBe(0);
 	});
+
+	it("keeps claimLock and claimTableLock dry runs read-only when an expired lease exists", () => {
+		const db = createDatabase();
+		const service = createService(db);
+		const t0 = Date.parse("2030-01-01T00:00:00.000Z");
+		const now = (offsetMs: number) =>
+			new Date(t0 + offsetMs).toISOString();
+		service.claimLock({
+			nodeId: "node-expired",
+			tableId: "table-1",
+			ownerId: "worker-a",
+			ttlMs: 1_000,
+			nowIso: now(0),
+		});
+		const snapshot = () =>
+			db
+				.query<Record<string, unknown>, []>(
+					"SELECT * FROM leases ORDER BY lease_id",
+				)
+				.all();
+		const before = snapshot();
+		expect(before).toHaveLength(1);
+		expect(before[0]?.status).toBe("claimed");
+
+		const dryLock = service.claimLock({
+			nodeId: "node-expired",
+			tableId: "table-1",
+			ownerId: "worker-b",
+			dryRun: true,
+			nowIso: now(2_000),
+		});
+		expect(dryLock.ownerId).toBe("worker-b");
+		expect(snapshot()).toEqual(before);
+
+		const dryTableLock = service.claimTableLock({
+			tableId: "table-1",
+			ownerId: "worker-b",
+			dryRun: true,
+			nowIso: now(2_000),
+		});
+		expect(dryTableLock.ownerId).toBe("worker-b");
+		expect(snapshot()).toEqual(before);
+	});
 });
 
 describe("RowConcurrencyService versioned commits", () => {

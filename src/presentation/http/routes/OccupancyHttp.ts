@@ -31,7 +31,11 @@ import {
 
 export type FieldResult<T> =
 	| { ok: true; value: T }
-	| { ok: false; error: string };
+	| { ok: false; error: string; code?: NodeWriteContextErrorCode };
+
+export type NodeWriteContextErrorCode =
+	| "INVALID_OCCUPANCY_MODE"
+	| "VALIDATION_ERROR";
 
 export type AgentIdForbiddenDecision = Extract<
 	AgentIdAuthorizationResult,
@@ -218,6 +222,7 @@ function readLeaseTokenHeader(
 				return {
 					ok: false,
 					error: `${LEASE_TOKEN_HEADER} contains an empty lease token.`,
+					code: "VALIDATION_ERROR",
 				};
 			}
 			tokens.push(parseLeaseToken(part, LEASE_TOKEN_HEADER));
@@ -226,6 +231,7 @@ function readLeaseTokenHeader(
 		return {
 			ok: false,
 			error: error instanceof Error ? error.message : String(error),
+			code: "VALIDATION_ERROR",
 		};
 	}
 	return { ok: true, value: normalizeLeaseTokenList(tokens) };
@@ -253,6 +259,7 @@ export function readLeaseTokens(
 					return {
 						ok: false,
 						error: "leaseTokens must be an array of { claimId, epoch } objects.",
+						code: "VALIDATION_ERROR",
 					};
 				}
 				bodyTokens.forEach((raw, index) => {
@@ -271,6 +278,7 @@ export function readLeaseTokens(
 		return {
 			ok: false,
 			error: error instanceof Error ? error.message : String(error),
+			code: "VALIDATION_ERROR",
 		};
 	}
 	return { ok: true, value: normalizeLeaseTokenList(combined) };
@@ -287,6 +295,7 @@ export function readNodeWriteContext(
 		return {
 			ok: false,
 			error: `${OCCUPANCY_MODE_HEADER} must be one of: ${OCCUPANCY_MODES.join(", ")}.`,
+			code: "INVALID_OCCUPANCY_MODE",
 		};
 	}
 	const tokens = readLeaseTokenHeader(

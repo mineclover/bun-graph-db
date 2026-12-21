@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { RestApiClient } from '../../src/application/services/RestApiClient'
 import { GraphQLOperationExecutor, type FetchLike } from '../../src/models/GraphQLOperation'
+import { McpHttpServer } from '../../src/mcp/http-server/McpHttpServer'
 import { McpToolController } from '../../src/presentation/http/controllers/McpToolController'
 import { startFetchHttpServer } from '../../src/presentation/http/NodeHttpServer'
 import { TableMcpServer } from '../../src/presentation/mcp/factory/TableMcpServer'
@@ -101,6 +102,59 @@ describe('MCP internal loopback & in-process bridge credential', () => {
       { url: 'http://localhost:4321/api/health', auth: `Bearer ${token}` },
       { url: 'http://localhost:4321/graphql', auth: `Bearer ${token}` },
     ])
+  })
+
+  test('marks proxied REST tool failures as isError and preserves structured error details', async () => {
+    const requests: string[] = []
+    const fetchImpl: FetchLike = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init)
+      requests.push(request.url)
+      return Response.json({
+        success: false,
+        error: 'Table not found',
+        code: 'NOT_FOUND',
+        details: { tableId: 'missing' },
+      })
+    }
+    const server = new McpHttpServer(
+      'http://localhost:4141/graphql',
+      'http://localhost:4141/api',
+      'bridge-token-0123456789abcdef01234567',
+      fetchImpl,
+    )
+    await server.initialize()
+    try {
+      const response = await server.handleRequest(
+        new Request('http://localhost:4141/mcp', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 7,
+            method: 'tools/call',
+            params: { name: 'getTable', arguments: { tableId: 'missing' } },
+          }),
+        }),
+      )
+      const body = (await response.json()) as {
+        result?: {
+          isError?: boolean
+          structuredContent?: Record<string, unknown>
+          content?: Array<{ text?: string }>
+        }
+      }
+      expect(response.status).toBe(200)
+      expect(body.result?.isError).toBe(true)
+      expect(body.result?.structuredContent).toMatchObject({
+        success: false,
+        code: 'NOT_FOUND',
+        details: { tableId: 'missing' },
+      })
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toContain('/api/tables/missing')
+    } finally {
+      await server.close()
+    }
   })
 
   test('TableMcpServer enforces reader role and tableIds scope before dispatching GraphQL', async () => {

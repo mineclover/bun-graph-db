@@ -216,6 +216,11 @@ export interface WorkspaceEventSink {
 	atomically<T>(work: () => T): T;
 	/** Lets publishers skip building events nobody receives. */
 	hasListeners(): boolean;
+	/**
+	 * Whether publishing can have an effect: live SSE listeners exist or a
+	 * durable event store will persist the event even with zero listeners.
+	 */
+	shouldPublish(): boolean;
 }
 
 /** Sink for runtimes and tests that do not observe workspace activity. */
@@ -223,6 +228,7 @@ export const SILENT_WORKSPACE_EVENTS: WorkspaceEventSink = {
 	publish: () => {},
 	atomically: (work) => work(),
 	hasListeners: () => false,
+	shouldPublish: () => false,
 };
 
 export interface WorkspaceEventReadResult {
@@ -486,6 +492,10 @@ export class WorkspaceEventBus implements WorkspaceEventSink {
 
 	hasListeners(): boolean {
 		return this.listeners.size > 0;
+	}
+
+	shouldPublish(): boolean {
+		return this.listeners.size > 0 || this.store !== undefined;
 	}
 
 	/**

@@ -80,7 +80,7 @@ pnpm exec vitest run tests/unit/breadth-first-search.test.ts
 **Current Test Status**:
 - ✅ Static gate (`pnpm run check:static`): `check:embedded`, `check:docs`, `ci:versions`, `check:biome`, `typecheck`, `typecheck:contract`, `typecheck:benchmark`, `check:codegen`, `build`
 - ✅ Golden dataset gate (`pnpm run test:golden`): cross-runtime verification across Node 26 SQLite, Cloudflare DO SQLite, and JSONL round-trip ([GOLDEN_DATASET.md](./GOLDEN_DATASET.md))
-- ✅ Full lane audit & run: `pnpm run test:lanes:audit` & `pnpm run test` pass (140 test files)
+- ✅ Full lane audit & run: `pnpm run test:lanes:audit` & `pnpm run test` pass (186 test files (parallel-safe 134 / serial-only 37 / e2e 5 / stress 10))
 - 📄 운영 완료 조건: [운영 준비도 명세](../../specs/008-production-readiness/spec.md)
 
 ### Code Quality

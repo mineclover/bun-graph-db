@@ -29,6 +29,7 @@ import type { PathOccupancyService } from "./PathOccupancyService.js";
 export type HubWriteReportSource = "hook" | "hub";
 
 export const DEFAULT_UNTRACKED_DELAY_MS = 5_000;
+export const DEFAULT_MAX_RECENT_REPORTS = 10_000;
 
 export interface HubHookLatencySplit {
 	hashMs?: number;
@@ -49,6 +50,8 @@ export interface WriteReportMetricsSink {
 export interface WriteReportServiceOptions {
 	/** Grace window before an unmatched watcher write becomes `untracked`. */
 	untrackedDelayMs?: number;
+	/** Upper bound on distinct remembered report paths. */
+	maxRecentReports?: number;
 	/** Optional observability callbacks. */
 	metrics?: WriteReportMetricsSink;
 	/** Shorthand for `metrics.onUntracked`. */
@@ -133,10 +136,12 @@ export class WriteReportService {
 	private readonly occupancy: PathOccupancyService;
 	private readonly events: WorkspaceEventSink;
 	private readonly untrackedDelayMs: number;
+	private readonly maxRecentReports: number;
 	private readonly onUntrackedCallback: (() => void) | undefined;
 	private metricsSink: WriteReportMetricsSink | undefined;
 	private readonly pendingTimers = new Map<string, PendingUntracked>();
 	private readonly recentReports = new Map<string, RecentWriteReport[]>();
+	private lastRecentSweepMs = Number.NEGATIVE_INFINITY;
 	private closed = false;
 
 	constructor(
@@ -167,6 +172,18 @@ export class WriteReportService {
 			);
 		}
 		this.untrackedDelayMs = delay;
+		const maxRecentReports =
+			options.maxRecentReports ?? DEFAULT_MAX_RECENT_REPORTS;
+		if (
+			typeof maxRecentReports !== "number" ||
+			!Number.isSafeInteger(maxRecentReports) ||
+			maxRecentReports <= 0
+		) {
+			throw new RangeError(
+				"maxRecentReports must be a positive safe integer",
+			);
+		}
+		this.maxRecentReports = maxRecentReports;
 		this.onUntrackedCallback = options.onUntracked;
 		this.metricsSink = options.metrics;
 	}
@@ -279,9 +296,28 @@ export class WriteReportService {
 		if (this.closed) return;
 		const key = timerKey(tableId, relPath);
 		const nowMs = Date.now();
+		if (nowMs - this.lastRecentSweepMs > this.untrackedDelayMs) {
+			this.sweepExpiredRecentReports(nowMs);
+		}
 		const entries = this.pruneRecentReports(key, nowMs);
 		entries.push({ contentHash, recordedAtMs: nowMs });
 		this.recentReports.set(key, entries);
+		this.enforceRecentReportLimit();
+	}
+
+	private sweepExpiredRecentReports(nowMs: number): void {
+		for (const key of [...this.recentReports.keys()]) {
+			this.pruneRecentReports(key, nowMs);
+		}
+		this.lastRecentSweepMs = nowMs;
+	}
+
+	private enforceRecentReportLimit(): void {
+		while (this.recentReports.size > this.maxRecentReports) {
+			const oldest = this.recentReports.keys().next().value;
+			if (oldest === undefined) return;
+			this.recentReports.delete(oldest);
+		}
 	}
 
 	private consumeMatchingReport(
@@ -520,6 +556,7 @@ export class WriteReportService {
 		}
 		this.pendingTimers.clear();
 		this.recentReports.clear();
+		this.lastRecentSweepMs = Number.NEGATIVE_INFINITY;
 	}
 
 	dispose(): void {

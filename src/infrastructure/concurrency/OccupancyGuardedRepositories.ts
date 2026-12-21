@@ -68,6 +68,7 @@ function guarded<T extends object>(
 function savedFields(node: Node) {
 	return {
 		id: node.getId(),
+		tableId: String(node.getTableId()),
 		fields: {
 			content: node.getContent(),
 			title: node.getTitle(),
@@ -130,6 +131,11 @@ export function guardNodeMutationRepository(
 	guard: NodeWriteOccupancyGuard,
 ): INodeMutationRepository {
 	return guarded(inner, guard, {
+		create: (node) => guard.checkNodeSaves([savedFields(node)]),
+		createMany: (entries) =>
+			guard.checkNodeSaves(
+				entries.map((entry) => savedFields(entry.node)),
+			),
 		update: (id, fields, attributes) =>
 			guard.checkNodeUpdate(
 				id,

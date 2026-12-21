@@ -1353,6 +1353,42 @@ describe("Q16 anchor edit scope and token preservation", () => {
 		]);
 	});
 
+	it("denies structural edits in advisory mode when conflicts and a required lease are both present", async () => {
+		const env = await createEnv(
+			{ "doc.md": "# Intro\n\nbody" },
+			{ mode: "advisory" },
+		);
+		const { occupancy, space } = env;
+		occupancy.claim({
+			space,
+			paths: ["doc.md"],
+			agentId: "holder",
+			anchors: ["md:intro"],
+			nowIso: T0,
+		});
+
+		const structural = occupancy.check({
+			space,
+			path: "doc.md",
+			agentId: "editor",
+			op: "write",
+			structural: true,
+			mode: "advisory",
+			nowIso: at(MINUTE),
+		});
+		expect(structural).toMatchObject({
+			decision: "deny",
+			reason: "LEASE_REQUIRED",
+			report: {
+				allowed: false,
+				reason: "LEASE_REQUIRED",
+			},
+		});
+		expect(
+			structural.report.violations.map((violation) => violation.holderId),
+		).toEqual(expect.arrayContaining(["holder", "lease-required"]));
+	});
+
 	it("preserves the (claimId, epoch) token across a 1:1 content-hash anchor rename", async () => {
 		const oldContent = "# Intro\n\nstable body\n\n# Other\n\nother";
 		const newContent = "# Renamed\n\nstable body\n\n# Other\n\nother";

@@ -201,7 +201,11 @@ function parseHookOutput(stdout: string): HookOutput | null {
 }
 
 async function makeEnv(
-	options: { untrackedDelayMs?: number; mirrorDebounceMs?: number } = {},
+	options: {
+		untrackedDelayMs?: number;
+		mirrorDebounceMs?: number;
+		maxRecentReports?: number;
+	} = {},
 ): Promise<TestEnv> {
 	const container = await createTestContainer();
 	containers.push(container);
@@ -226,6 +230,7 @@ async function makeEnv(
 	const metrics = new MetricsRegistry();
 	const writeReports = new WriteReportService(pathIndex, occupancy, bus, {
 		untrackedDelayMs: options.untrackedDelayMs ?? 5_000,
+		maxRecentReports: options.maxRecentReports,
 		metrics: { onUntracked: () => metrics.recordHubUntracked() },
 	});
 	writeReportServices.push(writeReports);
@@ -864,6 +869,66 @@ describe("M3 report-write and untracked detection (§7.1, §7.5)", () => {
 		};
 		expect(snapshot.hub.untrackedTotal).toBe(0);
 		unsubscribe();
+	});
+
+	it("prunes expired recentReports and keeps distinct report paths bounded", async () => {
+		const env = await makeEnv({
+			untrackedDelayMs: 30,
+			maxRecentReports: 3,
+		});
+		const files: Record<string, string> = {
+			"src/a.ts": "a",
+			"src/b.ts": "b",
+			"src/c.ts": "c",
+			"src/d.ts": "d",
+			"src/e.ts": "e",
+			"src/f.ts": "f",
+		};
+		const { space } = registerSpace(env, files);
+		const recentReports = (
+			env.writeReports as unknown as {
+				recentReports: Map<
+					string,
+					Array<{ contentHash: string; recordedAtMs: number }>
+				>;
+			}
+		).recentReports;
+
+		env.writeReports.reportWrite({
+			space,
+			path: "src/a.ts",
+			agentId: "session-a",
+			contentHash: sha256("a"),
+		});
+		expect(
+			env.writeReports.onWatcherWrite(space, "src/a.ts", sha256("a")),
+		).toBe(true);
+		expect(recentReports.size).toBe(0);
+
+		for (const name of ["b", "c", "d", "e"]) {
+			env.writeReports.reportWrite({
+				space,
+				path: `src/${name}.ts`,
+				agentId: "session-a",
+				contentHash: sha256(name),
+			});
+		}
+		expect(recentReports.size).toBe(3);
+		expect(
+			[...recentReports.keys()].some((key) => key.endsWith("\0src/b.ts")),
+		).toBe(false);
+
+		await sleep(60);
+		env.writeReports.reportWrite({
+			space,
+			path: "src/f.ts",
+			agentId: "session-a",
+			contentHash: sha256("f"),
+		});
+		expect(recentReports.size).toBe(1);
+		expect([...recentReports.keys()]).toEqual([
+			`${space.tableId}\0src/f.ts`,
+		]);
 	});
 });
 

@@ -813,7 +813,7 @@ export class AgentWorkspaceCrdtService {
 	): T {
 		return this.events.atomically(() => {
 			const result = work();
-			if (this.events.hasListeners()) {
+			if (this.events.shouldPublish()) {
 				for (const event of toEvents(result)) this.events.publish(event);
 			}
 			return result;

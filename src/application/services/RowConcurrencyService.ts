@@ -317,6 +317,32 @@ function leaseSubjectMatches(
 	return lease.holderSubjectId === null || lease.holderSubjectId === subjectId;
 }
 
+function uniqueScopes(scopes: readonly Scope[]): Scope[] {
+	const seen = new Map<string, Scope>();
+	for (const scope of scopes) {
+		const key = JSON.stringify([
+			scope.space,
+			scope.path,
+			scope.depth,
+			scope.facets,
+		]);
+		if (!seen.has(key)) seen.set(key, scope);
+	}
+	return [...seen.values()];
+}
+
+function violationKey(violation: OccupancyViolation): string {
+	return [
+		violation.kind,
+		violation.tableId,
+		violation.nodeId,
+		violation.holderId,
+		violation.holderClaimId ?? "",
+		violation.holderPlanId ?? "",
+		violation.expiresAt,
+	].join("\u0000");
+}
+
 export interface CommitWithVersionCheckResult<T> {
 	/** The committed version, or the version a dry run would commit. */
 	version: number;
@@ -648,60 +674,79 @@ export class RowConcurrencyService {
 			actorId: string | null;
 			properties: string[];
 			coreScope: Scope;
+			scopes?: readonly Scope[];
 			nowIso: string;
 			nowMs: number;
 		},
 		includeRowLocks: boolean,
 	): OccupancyViolation[] {
 		const violations: OccupancyViolation[] = [];
+		const byKey = new Map<string, OccupancyViolation>();
+		const record = (violation: OccupancyViolation): void => {
+			const key = violationKey(violation);
+			const existing = byKey.get(key);
+			if (!existing) {
+				const copy: OccupancyViolation = {
+					...violation,
+					overlappingProperties: [...violation.overlappingProperties],
+				};
+				byKey.set(key, copy);
+				violations.push(copy);
+				return;
+			}
+			existing.overlappingProperties = [
+				...new Set([
+					...existing.overlappingProperties,
+					...violation.overlappingProperties,
+				]),
+			].sort();
+		};
+		const targetScopes = uniqueScopes(
+			scope.scopes && scope.scopes.length > 0
+				? scope.scopes
+				: [scope.coreScope],
+		);
 		if (includeRowLocks) {
-			const locks = this.leaseStore.findOverlappingLeases(scope.coreScope, {
-				nowIso: scope.nowIso,
-				kinds: ["lock"],
-			});
-			for (const lock of locks) {
-				if (lock.holderAgentId === scope.actorId) {
-					continue;
-				}
-				const overlap = overlappingFacets(
-					scope.coreScope.facets,
-					lock.scope.facets,
-				);
-				violations.push({
-					kind: "row-lock",
-					tableId: lock.space,
-					nodeId: lock.path[0] ?? scope.nodeId,
-					holderId: lock.holderAgentId,
-					holderClaimId: null,
-					holderPlanId: null,
-					overlappingProperties:
-						overlap.length > 0 ? overlap : [...scope.properties],
-					notice: lock.notice,
-					expiresAt: lock.expiresAt,
+			for (const targetScope of targetScopes) {
+				const locks = this.leaseStore.findOverlappingLeases(targetScope, {
+					nowIso: scope.nowIso,
+					kinds: ["lock"],
 				});
+				for (const lock of locks) {
+					if (lock.holderAgentId === scope.actorId) {
+						continue;
+					}
+					const overlap = overlappingFacets(
+						targetScope.facets,
+						lock.scope.facets,
+					);
+					record({
+						kind: "row-lock",
+						tableId: lock.space,
+						nodeId: lock.path[0] ?? scope.nodeId,
+						holderId: lock.holderAgentId,
+						holderClaimId: null,
+						holderPlanId: null,
+						overlappingProperties:
+							overlap.length > 0 ? overlap : [...scope.properties],
+						notice: lock.notice,
+						expiresAt: lock.expiresAt,
+					});
+				}
 			}
 		}
 		if (this.occupancyInspector) {
-			const inspected = this.occupancyInspector.findViolations({
-				tableId: scope.tableId,
-				nodeId: scope.nodeId,
-				actorId: scope.actorId,
-				properties: scope.properties,
-				scope: scope.coreScope,
-				nowIso: scope.nowIso,
-			});
-			for (const violation of inspected) {
-				const duplicate = violations.some(
-					(existing) =>
-						existing.kind === violation.kind &&
-						existing.holderId === violation.holderId &&
-						existing.tableId === violation.tableId &&
-						existing.nodeId === violation.nodeId &&
-						existing.holderClaimId === violation.holderClaimId &&
-						existing.expiresAt === violation.expiresAt,
-				);
-				if (!duplicate) {
-					violations.push(violation);
+			for (const targetScope of targetScopes) {
+				const inspected = this.occupancyInspector.findViolations({
+					tableId: scope.tableId,
+					nodeId: scope.nodeId,
+					actorId: scope.actorId,
+					properties: scope.properties,
+					scope: targetScope,
+					nowIso: scope.nowIso,
+				});
+				for (const violation of inspected) {
+					record(violation);
 				}
 			}
 		}
@@ -902,6 +947,11 @@ export class RowConcurrencyService {
 		const properties = normalizePropertyScope(input.properties);
 		const subjectId = resolveInputSubject(input);
 		const coreScope = createTableRowScope(tableId, nodeId, properties);
+		const writeScopes = uniqueScopes([
+			coreScope,
+			...(input.requiredScopes ?? []),
+			...(input.tokenScopes ?? []),
+		]);
 		const { nowIso, nowMs } = resolveNow(input.nowIso);
 		const tokens = collectTokenInputs(input.leaseToken, input.leaseTokens);
 		const requiredScopes =
@@ -951,6 +1001,7 @@ export class RowConcurrencyService {
 					actorId: evaluated.presented ? evaluated.actorId : actorId,
 					properties,
 					coreScope,
+					scopes: writeScopes,
 					nowIso,
 					nowMs,
 				},
@@ -1102,17 +1153,19 @@ export class RowConcurrencyService {
 					subjectId,
 				});
 			}
-			for (const stale of this.leaseStore
-				.findOverlappingLeases(coreScope, {
-					nowIso,
-					includeExpired: true,
-				})
-				.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
-				this.leaseStore.updateLease(stale.leaseId, {
-					status: "expired",
-					releasedAt: nowIso,
-					updatedAt: nowIso,
-				});
+			if (!dryRun) {
+				for (const stale of this.leaseStore
+					.findOverlappingLeases(coreScope, {
+						nowIso,
+						includeExpired: true,
+					})
+					.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
+					this.leaseStore.updateLease(stale.leaseId, {
+						status: "expired",
+						releasedAt: nowIso,
+						updatedAt: nowIso,
+					});
+				}
 			}
 			const overlapping = this.leaseStore.findOverlappingLeases(coreScope, {
 				nowIso,
@@ -1554,17 +1607,19 @@ export class RowConcurrencyService {
 					subjectId,
 				});
 			}
-			for (const stale of this.leaseStore
-				.findOverlappingLeases(tableScope, {
-					nowIso,
-					includeExpired: true,
-				})
-				.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
-				this.leaseStore.updateLease(stale.leaseId, {
-					status: "expired",
-					releasedAt: nowIso,
-					updatedAt: nowIso,
-				});
+			if (!dryRun) {
+				for (const stale of this.leaseStore
+					.findOverlappingLeases(tableScope, {
+						nowIso,
+						includeExpired: true,
+					})
+					.filter((lease) => isLeaseExpired(lease.expiresAt, nowMs))) {
+					this.leaseStore.updateLease(stale.leaseId, {
+						status: "expired",
+						releasedAt: nowIso,
+						updatedAt: nowIso,
+					});
+				}
 			}
 			const overlapping = this.leaseStore.findOverlappingLeases(tableScope, {
 				nowIso,

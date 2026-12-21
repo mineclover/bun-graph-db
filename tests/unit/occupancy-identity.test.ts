@@ -18,8 +18,16 @@ import {
 } from "@/application/security/AccessControl.js";
 import type { AgentWorkspaceCrdtService } from "@/application/services/AgentWorkspaceCrdtService.js";
 import type { LeaseStore } from "@/application/occupancy/store/index.js";
+import {
+	LeaseTokenInvalidError,
+} from "@/application/services/OccupancyPolicy.js";
+import type {
+	NodeWriteContext,
+	NodeWriteOccupancyGuard,
+} from "@/application/services/NodeWriteOccupancyGuard.js";
 import type { RowConcurrencyService } from "@/application/services/RowConcurrencyService.js";
 import type { WorkspaceEventBus } from "@/application/services/WorkspaceEvents.js";
+import type { AsyncLocalNodeWriteContext } from "@/infrastructure/concurrency/AsyncLocalNodeWriteContext.js";
 import { createTestContainer } from "@/infrastructure/container/ContainerBootstrap.js";
 import type { DIContainer } from "@/infrastructure/container/DIContainer.js";
 import { CommonTokens } from "@/infrastructure/container/tokens/CommonTokens.js";
@@ -27,6 +35,10 @@ import { DatabaseTokens } from "@/infrastructure/container/tokens/DatabaseTokens
 import type { ISqliteDatabase } from "@/infrastructure/database/sqlite/SqlitePort.js";
 import { handleConcurrencyRoute } from "@/presentation/http/routes/ConcurrencyRoutes.js";
 import { handleHubRoute } from "@/presentation/http/routes/HubRoutes.js";
+import {
+	LEASE_TOKEN_HEADER,
+	readNodeWriteContext,
+} from "@/presentation/http/routes/OccupancyHttp.js";
 import { handleWorkspaceRoute } from "@/presentation/http/routes/WorkspaceRoutes.js";
 
 const HOOK_PATH = join(process.cwd(), "bin/agent-hub-hook");
@@ -1005,6 +1017,95 @@ describe("occupancy agent identity binding", () => {
 		expect(crossSubjectCommit.body.details).toMatchObject({
 			reason: "owner_mismatch",
 		});
+	});
+
+	it("propagates authenticated subjectId into raw node write X-Lease-Token verification", async () => {
+		const env = await createEnv();
+		const control = makeControl({
+			[ALICE_TOKEN]: { id: "alice", role: "writer", tableIds: ["*"] },
+			[BOB_TOKEN]: {
+				id: "bob",
+				role: "writer",
+				tableIds: ["*"],
+				agentIds: ["alice"],
+			},
+		});
+		const nodeA = nodeIdFor(env, "a.ts");
+		const claimed = await callRoute(
+			env,
+			control,
+			ALICE_TOKEN,
+			"/api/workspace/claim",
+			{
+				tableId: env.space.tableId,
+				nodeId: nodeA,
+				agentId: "alice",
+				planId: "raw-subject-plan",
+				properties: ["summary"],
+			},
+			workspaceHandler(env),
+		);
+		expect(claimed.status).toBe(200);
+		const claimData = claimed.body.data as {
+			claimId: string;
+			epoch: number;
+		};
+
+		const rawRequest = new Request("http://localhost/graphql", {
+			method: "POST",
+			headers: {
+				Authorization: `Bearer ${BOB_TOKEN}`,
+				"Content-Type": "application/json",
+				"X-Agent-Id": "alice",
+				[LEASE_TOKEN_HEADER]: `${claimData.claimId}:${claimData.epoch}`,
+			},
+			body: JSON.stringify({
+				query: `mutation { updateNode(input: { id: "${nodeA}", content: "hijacked" }) { id } }`,
+			}),
+		});
+		const decision = await authorizeExternalRequest(control, rawRequest);
+		expect(decision).toMatchObject({
+			allowed: true,
+			principal: { id: "bob" },
+		});
+		const parsed = readNodeWriteContext(rawRequest);
+		if (!parsed.ok) throw new Error(parsed.error);
+		const writeContext: NodeWriteContext = {
+			...parsed.value,
+			...(decision.principal
+				? { subjectId: decision.principal.id }
+				: {}),
+		};
+		const guard = await env.container.resolve<NodeWriteOccupancyGuard>(
+			CommonTokens.NODE_WRITE_OCCUPANCY_GUARD,
+		);
+		const contexts = await env.container.resolve<AsyncLocalNodeWriteContext>(
+			CommonTokens.NODE_WRITE_CONTEXT,
+		);
+
+		let thrown: unknown;
+		try {
+			contexts.run(writeContext, () =>
+				guard.checkNodeFields(nodeA, ["summary"]),
+			);
+		} catch (error) {
+			thrown = error;
+		}
+		expect(thrown).toBeInstanceOf(LeaseTokenInvalidError);
+		const error = thrown as LeaseTokenInvalidError;
+		expect(error.statusCode).toBe(409);
+		expect(error.code).toBe("LEASE_TOKEN_INVALID");
+		expect(error.details).toMatchObject({ reason: "owner_mismatch" });
+
+		const ownContext: NodeWriteContext = {
+			...parsed.value,
+			subjectId: "alice",
+		};
+		expect(() =>
+			contexts.run(ownContext, () =>
+				guard.checkNodeFields(nodeA, ["summary"]),
+			),
+		).not.toThrow();
 	});
 
 	it("keeps auth-disabled local development mode accepting arbitrary agentIds with a one-time warning", async () => {
